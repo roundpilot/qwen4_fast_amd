@@ -2795,6 +2795,9 @@ struct Qwen4IQEngine {
             bool use_hyb_dn   = use_stile_dn || gtype_supports_moe_s8tc(lw.dn_type);
             bool use_hybrid_dec = (hybrid_offload && exact_path && B <= 8 && d_exp_hist == nullptr && use_hyb_gu && use_hyb_dn);
             bool use_fused_rg   = (exact_path && B <= 8 && d_exp_hist == nullptr && (use_stile_gu || use_stile_dn));
+#ifdef Q4_AMD_HIP
+            if (use_fused_rg) {  // no hybrid decode: WANT_HYBRID is false and its kernels are CUDA-only
+#else
             if (use_hybrid_dec) {
                 size_t bsz_a = align256(lw.blob_bytes);
                 k_router_topk8_group_hybrid_iq<<<1, 256, 0, stream>>>(
@@ -2809,6 +2812,7 @@ struct Qwen4IQEngine {
                     lw.d_exp_ptrs, d_gpu_cold_ids, d_doorbell_exp_seq, d_pf_stage[0], lw.blob_bytes, bsz_a);
                 CUDA_CHECK(cudaEventRecord(ev_stage_join, stream_copy));
             } else if (use_fused_rg) {
+#endif
                 k_router_topk8_group_b8_iq<<<1, 256, 0, stream>>>(
                     d_router_logits, B, d_topk_w, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot);
             } else {
@@ -2858,6 +2862,7 @@ struct Qwen4IQEngine {
                         DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP);
                         #undef CALL_MOE_DN_GRP
                     }
+#ifndef Q4_AMD_HIP
                     if (use_hybrid_dec) {
                         // 2. Join overlapped PCIe staging on stream_copy -> compute STAGED cold experts from pure HBM!
                         CUDA_CHECK(cudaStreamWaitEvent(stream, ev_stage_join, 0));
@@ -2886,6 +2891,7 @@ struct Qwen4IQEngine {
                         k_hybrid_wait_cpu_iq<<<1, 32, 0, stream>>>(d_doorbell, d_doorbell_exp_seq);
                         k_hybrid_scatter_cold_iq<<<64, 256, 0, stream>>>(d_doorbell, d_doorbell_exp_seq, d_moe_part8);
                     }
+#endif
                 } else if (hybrid_offload && use_hyb_gu && use_hyb_dn) {
                     // Wave 9 Prefill (B > 64 on <=12GB GPUs): Overlap HOT-VRAM MoE with Double-Buffered 25 GB/s DMA Staging!
                     CUDA_CHECK(cudaMemcpyAsync(h_pf_exp_off, d_exp_off, 257 * sizeof(int), cudaMemcpyDeviceToHost, stream));
