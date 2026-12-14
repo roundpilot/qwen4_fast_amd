@@ -301,6 +301,123 @@ static const TensorDef* find_tensor(const std::vector<TensorDef>& v, const std::
     return nullptr;
 }
 
+// ---- MTP layer / unknown tensors / mixed expert track ----
+static bool open_fixture(TempFixtureDir& tmp, const char* name, const std::vector<TensorDef>& t,
+                         TrunkReader& r, std::string& err) {
+    const std::string path = tmp.file(name);
+    if (!write_gguf(path, 3, t, false)) { err = "cannot write fixture"; return false; }
+    return r.open_with_spec(tiny_spec(), path, err);
+}
+static bool read_all(const TrunkReader& r, const Entry& e, std::vector<uint8_t>& buf) {
+    buf.assign((size_t)e.nbytes, 0xAB);
+    std::string err;
+    return r.read_entry(e, buf.data(), err);
+}
+// Same entry set, and every packed entry byte-identical.
+static void same_entries(const TrunkReader& a, const TrunkReader& b, const char* label) {
+    CHECK(a.entries.size() == b.entries.size(), (std::string(label) + ": entry count differs").c_str());
+    for (const auto& e : a.entries) {
+        const Entry* f = b.find(e.name);
+        if (!f) { CHECK(false, (std::string(label) + ": missing entry " + e.name).c_str()); continue; }
+        std::vector<uint8_t> x, y;
+        const bool ok = f->nbytes == e.nbytes && read_all(a, e, x) && read_all(b, *f, y) && x == y;
+        CHECK(ok, (std::string(label) + ": entry differs " + e.name).c_str());
+    }
+}
+static std::vector<TensorDef> without_prefix(const std::vector<TensorDef>& v, const std::string& pre) {
+    std::vector<TensorDef> o;
+    for (const auto& t : v) if (t.name.compare(0, pre.size(), pre) != 0) o.push_back(t);
+    return o;
+}
+// Gate/up typed `gu`, down typed `dn`, with fresh payloads, for one layer.
+static void retype_experts(std::vector<TensorDef>& v, int layer, uint32_t gu, uint32_t dn) {
+    const std::string b = "blk." + std::to_string(layer) + ".ffn_";
+    uint32_t seed = 9000 + (uint32_t)layer * 10;
+    for (auto& t : v) {
+        const bool g = t.name == b + "gate_exps.weight", u = t.name == b + "up_exps.weight",
+                   d = t.name == b + "down_exps.weight";
+        if (!g && !u && !d) continue;
+        t.type = d ? dn : gu;
+        t.payload = payload_for(t.type, numel_of(t.dims), seed++);
+    }
+}
+
+static void mtp_and_mixed_cases(TempFixtureDir& tmp) {
+    const TrunkSpec sp = tiny_spec();
+    // Baseline: the trunk only, no layer past n_layers.
+    const auto base = without_prefix(without_prefix(tiny_tensors(), "blk.40."), "blk." + std::to_string(sp.n_layers) + ".");
+    TrunkReader rb; std::string err;
+    if (!open_fixture(tmp, "base.gguf", base, rb, err)) { CHECK(false, ("baseline open: " + err).c_str()); return; }
+
+    // (a) a full extra layer blk.<n_layers>.* (both layer kinds' tensor names).
+    const std::string xl = "blk." + std::to_string(sp.n_layers) + ".";
+    auto with_layer = base;
+    {
+        std::vector<std::string> seen;
+        uint32_t seed = 7000;
+        for (const auto& t : tiny_tensors()) {
+            if (t.name.compare(0, 6, "blk.0.") != 0 && t.name.compare(0, 6, "blk.3.") != 0) continue;
+            TensorDef x = t;
+            x.name = xl + t.name.substr(6);
+            if (std::find(seen.begin(), seen.end(), x.name) != seen.end()) continue;
+            seen.push_back(x.name);
+            x.payload = payload_for(x.type, numel_of(x.dims), seed++);
+            with_layer.push_back(x);
+        }
+    }
+    {
+        TrunkReader r; std::string e;
+        if (!open_fixture(tmp, "mtp_layer.gguf", with_layer, r, e)) CHECK(false, ("extra layer " + xl + " open: " + e).c_str());
+        else same_entries(rb, r, "extra layer");
+    }
+    // (b) plus unknown tensors mtp.head.weight and blk.<n_layers>.mtp_norm.weight.
+    {
+        auto more = with_layer;
+        more.push_back(T("mtp.head.weight", {(uint64_t)sp.vocab, (uint64_t)sp.hidden}, GGML_TYPE_Q8_0, 7100));
+        more.push_back(T(xl + "mtp_norm.weight", {(uint64_t)sp.hidden}, GGML_TYPE_F32, 7101));
+        TrunkReader r; std::string e;
+        if (!open_fixture(tmp, "mtp_extra.gguf", more, r, e)) CHECK(false, ("unknown tensors open: " + e).c_str());
+        else same_entries(rb, r, "unknown tensors");
+    }
+    // (c) mixed track: every layer IQ4_XS except layer 2 (IQ3_XXS), down matches.
+    auto mixed = base;
+    for (int l = 0; l < sp.n_layers; ++l)
+        retype_experts(mixed, l, l == 2 ? GGML_TYPE_IQ3_XXS : GGML_TYPE_IQ4_XS, l == 2 ? GGML_TYPE_IQ3_XXS : GGML_TYPE_IQ4_XS);
+    {
+        TrunkReader r; std::string e;
+        if (!open_fixture(tmp, "mixed.gguf", mixed, r, e)) { CHECK(false, ("mixed track open: " + e).c_str()); }
+        else for (int l = 0; l < sp.n_layers; ++l) {
+            const std::string L = "L" + std::to_string(l) + ".";
+            const uint32_t want = l == 2 ? GGML_TYPE_IQ3_XXS : GGML_TYPE_IQ4_XS;
+            const Entry* m = r.find(L + "moe.meta");
+            const Entry* bl = r.find(L + "moe.blobs");
+            std::vector<uint8_t> mb;
+            if (!m || !bl || !read_all(r, *m, mb)) { CHECK(false, ("mixed track: no moe entries for layer " + std::to_string(l)).c_str()); continue; }
+            int64_t gt, dt; std::memcpy(&gt, mb.data(), 8); std::memcpy(&dt, mb.data() + 8, 8);
+            CHECK(gt == (int64_t)want && dt == (int64_t)want && bl->gate_t == want,
+                  ("mixed track: wrong expert type reported for layer " + std::to_string(l)).c_str());
+            std::vector<uint8_t> blob;
+            CHECK(read_all(r, *bl, blob), ("mixed track: blobs read failed for layer " + std::to_string(l)).c_str());
+        }
+    }
+    // (d) gate/up mismatch in one layer is rejected naming the layer; a differing down type opens.
+    {
+        auto bad = base;
+        retype_experts(bad, 1, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS);
+        for (auto& t : bad) if (t.name == "blk.1.ffn_up_exps.weight") {
+            t.type = GGML_TYPE_IQ4_XS; t.payload = payload_for(t.type, numel_of(t.dims), 9500);
+        }
+        TrunkReader r; std::string e;
+        const bool opened = open_fixture(tmp, "bad_gu.gguf", bad, r, e);
+        CHECK(!opened, "gate/up type mismatch in blk.1 was accepted");
+        CHECK(e.find("blk.1.") != std::string::npos, ("gate/up mismatch error does not name blk.1: " + e).c_str());
+        auto ok = base;
+        retype_experts(ok, 1, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_XXS);
+        TrunkReader r2; std::string e2;
+        CHECK(open_fixture(tmp, "down_differs.gguf", ok, r2, e2), ("differing down type in blk.1 rejected: " + e2).c_str());
+    }
+}
+
 static int synthetic_main() {
     f16_checks();
     TempFixtureDir tmp;
@@ -500,6 +617,8 @@ static int synthetic_main() {
         }
 #endif
     }
+
+    mtp_and_mixed_cases(tmp);
 
     std::printf("synthetic: %s (%d failures)\n", g_fail ? "FAILED" : "OK", g_fail);
     return g_fail ? 1 : 0;
