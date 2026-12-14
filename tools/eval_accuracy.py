@@ -256,7 +256,7 @@ def _gen_ids(outputs, idx, mode):
     if mode == "nospec":
         return o.get("nospec", [])
     # the IQ engine labels hybrid output ALL_DFLASH2_IDS
-    return o["hybrid"] if "hybrid" in o else o.get("dflash2", [])
+    return o["hybrid"] if mode == "hybrid" and "hybrid" in o else o.get("dflash2", [])
 
 
 def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164, mode="dflash2"):

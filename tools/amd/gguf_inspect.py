@@ -104,7 +104,7 @@ def read_gguf(path):
                             "type_name": TYPES.get(type_id, (f"type_{type_id}",))[0],
                             "dims": dims, "offset": offset})
         alignment = kv.get("general.alignment", 32)
-        if not isinstance(alignment, int) or alignment <= 0 or alignment & (alignment - 1):
+        if not isinstance(alignment, int) or isinstance(alignment, bool) or alignment <= 0 or alignment & (alignment - 1):
             raise GgufError(f"invalid general.alignment {alignment}")
         data_start = -(-f.tell() // alignment) * alignment
     shards = kv.get("split.count", 1)

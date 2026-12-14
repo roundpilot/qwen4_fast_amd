@@ -563,7 +563,9 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _local(url):
-    u = urllib.parse.urlsplit(url or "")
+    if not isinstance(url, str):
+        raise ValueError(f"{url!r}: must be http://127.0.0.1:<port>")
+    u = urllib.parse.urlsplit(url)
     if u.scheme != "http" or u.hostname != "127.0.0.1" or not u.port:
         raise ValueError(f"{url}: must be http://127.0.0.1:<port>")
     return u.port
@@ -624,6 +626,7 @@ def _served(run, label, argv, url, cwd=None):
                 if time.time() - t0 > LOAD_S:
                     raise RuntimeError(f"{label}: no answer on {url} after {LOAD_S} s")
                 time.sleep(POLL_S)
+            run.current = None
             yield {"cold_load_s": round(time.time() - t0, 2), "vram_mib": query_gpu_mem_mib(),
                    "ram_used_mib": _ram_used_mib(), "source": label + ".log"}
         finally:
@@ -635,6 +638,7 @@ def _served(run, label, argv, url, cwd=None):
         if time.time() - t1 > 30:
             raise RuntimeError(f"{label}: {url} still answers after stop")
         time.sleep(POLL_S)
+    run.current = None
 
 
 def _rows(path):
@@ -872,7 +876,7 @@ def _mixed_check(cfg, a):
                 layers = json.load(f)
         except (OSError, ValueError) as e:
             raise ValueError(f"--layers {a.layers}: {e}")
-        if not isinstance(layers, list) or not all(isinstance(x, int) for x in layers):
+        if not isinstance(layers, list) or not all(isinstance(x, int) and not isinstance(x, bool) for x in layers):
             raise ValueError(f"--layers {a.layers}: not a list of layer numbers")
     elif not isinstance(cfg.get("mixed_trunk_gguf"), str) or not cfg["mixed_trunk_gguf"]:
         raise ValueError("config key 'mixed_trunk_gguf': missing or empty")

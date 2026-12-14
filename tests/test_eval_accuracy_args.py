@@ -68,6 +68,11 @@ class ModeArgTests(unittest.TestCase):
         _, s = run_main(["--configs", "CUSTOM", "--mode", "hybrid"], engine_stdout("HYBRID", "HYBRID"))
         self.assertEqual(s["CUSTOM"]["correct"], 1)
 
+    def test_dflash2_mode_ignores_hybrid_ids(self):
+        out = engine_stdout("DFLASH2", "DFLASH2") + "ALL_HYBRID_IDS:1,2\n"
+        _, s = run_main(["--configs", "CUSTOM", "--mode", "dflash2"], out)
+        self.assertEqual(s["CUSTOM"]["correct"], 1)
+
     def test_custom_config_uses_engine_args(self):
         path = "C:/my models/m.gguf"
         cmds, _ = run_main(["--bin", "C:/eng/q.exe", "--configs", "CUSTOM", "--engine-arg=--model", "--engine-arg", path],

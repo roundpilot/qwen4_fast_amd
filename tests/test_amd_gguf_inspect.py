@@ -113,6 +113,16 @@ class T(unittest.TestCase):
             with self.assertRaises(g.GgufError):
                 g.read_gguf(self.p)
 
+    def test_oversized_string_length_in_array_raises(self):
+        self.raw(_s("k") + struct.pack("<IIQ", 9, 8, 1) + struct.pack("<Q", 1 << 40))
+        with self.assertRaisesRegex(g.GgufError, "truncated"):
+            g.read_gguf(self.p)
+
+    def test_bool_alignment_raises(self):
+        self.raw(_s("general.alignment") + struct.pack("<I?", 7, True))
+        with self.assertRaises(g.GgufError):
+            g.read_gguf(self.p)
+
     def test_bad_alignment_raises(self):
         for a in (0, 3, 48):
             make_gguf(self.p, [("a", 0, [4], 16)], kv={"general.alignment": a})

@@ -650,6 +650,15 @@ class Preflight(Base):
         open(prof, "wb").close()
         self.stops(["mixed-plan", "--profile", prof, "--share", "0.25"], drop=("mixed_trunk_gguf",))
 
+    def test_h2h_non_string_url_stops_before_run(self):
+        self.stops(["h2h"], **self.h2h_cfg(strata_url=5))
+
+    def test_mixed_verify_bool_layers_stop_before_run(self):
+        lay = os.path.join(self.d, "bool.json")
+        with open(lay, "w") as f:
+            json.dump([True], f)
+        self.stops(["mixed-plan", "--verify", "--layers", lay], engine_exe=self.double("engine", ""))
+
     def test_mixed_verify_bad_layers_stop_before_run(self):
         for lay in (os.path.join(self.d, "none.json"), self.cfg["trunk_gguf"]):
             self.stops(["mixed-plan", "--verify", "--layers", lay], engine_exe=self.double("engine", ""))

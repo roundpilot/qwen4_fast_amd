@@ -134,14 +134,32 @@ class T(unittest.TestCase):
     def test_timeout_stops_grandchild(self):
         beat = os.path.join(self.d, "beat")
         kid = f"import time\nfor _ in range(100):\n    open({beat!r}, 'a').write('x')\n    time.sleep(0.1)"
-        code = f"import subprocess,sys,time;subprocess.Popen([sys.executable,'-c',{kid!r}]);time.sleep(30)"
+        code = (f"import os,subprocess,sys,time\nsubprocess.Popen([sys.executable,'-c',{kid!r}])\n"
+                f"while not (os.path.exists({beat!r}) and os.path.getsize({beat!r})):\n    time.sleep(0.05)\n"
+                "time.sleep(30)")
         r, t0 = self.new(), time.time()
         with self.assertRaises(R.StepFailed):
-            r.step("slow", child(code), 2)
-        self.assertLess(time.time() - t0, 6)
+            r.step("slow", child(code), 4)
+        self.assertLess(time.time() - t0, 8)
         n = os.path.getsize(beat)
+        self.assertGreater(n, 0)
         time.sleep(0.8)
         self.assertEqual(os.path.getsize(beat), n)
+
+    def test_served_done_does_not_name_server_step(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        srv = ("import http.server as h\nclass H(h.BaseHTTPRequestHandler):\n"
+               "    def do_GET(self):\n        self.send_response(200)\n        self.send_header('Content-Length','2')\n"
+               "        self.end_headers()\n        self.wfile.write(b'{}')\n    def log_message(self,*a): pass\n"
+               f"h.HTTPServer(('127.0.0.1',{port}),H).serve_forever()")
+        with self.assertRaises(RuntimeError):
+            with self.new() as r:
+                with R._served(r, "srv", child(srv), f"http://127.0.0.1:{port}"):
+                    pass
+                raise RuntimeError("later")
+        self.assertIsNone(self.summary(r)["failed_step"])
 
     def test_served_start_failure_names_step(self):
         with socket.socket() as s:
@@ -207,6 +225,11 @@ class T(unittest.TestCase):
         self.assertEqual(R._local("http://127.0.0.1:8080"), 8080)
         for bad in ("https://127.0.0.1:8080", "ftp://127.0.0.1:8080", "http://localhost:8080", "http://127.0.0.1", ""):
             with self.assertRaises(ValueError, msg=bad):
+                R._local(bad)
+
+    def test_local_rejects_non_string(self):
+        for bad in (5, None, ["http://127.0.0.1:1"]):
+            with self.assertRaises(ValueError):
                 R._local(bad)
 
     def test_main_names_missing_key_before_any_step(self):
