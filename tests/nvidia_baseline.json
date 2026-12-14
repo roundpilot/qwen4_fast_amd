@@ -1,0 +1,17 @@
+{
+  "csrc/engine_iq.cu": "c55b107c6ab36404741bf8832a64ddb7dc34d0ddd87153e4e0e7ac2fe9f2a402",
+  "csrc/kernels_iq_sm86.cuh": "276b4f701c56e3affea78427d725a7d65ef10aabee49430e034d581b4aec48bd",
+  "csrc/kernels_iq_w4.cuh": "662c93dda0b08fd8768b32fc03021c75f6dedc3543ead6a61991aabf1958a3e2",
+  "csrc/ggml_iq_common.cuh": "4f6373922ba5211d1a44ff0460439650b4ab9a0d4a2476e43aab3ca2cc9aa1bd",
+  "csrc/ggml_iq_tables.cuh": "8ceb98d68e7dfb3e48e37897bb3647f57deae81c1a217c25f16722c157c31c62",
+  "csrc/ggml_iq_tables_host.hpp": "bba2614a6cf88ff7f56e58baf42557fc1344fd22ff31999028bf90a38b4d694c",
+  "csrc/sampling.cuh": "81e39e94dc2a4da790fd8f971bc0cc0238023e58b276677398728c2b56cadf11",
+  "csrc/prefix_cache.cuh": "d036079b3d55c084f807e8430beb6354bd3ef75373ba66fd013ba79c7a67507f",
+  "csrc/ple_table_iq.hpp": "5cabe6609a38d43164385542012e4054cfe478e31359cca5ef526183b44ef79d",
+  "csrc/cpu_moe_iq.hpp": "e11bbd74cea5a4e02a7903614502f14c4d108a80a791045f0b114eb8522cf0de",
+  "csrc/gguf_trunk.hpp": "564d6b1a05aa6fc466aedb8590f7f7cdfcb669ad82a0d172d54ba47fe2b6db28",
+  "csrc/model_format_iq.hpp": "0752eeee7c4821db4dfc8c88679d03d1ba09e42084e1ffcba9b5952644a052d2",
+  "csrc/engine.cu": "0b589aa3d23510549df212cab4d9ecb82a056f8ed5df72735520c9ce8be6d7fa",
+  ".github/workflows/ci.yml": "7a96b5d40ce87dc526b0894621de042fb5edc6a87b17e9a43543f8e591e7e213",
+  ".github/workflows/build-release.yml": "52f60e1f50cfb494aae081c74b3eae2e9073a68b03780b6c6e96257fea3af10e"
+}
