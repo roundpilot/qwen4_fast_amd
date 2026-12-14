@@ -103,6 +103,35 @@ class T(unittest.TestCase):
             g.read_gguf(self.p)
         self.assertIn("split GGUF: 3 shards", str(c.exception))
 
+    def raw(self, kv_bytes, n_kv=1):
+        with open(self.p, "wb") as f:
+            f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, n_kv) + kv_bytes)
+
+    def test_huge_array_in_truncated_header_raises(self):
+        for et, n in ((8, 1 << 40), (4, 1 << 40), (9, 1 << 40)):
+            self.raw(_s("k") + struct.pack("<IIQ", 9, et, n))
+            with self.assertRaises(g.GgufError):
+                g.read_gguf(self.p)
+
+    def test_bad_alignment_raises(self):
+        for a in (0, 3, 48):
+            make_gguf(self.p, [("a", 0, [4], 16)], kv={"general.alignment": a})
+            with self.assertRaises(g.GgufError):
+                g.read_gguf(self.p)
+        make_gguf(self.p, [("a", 0, [4], 16)], kv={"general.alignment": 32})
+        self.assertEqual(g.read_gguf(self.p)["alignment"], 32)
+
+    def test_negative_alignment_raises(self):
+        with open(self.p, "wb") as f:
+            f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + _s("general.alignment") + struct.pack("<Ii", 5, -32))
+        with self.assertRaises(g.GgufError):
+            g.read_gguf(self.p)
+
+    def test_ple_empty_dims_unsupported(self):
+        r = g.check_ple({"tensors": [{"name": g.PLE_NAME, "type": 20, "type_name": "IQ4_NL", "dims": [], "offset": 0}]})
+        self.assertEqual(r["status"], "unsupported")
+        self.assertTrue(r["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()

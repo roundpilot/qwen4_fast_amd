@@ -47,18 +47,24 @@ def _str(f):
     return _read(f, _u64(f)).decode("utf-8", "replace")
 
 
-def _skip(f, t):
+def _seek(f, n, size):
+    if f.tell() + n > size:
+        raise GgufError("truncated header")
+    f.seek(n, 1)
+
+
+def _skip(f, t, size):
     if t == 8:
-        f.seek(_u64(f), 1)
+        _seek(f, _u64(f), size)
     elif t == 9:
         et, n = _u32(f), _u64(f)
         if et in _SCALARS:
-            f.seek(n * struct.calcsize(_SCALARS[et]), 1)
+            _seek(f, n * struct.calcsize(_SCALARS[et]), size)
         else:
             for _ in range(n):
-                _skip(f, et)
+                _skip(f, et, size)
     elif t in _SCALARS:
-        f.seek(struct.calcsize(_SCALARS[t]), 1)
+        _seek(f, struct.calcsize(_SCALARS[t]), size)
     else:
         raise GgufError(f"unknown kv type {t}")
 
@@ -88,7 +94,7 @@ def read_gguf(path):
                 fmt = _SCALARS[t]
                 kv[key] = struct.unpack(fmt, _read(f, struct.calcsize(fmt)))[0]
             else:
-                _skip(f, t)
+                _skip(f, t, fsize)
         tensors = []
         for _ in range(n_tensors):
             name = _str(f)
@@ -97,7 +103,9 @@ def read_gguf(path):
             tensors.append({"name": name, "type": type_id,
                             "type_name": TYPES.get(type_id, (f"type_{type_id}",))[0],
                             "dims": dims, "offset": offset})
-        alignment = int(kv.get("general.alignment", 32))
+        alignment = kv.get("general.alignment", 32)
+        if not isinstance(alignment, int) or alignment <= 0 or alignment & (alignment - 1):
+            raise GgufError(f"invalid general.alignment {alignment}")
         data_start = -(-f.tell() // alignment) * alignment
     shards = kv.get("split.count", 1)
     if shards > 1:
@@ -113,6 +121,9 @@ def check_ple(info):
     res = {"status": "unsupported", "type_name": None, "rows": None, "row_bytes": None, "errors": []}
     if t is None or t["name"] != PLE_NAME:
         res["errors"].append(f"first tensor is {t['name'] if t else 'missing'}, expected {PLE_NAME}")
+        return res
+    if not t["dims"]:
+        res["errors"].append("PLE tensor has no dims")
         return res
     res["type_name"] = t["type_name"]
     if t["dims"][0] != 128:
