@@ -1,0 +1,17 @@
+{
+  "engine_exe": "C:/qwen4/qwen4_fast_amd.exe",
+  "selftest_exe": "C:/qwen4/selftest_amd.exe",
+  "gguf_check_exe": "C:/qwen4/test_gguf_trunk.exe",
+  "trunk_gguf": "C:/models/trunk.gguf",
+  "ple_gguf": "C:/models/ple.gguf",
+  "dflash": "C:/models/dflash.gguf",
+  "tokenizer_dir": "C:/models/tokenizer",
+  "strata_launch_script": "C:/strata/launch.ps1",
+  "strata_url": "http://127.0.0.1:8080",
+  "qwen4_url": "http://127.0.0.1:8081",
+  "llama_server_exe": "C:/llama/llama-server.exe",
+  "llama_quantize_exe": "C:/llama/llama-quantize.exe",
+  "mixed_trunk_gguf": "C:/models/trunk_mixed.gguf",
+  "python": "python",
+  "gate_b": {"max_fewer_fast": 2, "max_fewer_lighter": 4, "top1_min_pct": 96.0, "kld_max": 0.03}
+}
