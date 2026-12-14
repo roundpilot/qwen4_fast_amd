@@ -37,32 +37,43 @@ def parse_notes(text):
 
 
 def base_name(sym):
-    # Itanium mangling: plain name, _Z<len><name>..., or nested _ZN<len><ns>...<len><name>E...
+    """Unmangled name of a plain, _Z, _ZL or _ZN[K] symbol; None when it can't be parsed."""
     if not sym.startswith("_Z"):
         return sym
+    i = 2 + sym.startswith("_ZL")
     nested = sym[2:3] == "N"
-    i, last = 2 + nested, sym
+    if nested:
+        i += 1 + (sym[3:4] == "K")
+    last = None
     while i < len(sym) and sym[i].isdigit():
         j = i
-        while sym[j].isdigit():
+        while j < len(sym) and sym[j].isdigit():
             j += 1
         n = int(sym[i:j])
+        if j + n > len(sym):
+            return None
         last, i = sym[j:j + n], j + n
         if not nested:
             break
     return last
 
 
+def enforced(sym, prefix="k_amd_"):
+    # a name we can't parse still counts when the raw symbol carries the prefix
+    base = base_name(sym)
+    return base.startswith(prefix) if base is not None else prefix in sym
+
+
 def check(kernels, enforce_prefix="k_amd_"):
     return [f"{k['name']}: private segment size {k['private_segment_fixed_size']}" for k in kernels
-            if base_name(k["name"] or "").startswith(enforce_prefix) and k["private_segment_fixed_size"] != 0]
+            if enforced(k["name"] or "", enforce_prefix) and k["private_segment_fixed_size"] != 0]
 
 
 def report(kernels, enforce_prefix="k_amd_"):
     rows = ["| kernel | private_segment_fixed_size | vgpr_count | sgpr_count | wavefront_size | enforced |",
             "|---|---|---|---|---|---|"]
     for k in kernels:
-        enf = "yes" if base_name(k["name"] or "").startswith(enforce_prefix) else "no"
+        enf = "yes" if enforced(k["name"] or "", enforce_prefix) else "no"
         rows.append("| " + " | ".join(str(k[f]) for f in ("name",) + FIELDS) + f" | {enf} |")
     return "\n".join(rows) + "\n"
 

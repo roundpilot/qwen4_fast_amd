@@ -91,6 +91,25 @@ class T(unittest.TestCase):
         rc, report = self.cli("Displaying notes found in: .note\n")
         self.assertEqual(rc, 1)
 
+    def kern(self, name, priv=64):
+        return {"name": name, "private_segment_fixed_size": priv, "vgpr_count": 1, "sgpr_count": 1, "wavefront_size": 32}
+
+    def test_internal_linkage_kernel_enforced(self):
+        self.assertEqual(S.base_name("_ZL12k_amd_staticPf"), "k_amd_static")
+        self.assertEqual(len(S.check([self.kern("_ZL12k_amd_staticPf")])), 1)
+        self.assertEqual(S.check([self.kern("_ZL14k_gemv_iq4_refPf")]), [])
+
+    def test_unparseable_amd_symbol_fails_safe(self):
+        for sym in ("_ZZ4mainE12k_amd_localPf", "_ZN5q4amd99k_amd_x"):
+            self.assertEqual(len(S.check([self.kern(sym)])), 1, sym)
+        self.assertEqual(S.check([self.kern("_ZZ4mainE9k_ref_loc")]), [])
+
+    def test_truncated_symbol_does_not_raise(self):
+        self.assertIsNone(S.base_name("_ZN5q4amd13"))
+
+    def test_nested_const_qualifier(self):
+        self.assertEqual(S.base_name("_ZNK5q4amd13k_amd_tape_xyEv"), "k_amd_tape_xy")
+
 
 if __name__ == "__main__":
     unittest.main()
