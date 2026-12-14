@@ -161,7 +161,9 @@ static inline bool cpu_supports_avx2_fma() {
 #if defined(__x86_64__) || defined(_M_X64)
 #if defined(__GNUC__) || defined(__clang__)
 #ifdef Q4_AMD_HIP
-    // the gfx1100 pass rejects __builtin_cpu_init; __builtin_cpu_supports needs it only in early constructors
+#ifndef __HIP_DEVICE_COMPILE__
+    __builtin_cpu_init();  // host pass only: the gfx1100 device pass rejects this builtin
+#endif
 #else
     __builtin_cpu_init();
 #endif
