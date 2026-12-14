@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -175,7 +176,7 @@ static void run_s8(std::mt19937& rng, Map ma, Map mb, int K, void (*emul)(L*), c
         L lanes[32];
         pack(t, lanes, ma, mb, 8);
         emul(lanes);
-        uint32_t d[16][8];
+        uint32_t d[16][8] = {};
         unpack_d(lanes, d);
         bool ok = true;
         for (int r = 0; r < 16; ++r)
@@ -207,7 +208,7 @@ static void run_f(std::mt19937& rng, bool bf, void (*emul)(L*), const char* msg)
         L lanes[32];
         pack(t, lanes, a_k16f, b_k16f, 16);
         emul(lanes);
-        uint32_t d[16][8];
+        uint32_t d[16][8] = {};
         unpack_d(lanes, d);
         bool ok = true;
         for (int r = 0; r < 16; ++r)
