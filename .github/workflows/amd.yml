@@ -102,3 +102,34 @@ jobs:
             -gencode arch=compute_90,code=sm_90 \
             -gencode arch=compute_120,code=sm_120 \
             csrc/engine_iq.cu -lcublas -o /dev/null
+
+  hip-linux:
+    runs-on: ubuntu-24.04
+    container:
+      # rocm/dev-ubuntu-24.04:7.1.1, pinned by digest
+      image: rocm/dev-ubuntu-24.04:7.1.1@sha256:383859242afc0ab21b8823265eeba8b148a9b8d09a4274b39d81e715f4816666
+    env:
+      HIP_FLAGS: -x hip -std=c++17 -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100 -Icsrc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add ROCm to PATH
+        run: |
+          echo /opt/rocm/bin >> "$GITHUB_PATH"
+          echo /opt/rocm/llvm/bin >> "$GITHUB_PATH"
+
+      - name: Compile reference kernels for gfx1100
+        run: hipcc $HIP_FLAGS -c csrc/amd/ref_kernels_tu.cu -o ref_kernels_tu.o
+
+      - name: Spill report
+        run: |
+          hipcc $HIP_FLAGS --cuda-device-only --no-gpu-bundle-output -c csrc/amd/ref_kernels_tu.cu -o ref_kernels_tu.co
+          llvm-readelf --notes ref_kernels_tu.co > notes.txt
+          python3 -m tools.amd.spill_check notes.txt --report spills.md
+
+      - name: Upload spill report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spills-gfx1100
+          path: spills.md
