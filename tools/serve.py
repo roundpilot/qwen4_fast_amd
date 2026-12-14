@@ -183,6 +183,17 @@ def _lcp_and_crc32(prev: array.array, cur: array.array) -> Tuple[int, int]:
 
 
 def probe_gpu_memory() -> Dict[str, Any]:
+    """Native probe, then the shared nvidia-smi/Windows-counter fallback."""
+    res = _probe_gpu_memory_native()
+    if res or sys.platform == "darwin":
+        return res
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from gpu_mem import query_gpu_mem_mib
+    used = query_gpu_mem_mib()
+    return {"gpu_vram_used_mb": used, "memory_type": "dedicated"} if used is not None else {}
+
+
+def _probe_gpu_memory_native() -> Dict[str, Any]:
     """Query live GPU VRAM (CUDA via nvidia-smi) or Unified Memory (macOS via vm_stat/sysctl)."""
     if sys.platform == "darwin":
         try:

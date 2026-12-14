@@ -31,6 +31,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gpu_mem import query_gpu_mem_mib  # noqa: E402
+
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 SAMPLING = {
@@ -119,18 +122,6 @@ def evaluate_sanity(spec: Dict[str, Any], status: str, answer: str, calls: List[
         return {"category": category, "passed": False, "reason": f"not strict JSON: {exc}"}
     ok = same_json(val, expected["value"])
     return {"category": category, "passed": ok, "reason": "ok" if ok else "JSON mismatch"}
-
-
-def query_gpu_mem_mib() -> Optional[int]:
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            text=True,
-            timeout=3,
-        ).strip()
-        return int(out.splitlines()[0].strip())
-    except Exception:
-        return None
 
 
 def get_first_model_id(base_url: str, api_key: str) -> str:

@@ -32,7 +32,10 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from typing import Any, Dict, List, Optional, Tuple
+from gpu_mem import query_gpu_mem_mib  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -334,18 +337,6 @@ def build_16_prompts() -> List[Dict[str, Any]]:
             ),
         },
     ]
-
-
-def query_gpu_mem_mib() -> Optional[int]:
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            text=True,
-            timeout=3,
-        ).strip()
-        return int(out.splitlines()[0].strip())
-    except Exception:
-        return None
 
 
 def get_first_model_id(base_url: str, api_key: str) -> str:
