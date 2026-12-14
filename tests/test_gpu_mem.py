@@ -57,6 +57,14 @@ class GpuMemTests(unittest.TestCase):
                 {"gpu_vram_used_mb": 21504, "memory_type": "dedicated"},
             )
 
+    def test_serve_probe_does_not_grow_sys_path(self):
+        tools = str(Path(serve.__file__).resolve().parent)
+        with patch("subprocess.check_output", fake(FileNotFoundError())), patch("sys.platform", "win32"), \
+                patch.object(sys, "path", [x for x in sys.path if x != tools]):
+            serve.probe_gpu_memory()
+            serve.probe_gpu_memory()
+            self.assertLessEqual(sys.path.count(tools), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

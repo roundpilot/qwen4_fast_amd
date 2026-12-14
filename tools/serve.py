@@ -187,7 +187,9 @@ def probe_gpu_memory() -> Dict[str, Any]:
     res = _probe_gpu_memory_native()
     if res or sys.platform == "darwin":
         return res
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
     from gpu_mem import query_gpu_mem_mib
     used = query_gpu_mem_mib()
     return {"gpu_vram_used_mb": used, "memory_type": "dedicated"} if used is not None else {}
