@@ -1,12 +1,15 @@
 import json
 import os
 import socket
+import struct
 import sys
 import tempfile
 import textwrap
 import unittest
 from unittest import mock
 
+from tests.test_amd_gguf_inspect import make_gguf
+from tests.test_amd_run import make_exe
 from tools.amd import run as R
 
 SAME_FILE = R.SAME
@@ -146,7 +149,8 @@ class Risk(Base):
     for c in checks:
         if c == "r0" and NO_R0:
             continue
-        line = {"check": c.upper(), "pass": True, "metrics": {"longest_kernel_ms": LONGEST.get(c, 1.0)}, "note": ""}
+        line = {"check": c.upper(), "pass": R0_PASS if c == "r0" else True,
+                "metrics": {"longest_kernel_ms": LONGEST.get(c, 1.0)}, "note": ""}
         if c == "r1b":
             line["check"] = "R1b"
             line["metrics"].update(minutes=int(arg("--minutes")), aborts=R1B_ABORTS)
@@ -155,8 +159,8 @@ class Risk(Base):
     sys.exit(0 if all(c != "r1b" or R1B_ABORTS == 0 for c in checks) else 1)
     """
 
-    def selftest(self, no_r0=False, aborts=0):
-        return self.double("selftest", self.SELFTEST, NO_R0=no_r0, R1B_ABORTS=aborts,
+    def selftest(self, no_r0=False, aborts=0, r0_pass=True):
+        return self.double("selftest", self.SELFTEST, NO_R0=no_r0, R1B_ABORTS=aborts, R0_PASS=r0_pass,
                            LONGEST={"r5": 12.5, "r1b": 40.0, "r11": 0.4})
 
     def test_risk_passes_and_records_metrics(self):
@@ -177,6 +181,13 @@ class Risk(Base):
         rc, s, _ = self.run_cmd("risk", "--quick", selftest_exe=self.selftest(no_r0=True))
         self.assertEqual((rc, s["status"]), (1, "failed"))
         self.assertNotIn("r0", s["results"]["checks"])
+        self.assertEqual(s["failed_step"], "r0")
+        self.assertEqual([x["name"] for x in s["steps"]], ["selftest"])
+
+    def test_risk_fails_when_r0_does_not_pass(self):
+        rc, s, _ = self.run_cmd("risk", "--quick", selftest_exe=self.selftest(r0_pass=False))
+        self.assertEqual((rc, s["failed_step"]), (1, "r0"))
+        self.assertNotIn("selftest_r1b", [x["name"] for x in s["steps"]])
 
 
 ENGINE = """\
@@ -255,6 +266,18 @@ class RefSmoke(EngineBase):
         self.assertTrue(os.path.isfile(os.path.join(d, "heretic_v2.q4ep")))
 
 
+    def shape_fails(self, body):
+        R.TOOLS["eval_longctx"] = self.double("longctx_bad", body)
+        rc, s, _ = self.run_cmd("ref-smoke", engine_exe=self.engine())
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "shape"))
+
+    def test_ref_smoke_shape_crash_fails(self):
+        self.shape_fails(LONGCTX + "sys.exit(3)\n")
+
+    def test_ref_smoke_shape_missing_rate_fails(self):
+        self.shape_fails(LONGCTX.replace("[NOSPEC]", "[OTHER]"))
+
+
 class R9(EngineBase):
     def r9(self, chat, code):
         rc, s, _ = self.run_cmd("r9", engine_exe=self.engine(accept=[chat] * 4 + [code] * 4 + [4.0]))
@@ -302,16 +325,16 @@ print("  => CUSTOM: accuracy = %d/200 | exact_vs_ref = 200/200 | avg_tps = 1.0 t
 """
 
 KLD = """\
-rec = {"label": "mixed", "mean_kld": 0.02, "top1_match_pct": 97.1}
+rec = {"label": "mixed", "mean_kld": 0.02, "top1_match_pct": TOP1}
 with open(arg("--out"), "w") as f:
     json.dump({"tracks": {"assistant_chat": {"quants": [rec]}, "wikitext2_raw": {"quants": []}}}, f)
 """
 
 
 class GateB(EngineBase):
-    def gate_b(self, counts, *argv):
+    def gate_b(self, counts, *argv, top1=97.1):
         R.TOOLS["eval_accuracy"] = self.double("acc", ACC, COUNTS=counts)
-        R.TOOLS["eval_kld"] = self.double("kld", KLD)
+        R.TOOLS["eval_kld"] = self.double("kld", KLD, TOP1=top1)
         return self.run_cmd("gate-b", *argv, engine_exe=self.engine())
 
     def test_gate_b_int4_within_two(self):
@@ -322,11 +345,17 @@ class GateB(EngineBase):
         self.assertEqual((rc, s["status"]), (1, "failed"))
         self.assertFalse(s["results"]["int4_vs_int8"]["humaneval"]["pass"])
 
-    def mixed(self, fewer):
+    def mixed(self, fewer, top1=97.1):
         base = {"int8": (150, 180), "int4": (150, 180)}
         _, _, bdir = self.gate_b({"base": base})
         mixed = {"int8": (150 - fewer, 180), "int4": (150 - fewer, 180)}
-        return self.gate_b({"base": base, "mixed": mixed}, "--track", "mixed", "--baseline", bdir)
+        return self.gate_b({"base": base, "mixed": mixed}, "--track", "mixed", "--baseline", bdir, top1=top1)
+
+    def test_gate_b_failed_agreement_fails_run(self):
+        rc, s, _ = self.mixed(0, top1=90.0)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "agreement"))
+        self.assertFalse(s["results"]["agreement"]["pass"])
+        self.assertEqual(s["results"]["agreement_status"], "proposal")
 
     def test_gate_b_mixed_four_of_364(self):
         rc, s, _ = self.mixed(4)
@@ -362,6 +391,34 @@ with open(CMDS, "a") as f:
 """ + SERVER
 
 
+STDV1 = """\
+with open(arg("--out"), "w") as f:
+    json.dump({"performance": {"x": 1}, "sanity": {"y": 2}}, f)
+"""
+
+LLAMA = """\
+import http.server
+PORT = int(arg("--port"))
+COUNT = [0]
+class H(http.server.BaseHTTPRequestHandler):
+    def _send(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        self._send({})
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self._send({"tokens": TOKENS[COUNT[0] % len(TOKENS)]})
+        COUNT[0] += 1
+    def log_message(self, *a):
+        pass
+http.server.HTTPServer(("127.0.0.1", PORT), H).serve_forever()
+"""
+
+
 class H2H(Base):
     LIGHT = "mixed 3-bit, 16 layers"
 
@@ -373,9 +430,10 @@ class H2H(Base):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def h2h(self, s_dec=200.0, scale_246k=0.9, err_label="", track=SAME_FILE):
+    def h2h(self, s_dec=200.0, scale_246k=0.9, err_label="", track=SAME_FILE, corpus=False, strata_only=False,
+            llama=None):
         # one run per scenario, shared by the tests that read it
-        key = (s_dec, scale_246k, err_label, track)
+        key = (s_dec, scale_246k, err_label, track, corpus, strata_only, repr(llama))
         if key not in self.runs:
             self.d = os.path.join(self.tmp.name, str(len(self.runs)))
             self.root = os.path.join(self.d, "bench")
@@ -387,12 +445,25 @@ class H2H(Base):
             R.TOOLS["bench_a2a_strata"] = self.double("bench", BENCH, DEC={"strata": s_dec, "qwen4": 400.0},
                                                       PF={"strata": 2200.0, "qwen4": 5000.0},
                                                       DEC_246K_SCALE=scale_246k, ERR_LABEL=err_label)
+            R.TOOLS["bench_standard_v1_a2a"] = self.double("stdv1", STDV1)
+            extra, cfg = [], {}
+            if corpus:
+                cfg["standard_v1_corpus"] = os.path.join(self.d, "corpus")
+                os.makedirs(cfg["standard_v1_corpus"])
+                open(os.path.join(cfg["standard_v1_corpus"], "MANIFEST.sha256"), "w").close()
+            if strata_only:
+                extra.append("--strata-only")
+            if llama is not None:
+                extra.append("--sanity-llama")
+                cfg["llama_server_exe"] = self.double("llama", LLAMA, TOKENS=llama)
+            engine = self.double("engine", ENGINE, MISMATCH=False, ACCEPT=None, PARITY_LINES={}, DIFF_MODE=None) \
+                if llama is not None else self.double("engine", "")
             with mock.patch.object(R, "BENCH_DIR", self.root), mock.patch.object(R, "POLL_S", 0.05):
-                rc, s, d = self.run_cmd("h2h", "--track", track, engine_exe=self.double("engine", ""),
+                rc, s, d = self.run_cmd("h2h", "--track", track, *extra, engine_exe=engine,
                                         strata_launch_script=launch, strata_url=f"http://127.0.0.1:{sp}",
-                                        qwen4_url=f"http://127.0.0.1:{qp}")
-            with open(order) as f, open(cmds) as g:
-                self.runs[key] = (rc, s, d, f.read().split(), g.read().splitlines(), launch)
+                                        qwen4_url=f"http://127.0.0.1:{qp}", **cfg)
+            read = lambda path: open(path).read() if os.path.exists(path) else ""
+            self.runs[key] = (rc, s, d, read(order).split(), read(cmds).splitlines(), launch)
         return self.runs[key]
 
     def test_h2h_alternates_engines(self):
@@ -442,6 +513,149 @@ class H2H(Base):
         self.assertEqual(j["prefill"]["246k"]["strata"]["median"], 2200.0)
         self.assertEqual(j["chat_decode"]["246k"]["multiple"]["qwen4"], 2.0)
         self.assertEqual(s["results"]["claim"]["qwen4"], "decode 2.00x, track same file")
+
+    def test_h2h_strata_only_runs_one_engine(self):
+        rc, s, _, order, cmds, _ = self.h2h(strata_only=True)
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        self.assertEqual(list(s["results"]["engines"]), ["strata"])
+        self.assertEqual(set(s["results"]["start_order"]), {"strata"})
+        self.assertEqual((set(order), cmds), ({"S"}, []))
+        self.assertEqual(s["results"]["claim"], {})
+
+    def test_h2h_standard_v1_with_corpus(self):
+        rc, s, d, *_ = self.h2h(strata_only=True, corpus=True)
+        self.assertEqual(rc, 0)
+        sv = s["results"]["engines"]["strata"]["standard_v1"]
+        self.assertEqual(sv, {"performance": {"x": 1}, "sanity": {"y": 2}, "source": "strata_standard_v1.json"})
+        self.assertIn("strata_standard_v1", [x["name"] for x in s["steps"]])
+
+    def test_h2h_standard_v1_skipped_without_corpus(self):
+        rc, s, *_ = self.h2h(strata_only=True)
+        self.assertEqual(s["results"]["engines"]["strata"]["standard_v1"], "skipped: no corpus")
+        self.assertNotIn("strata_standard_v1", [x["name"] for x in s["steps"]])
+
+    def test_h2h_sanity_llama_reports_divergence_and_length_mismatch(self):
+        tokens = [[5, 5, 5, 5], [5, 5, 9, 5], [5, 5, 5, 5, 6], []]
+        rc, s, *_ = self.h2h(strata_only=True, llama=tokens)
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        got = s["results"]["sanity_llama"]
+        self.assertEqual(got["label"], "sanity only")
+        rows = got["prompts"][:4]
+        self.assertEqual([r["first_divergence"] for r in rows], [None, 2, 4, 0])
+        self.assertEqual([(r["n_reference"], r["n_llama"]) for r in rows], [(4, 4), (4, 4), (4, 5), (4, 0)])
+
+
+class MixedPlan(Base):
+    def files(self, dst_type=18):
+        def exps(t, nb):
+            return [(f"blk.1.ffn_{k}_exps.weight", t, [256, 2], nb) for k in ("gate", "up", "down")]
+        paths = {n: os.path.join(self.d, n + ".gguf") for n in ("src", "dst", "ple")}
+        make_gguf(paths["src"], exps(23, 272))
+        make_gguf(paths["dst"], exps(dst_type, 196 if dst_type == 18 else 272))
+        make_gguf(paths["ple"], [("per_layer_token_embd.weight", 20, [128, 4], 72 * 4)])
+        lay = os.path.join(self.d, "layers.json")
+        with open(lay, "w") as f:
+            json.dump([1], f)
+        return paths, lay
+
+    def plan(self, share):
+        paths, _ = self.files()
+        prof = os.path.join(self.d, "p.q4ep")
+        with open(prof, "wb") as f:
+            f.write(struct.pack("<I", 0x50453451) + struct.pack("<10240I", *range(10240)))
+        return self.run_cmd("mixed-plan", "--profile", prof, "--share", share, trunk_gguf=paths["src"])
+
+    def test_plan_records_layers_and_one_line_command(self):
+        with mock.patch("sys.stdout"):
+            rc, s, _ = self.plan("0.25")
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        res = s["results"]
+        self.assertEqual(len(res["layers"]["value"]), 10)
+        cmd = res["quantize_command"]["value"]
+        self.assertNotIn("\n", cmd)
+        self.assertIn("--tensor-type", cmd)
+        self.assertEqual(res["quantize_argv"][-1], "COPY")
+
+    def test_plan_bad_share_fails_plan_step(self):
+        rc, s, _ = self.plan("0.9")
+        self.assertEqual((rc, s["failed_step"]), (1, "plan"))
+
+    def verify(self, load_rc=0, dst_type=18):
+        paths, lay = self.files(dst_type)
+        engine = self.double("engine", f"""\
+        print("Experts resident: 10/10")
+        print("VRAM used: 10.0 / 24.0 GiB (14.0 GiB free)")
+        sys.exit({load_rc})
+        """)
+        return self.run_cmd("mixed-plan", "--verify", "--layers", lay, engine_exe=engine, trunk_gguf=paths["src"],
+                            mixed_trunk_gguf=paths["dst"], ple_gguf=paths["ple"],
+                            gguf_check_exe=make_exe(os.path.join(self.d, "chk"), 0))
+
+    def test_verify_passes(self):
+        rc, s, _ = self.verify()
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        self.assertTrue(s["results"]["verify"]["pass"])
+        self.assertEqual(s["results"]["experts_resident"]["value"], [10, 10])
+
+    def test_verify_load_failure_fails(self):
+        rc, s, _ = self.verify(load_rc=3)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "load"))
+
+    def test_verify_wrong_output_type_fails_verify(self):
+        rc, s, _ = self.verify(dst_type=23)
+        self.assertEqual((rc, s["failed_step"]), (1, "verify"))
+
+
+class Replay(Base):
+    def trace_dir(self, name, out=5):
+        d = os.path.join(self.d, name)
+        os.makedirs(d)
+        step = {"step": 0, "kind": "nospec", "pos": 3, "n": 1, "in_ids": [1], "out_ids": [out],
+                "top64_ids": [[out, 9]], "top64_logits": [[2.0, 1.0]], "hash": {"kv_rows": "ab"}}
+        with open(os.path.join(d, "steps.jsonl"), "w") as f:
+            f.write(json.dumps(step) + "\n")
+        return d
+
+    def test_replay_equal_traces_pass(self):
+        a, b = self.trace_dir("a"), self.trace_dir("b")
+        rc, s, _ = self.run_cmd("replay", a, b)
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        self.assertEqual((s["results"]["ref"], s["results"]["cand"]), (a, b))
+
+    def test_replay_difference_fails_compare(self):
+        rc, s, _ = self.run_cmd("replay", self.trace_dir("a"), self.trace_dir("b", out=6))
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "compare"))
+        self.assertFalse(s["results"]["pass"])
+
+
+class Preflight(Base):
+    def stops(self, argv, drop=(), **cfg):
+        path = os.path.join(self.d, "home.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({**{k: v for k, v in self.cfg.items() if k not in drop}, **cfg}, f)
+        with mock.patch.object(R, "BENCH_DIR", self.root), mock.patch("sys.stderr"):
+            self.assertEqual(R.main(argv + ["--config", path]), 2)
+        self.assertFalse(os.path.exists(self.root))
+
+    def h2h_cfg(self, **kw):
+        return {"engine_exe": self.double("engine", ""), "strata_launch_script": self.double("launch", ""),
+                "strata_url": "http://127.0.0.1:1", "qwen4_url": "http://127.0.0.1:2", **kw}
+
+    def test_h2h_bad_urls_stop_before_run(self):
+        self.stops(["h2h"], **self.h2h_cfg(strata_url="https://127.0.0.1:1"))
+        self.stops(["h2h"], **self.h2h_cfg(qwen4_url="http://localhost:2"))
+
+    def test_mixed_plan_missing_output_path_stops_before_run(self):
+        prof = os.path.join(self.d, "p.q4ep")
+        open(prof, "wb").close()
+        self.stops(["mixed-plan", "--profile", prof, "--share", "0.25"], drop=("mixed_trunk_gguf",))
+
+    def test_mixed_verify_bad_layers_stop_before_run(self):
+        for lay in (os.path.join(self.d, "none.json"), self.cfg["trunk_gguf"]):
+            self.stops(["mixed-plan", "--verify", "--layers", lay], engine_exe=self.double("engine", ""))
+
+    def test_replay_missing_trace_dir_stops_before_run(self):
+        self.stops(["replay", os.path.join(self.d, "a"), os.path.join(self.d, "b")])
 
 
 if __name__ == "__main__":

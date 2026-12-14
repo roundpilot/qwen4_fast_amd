@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
@@ -130,6 +131,33 @@ class T(unittest.TestCase):
             with self.assertRaises(OSError):
                 os.kill(pid, 0)
 
+    def test_timeout_stops_grandchild(self):
+        beat = os.path.join(self.d, "beat")
+        kid = f"import time\nfor _ in range(100):\n    open({beat!r}, 'a').write('x')\n    time.sleep(0.1)"
+        code = f"import subprocess,sys,time;subprocess.Popen([sys.executable,'-c',{kid!r}]);time.sleep(30)"
+        r, t0 = self.new(), time.time()
+        with self.assertRaises(R.StepFailed):
+            r.step("slow", child(code), 2)
+        self.assertLess(time.time() - t0, 6)
+        n = os.path.getsize(beat)
+        time.sleep(0.8)
+        self.assertEqual(os.path.getsize(beat), n)
+
+    def test_served_start_failure_names_step(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        with self.assertRaises(RuntimeError):
+            with self.new() as r, R._served(r, "srv", child("import sys;sys.exit(1)"), f"http://127.0.0.1:{port}"):
+                pass
+        self.assertEqual(self.summary(r)["failed_step"], "srv")
+
+    def test_hip_r0_skips_noise_and_launches_script(self):
+        exe = os.path.join(self.d, "selftest.py")
+        with open(exe, "w") as f:
+            f.write("import json\nprint('noise')\nprint('{bad')\nprint(json.dumps({'check': 'R0', 'pass': True}))\n")
+        self.assertEqual(R._hip_r0(exe), {"check": "R0", "pass": True})
+
     def test_exception_still_writes_summary(self):
         with self.assertRaises(RuntimeError):
             with self.new() as r:
@@ -174,6 +202,12 @@ class T(unittest.TestCase):
         with open(os.path.join(self.root, name, "summary.json")) as f:
             s = json.load(f)
         self.assertEqual((s["status"], s["failed_step"]), ("failed", "trunk_loader"))
+
+    def test_local_requires_http_loopback(self):
+        self.assertEqual(R._local("http://127.0.0.1:8080"), 8080)
+        for bad in ("https://127.0.0.1:8080", "ftp://127.0.0.1:8080", "http://localhost:8080", "http://127.0.0.1", ""):
+            with self.assertRaises(ValueError, msg=bad):
+                R._local(bad)
 
     def test_main_names_missing_key_before_any_step(self):
         cfg = self.cfg_file(python=sys.executable)

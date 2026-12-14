@@ -82,10 +82,13 @@ _PS_ENV = (
 
 def _hip_r0(exe):
     try:
-        out = subprocess.run([exe, "--check", "r0"], capture_output=True, text=True, timeout=60).stdout
+        out = subprocess.run(_launch(exe) + ["--check", "r0"], capture_output=True, text=True, timeout=60).stdout
         for line in out.splitlines():
-            d = json.loads(line)
-            if str(d.get("check", "")).lower() == "r0":
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(d, dict) and str(d.get("check", "")).lower() == "r0":
                 return d
     except Exception:
         pass
@@ -167,21 +170,17 @@ class Run:
         with open(log_path, "w", encoding="utf-8", buffering=1) as log:
             p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                  text=True, encoding="utf-8", errors="replace", bufsize=1,
-                                 env={**os.environ, "PYTHONUTF8": "1", **(env or {})})
+                                 env={**os.environ, "PYTHONUTF8": "1", **(env or {})},
+                                 start_new_session=os.name != "nt")
             t = threading.Thread(target=self._tee, args=(p.stdout, log), daemon=True)
             t.start()
             try:
                 p.wait(timeout=timeout_s)
             except subprocess.TimeoutExpired:
                 timed_out = True
-            except BaseException:
-                p.kill()
-                p.wait()
-                raise
             finally:
                 if p.poll() is None:
-                    p.kill()
-                    p.wait()
+                    _stop_tree(p)
                 t.join(5)
                 p.stdout.close()
         res = StepResult(p.returncode, log_path, round(time.time() - t0, 2))
@@ -293,10 +292,7 @@ def _suite():
     return bench_a2a_strata
 
 
-def cmd_risk(run, cfg, args):
-    exe, minutes = _launch(cfg["selftest_exe"]), 2 if args.quick else 30
-    logs = [run.step("selftest", exe + ["--check", "r0,r1,r2,r3a,r3b,r4,r5,r11"], STEP_S),
-            run.step("selftest_r1b", exe + ["--check", "r1b", "--minutes", str(minutes)], minutes * 60 + 900)]
+def _checks(logs):
     checks = {}
     for res in logs:
         for ln in _grep(res.log_path, "{"):
@@ -306,13 +302,27 @@ def cmd_risk(run, cfg, args):
                 continue
             if isinstance(d, dict) and "check" in d:
                 checks[str(d["check"]).lower()] = {**d, "source": os.path.basename(res.log_path)}
+    return checks
+
+
+def _risk_finish(run, checks, failed):
     kern = [(c["metrics"]["longest_kernel_ms"], k, c["source"]) for k, c in checks.items()
             if isinstance(c.get("metrics"), dict) and isinstance(c["metrics"].get("longest_kernel_ms"), (int, float))]
     top = max(kern, default=None)
-    bad = ["r0"] if "r0" not in checks else []
-    bad += [k for k in ("r1b", "r3a", "r5", "r11") if checks.get(k, {}).get("pass") is not True]
     run.finish({"checks": checks, "longest_kernel_ms": dict(zip(("value", "check", "source"), top)) if top else None},
-               failed=bad[0] if bad else None)
+               failed=failed)
+
+
+def cmd_risk(run, cfg, args):
+    exe, minutes = _launch(cfg["selftest_exe"]), 2 if args.quick else 30
+    logs = [run.step("selftest", exe + ["--check", "r0,r1,r2,r3a,r3b,r4,r5,r11"], STEP_S)]
+    checks = _checks(logs)
+    if checks.get("r0", {}).get("pass") is not True:
+        return _risk_finish(run, checks, "r0")
+    logs.append(run.step("selftest_r1b", exe + ["--check", "r1b", "--minutes", str(minutes)], minutes * 60 + 900))
+    checks = _checks(logs)
+    bad = [k for k in ("r1b", "r3a", "r5", "r11") if checks.get(k, {}).get("pass") is not True]
+    _risk_finish(run, checks, bad[0] if bad else None)
 
 
 def _pf_chunk_max(path, prompt_no):
@@ -360,7 +370,8 @@ def cmd_ref_smoke(run, cfg, args):
                 "tokens_per_round": {"value": st["tokens_per_round"], "source": src},
                 "expert_profile": os.path.basename(prof), "reference_rates": rates,
                 "longest_kernel_ms": {"value": _pf_chunk_max(sh.log_path, 3), "source": "shape.log"}},
-               failed="compare_d1_d2" if not det["pass"] else None if neutral else "untraced")
+               failed="compare_d1_d2" if not det["pass"] else "untraced" if not neutral else
+               "shape" if sh.rc or len(rates) != 3 else None)
 
 
 def cmd_r9(run, cfg, args):
@@ -495,6 +506,7 @@ def cmd_gate_b(run, cfg, args):
         agree["pass"] = agree["top1_match_pct"] >= g["top1_min_pct"] and agree["kld"] <= g["kld_max"]
         results.update(baseline=args.baseline, lighter_vs_baseline=lighter, agreement=agree,
                        agreement_status="proposal")
+        bad += [] if agree["pass"] else ["agreement"]
     run.finish(results, failed=bad[0] if bad else None)
 
 
@@ -512,8 +524,6 @@ def cmd_mixed_plan(run, cfg, args):
     mt = lambda *a: [cfg.get("python") or sys.executable, "-m", "tools.amd.mixed_track", *a]
     env = {"PYTHONPATH": REPO}
     if not args.verify:
-        if not cfg.get("mixed_trunk_gguf"):
-            raise ValueError("config key 'mixed_trunk_gguf': missing or empty")
         layers = os.path.join(run.dir, "layers.json")
         run.step("plan", mt("plan", "--profile", args.profile, "--share", str(args.share), "--out", layers), 600,
                  env=env, required=True)
@@ -521,12 +531,13 @@ def cmd_mixed_plan(run, cfg, args):
                                      cfg["trunk_gguf"], "--dst", cfg["mixed_trunk_gguf"], "--layers", layers), 1800,
                        env=env, required=True)
         with open(res.log_path, encoding="utf-8") as f:
-            command = f.read().strip()
+            command, argv_line = (f.read().splitlines() + ["", ""])[:2]
         with open(layers, encoding="utf-8") as f:
             chosen = json.load(f)
         print(command)
         run.finish({"layers": {"value": chosen, "source": "layers.json"}, "share": args.share,
-                    "quantize_command": {"value": command, "source": "command.log"}})
+                    "quantize_command": {"value": command, "source": "command.log"},
+                    "quantize_argv": json.loads(argv_line)})
         return
     with open(args.layers, encoding="utf-8") as f:
         chosen = json.load(f)
@@ -541,7 +552,7 @@ def cmd_mixed_plan(run, cfg, args):
     vr = re.search(r"VRAM used: ([\d.]+) / ([\d.]+) GiB \(([\d.]+) GiB free\)", text)
     vram = {"used_mib": round(float(vr[1]) * 1024), "free_mib": round(float(vr[3]) * 1024), "source": "load.log"} \
         if vr else None
-    ok_load = bool(ex and vr) and ex[1] == ex[2] and vram["free_mib"] >= 1024
+    ok_load = load.rc == 0 and bool(ex and vr) and ex[1] == ex[2] and vram["free_mib"] >= 1024
     run.finish({"layers": {"value": chosen, "source": args.layers},
                 "verify": {"pass": v.rc == 0, "source": "verify.log"}, "check_model": model,
                 "experts_resident": {"value": [int(ex[1]), int(ex[2])] if ex else None, "source": "load.log"},
@@ -553,7 +564,7 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 def _local(url):
     u = urllib.parse.urlsplit(url or "")
-    if u.hostname != "127.0.0.1" or not u.port:
+    if u.scheme != "http" or u.hostname != "127.0.0.1" or not u.port:
         raise ValueError(f"{url}: must be http://127.0.0.1:<port>")
     return u.port
 
@@ -597,6 +608,7 @@ def _stop_tree(p):
 
 @contextlib.contextmanager
 def _served(run, label, argv, url, cwd=None):
+    run.current = label
     if _answers(url):
         raise RuntimeError(f"{label}: {url} answers before start")
     entry = {"name": label, "rc": None, "seconds": None, "log": label + ".log", "timed_out": False}
@@ -617,6 +629,7 @@ def _served(run, label, argv, url, cwd=None):
         finally:
             _stop_tree(p)
             entry.update(rc=p.returncode, seconds=round(time.time() - t0, 2))
+    run.current = label
     t1 = time.time()
     while _answers(url, 2):
         if time.time() - t1 > 30:
@@ -703,6 +716,8 @@ def _sanity_llama(run, cfg):
     out = []
     for i, (a, b) in enumerate(zip(_ids(ref.log_path, "ALL_NOSPEC_IDS"), got)):
         div = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), None)
+        if div is None and len(a) != len(b):
+            div = min(len(a), len(b))
         out.append({"prompt": i, "first_divergence": div, "n_reference": len(a), "n_llama": len(b)})
     return {"prompts": out, "source": ["sanity_reference.log", "sanity_llama.log"], "label": "sanity only"}
 
@@ -832,6 +847,9 @@ def cmd_h2h(run, cfg, args):
 def _replay_keys(a):
     if len(a.paths) != 2:
         raise ValueError("replay needs REF and CAND trace directories")
+    for d in a.paths:
+        if not os.path.isfile(os.path.join(d, "steps.jsonl")):
+            raise ValueError(f"replay: no steps.jsonl in {d}")
     return []
 
 
@@ -840,6 +858,27 @@ def cmd_replay(run, cfg, args):
     res = run.call("compare", lambda: trace.compare(trace.read_trace(ref), trace.read_trace(cand), False))
     run.finish({**res, "ref": ref, "cand": cand, "source": "compare.log"}, failed=None if res["pass"] else "compare")
 
+
+def _h2h_check(cfg, a):
+    _local(cfg.get("strata_url"))
+    if not a.strata_only:
+        _local(cfg.get("qwen4_url"))
+
+
+def _mixed_check(cfg, a):
+    if a.verify:
+        try:
+            with open(a.layers, encoding="utf-8") as f:
+                layers = json.load(f)
+        except (OSError, ValueError) as e:
+            raise ValueError(f"--layers {a.layers}: {e}")
+        if not isinstance(layers, list) or not all(isinstance(x, int) for x in layers):
+            raise ValueError(f"--layers {a.layers}: not a list of layer numbers")
+    elif not isinstance(cfg.get("mixed_trunk_gguf"), str) or not cfg["mixed_trunk_gguf"]:
+        raise ValueError("config key 'mixed_trunk_gguf': missing or empty")
+
+
+CHECKS = {"h2h": _h2h_check, "mixed-plan": _mixed_check}
 
 SUBCOMMANDS = {
     "check-model": (["trunk_gguf", "ple_gguf", "gguf_check_exe"], cmd_check_model),
@@ -874,6 +913,8 @@ def main(argv=None):
     required, fn = SUBCOMMANDS[a.subcommand]
     try:
         cfg = load_config(a.config, required(a) if callable(required) else required)
+        if a.subcommand in CHECKS:
+            CHECKS[a.subcommand](cfg, a)
     except (ValueError, OSError) as e:
         print(e, file=sys.stderr)
         return 2
