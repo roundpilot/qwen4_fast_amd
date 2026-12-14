@@ -8,10 +8,16 @@
 //     -gencode arch=compute_120,code=sm_120 \
 //     csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
 
+#ifdef Q4_AMD_HIP
+#include "amd/compat_hip.hpp"
+#include "amd/defaults_amd.hpp"
+#include <rocblas/rocblas.h>
+#else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
+#endif
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -164,6 +170,30 @@ using namespace q4iq;
     } \
 } while(0)
 
+#ifdef Q4_AMD_HIP
+#define ROCBLAS_CHECK(call) do { \
+    rocblas_status _s = (call); \
+    if (_s != rocblas_status_success) { \
+        fprintf(stderr, "ROCBLAS ERROR %s:%d: %s\n", __FILE__, __LINE__, rocblas_status_to_string(_s)); \
+        std::exit(1); \
+    } \
+} while(0)
+
+// Reference BLAS route: operands widened to FP32, the result narrowed (RN) to the type the site writes.
+__device__ __forceinline__ float amd_to_f32(half v) { return __half2float(v); }
+__device__ __forceinline__ float amd_to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
+__device__ __forceinline__ float amd_to_f32(float v) { return v; }
+__device__ __forceinline__ void amd_store(half* p, float v) { *p = __float2half(v); }
+__device__ __forceinline__ void amd_store(__nv_bfloat16* p, float v) { *p = __float2bfloat16(v); }
+__device__ __forceinline__ void amd_store(float* p, float v) { *p = v; }
+
+template <class S, class D>
+__global__ void __launch_bounds__(256) k_amd_convert(const S* __restrict__ src, D* __restrict__ dst, size_t n) {
+    size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) amd_store(dst + i, amd_to_f32(src[i]));
+}
+
+#endif
 #include "prefix_cache.cuh"  // after CUDA_CHECK so its memcpys are checked; PR #8/#6 (see header)
 
 static inline size_t align256(size_t x) { return (x + 255ULL) & ~255ULL; }
@@ -304,6 +334,9 @@ struct GMat {
     size_t row_bytes   = 0;
     size_t nbytes      = 0;
     bool is_s8tc       = false;
+#ifdef Q4_AMD_HIP
+    std::string name;  // named when a call does not fit the FP32 BLAS scratch
+#endif
 
     GMat slice_rows(int row0, int new_N) const {
         GMat m = *this;
@@ -410,8 +443,14 @@ struct Qwen4IQEngine {
     int*         d_gpu_cold_ids    = nullptr;
     struct CapBucket { size_t cap = 0; std::vector<int> slots; };
     std::vector<CapBucket> cap_buckets;
+#ifdef Q4_AMD_HIP
+    rocblas_handle rocblas_h = nullptr;
+    float *d_amd_W_f32 = nullptr, *d_amd_X_f32 = nullptr, *d_amd_Y_f32 = nullptr;
+    size_t amd_w_cap = 0, amd_xy_cap = 0;  // element capacities
+#else
     cublasHandle_t cublas_h  = nullptr;
     void* d_cublas_ws = nullptr;
+#endif
     int max_seq = 65536;
     int max_groups = 16384;
     bool qsa_packed_i8_prefill = false;
@@ -710,12 +749,37 @@ struct Qwen4IQEngine {
     cudaGraphExec_t graph_commit[8]{};
     cudaGraphExec_t graph_commit_tree[8]{};
     bool graphs_captured = false;
+#ifdef Q4_AMD_HIP
+    bool amd_tree_mega = false;  // read by the stored verify closures at replay
+#endif
 
     int cur_pos = 0;
     int df_ctx_len = 0;
     int vram_experts = 0;
     int total_experts = NUM_LAYERS * NUM_EXPERTS;
 
+#ifdef Q4_AMD_HIP
+    // Y[B, N] = X[B, K] * W[N, K]^T through rocblas_sgemm on FP32 copies; same transposes and dimensions as cuBLAS.
+    template <class TW, class TX, class TY>
+    void amd_gemm_f32(const GMat& W, int N, int B, int K, const TW* w, const TX* x, TY* y) {
+        constexpr bool y_f32 = std::is_same<TY, float>::value;
+        const size_t nw = (size_t)N * K, nx = (size_t)B * K, ny = (size_t)B * N;
+        if (nw > amd_w_cap || nx > amd_xy_cap || (!y_f32 && ny > amd_xy_cap)) {
+            fprintf(stderr, "ERROR: tensor '%s' [%d x %d] at B=%d does not fit the FP32 BLAS scratch\n",
+                    W.name.c_str(), N, K, B);
+            std::exit(1);
+        }
+        k_amd_convert<<<(nw + 255) / 256, 256, 0, stream>>>(w, d_amd_W_f32, nw);
+        k_amd_convert<<<(nx + 255) / 256, 256, 0, stream>>>(x, d_amd_X_f32, nx);
+        float* yf = d_amd_Y_f32;
+        if constexpr (y_f32) yf = y;
+        const float one = 1.0f, zero = 0.0f;
+        ROCBLAS_CHECK(rocblas_sgemm(rocblas_h, rocblas_operation_transpose, rocblas_operation_none,
+                                    N, B, K, &one, d_amd_W_f32, K, d_amd_X_f32, K, &zero, yf, N));
+        if constexpr (!y_f32) k_amd_convert<<<(ny + 255) / 256, 256, 0, stream>>>(yf, y, ny);
+    }
+
+#endif
     // ========================================================================
     // Universal Matrix Multiply Dispatcher (Wave 4.5: s8tc_packed + BF16-TC + cuBLAS BF16-TC!)
     // ========================================================================
@@ -864,6 +928,9 @@ struct Qwen4IQEngine {
             #define CALL_DQ_S8H(GT) k_dequant_s8tc_to_half<GT><<<(total_w + 3) / 4, 128, 0, stream>>>(W.ptr, W_h, W.N, W.K)
             DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_S8H);
             #undef CALL_DQ_S8H
+#ifdef Q4_AMD_HIP
+            amd_gemm_f32(W, W.N, B, W.K, W_h, d_pf_A_f16, reinterpret_cast<half*>(Y));
+#else
             half al16 = __float2half(1.0f), be16 = __float2half(0.0f);
             CUBLAS_CHECK(cublasGemmEx(
                 cublas_h,
@@ -876,6 +943,7 @@ struct Qwen4IQEngine {
                 Y,          CUDA_R_16F, W.N,
                 CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
             ));
+#endif
             size_t n_y = (size_t)B * W.N;
             k_half_to_bf16_inplace<<<(n_y + 1023) / 1024, 256, 0, stream>>>(Y, n_y);
             return;
@@ -910,6 +978,10 @@ struct Qwen4IQEngine {
             W_bf = d_pf_W_bf16;
         }
 
+#ifdef Q4_AMD_HIP
+        if (out_f32) amd_gemm_f32(W, N_eff, B, W.K, W_bf, X_bf16, reinterpret_cast<float*>(Y));
+        else         amd_gemm_f32(W, N_eff, B, W.K, W_bf, X_bf16, reinterpret_cast<__nv_bfloat16*>(Y));
+#else
         float alpha = 1.0f, beta = 0.0f;
         CUBLAS_CHECK(cublasGemmEx(
             cublas_h,
@@ -922,6 +994,7 @@ struct Qwen4IQEngine {
             Y, out_f32 ? CUDA_R_32F : CUDA_R_16BF, N_eff,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
         ));
+#endif
     }
 
     // ========================================================================
@@ -954,10 +1027,15 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_stage_join, cudaEventDisableTiming));
         if (const char* ev = std::getenv("QWEN4_GPU_UVA_MIN")) uva_cold_min = std::atoi(ev);
         if (const char* ev = std::getenv("QWEN4_GPU_COLD_PCT")) gpu_cold_pct = std::atoi(ev);
+#ifdef Q4_AMD_HIP
+        ROCBLAS_CHECK(rocblas_create_handle(&rocblas_h));
+        ROCBLAS_CHECK(rocblas_set_stream(rocblas_h, stream));
+#else
         CUBLAS_CHECK(cublasCreate(&cublas_h));
         CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
         CUDA_CHECK(cudaMalloc(&d_cublas_ws, 4ULL << 20));
         CUBLAS_CHECK(cublasSetWorkspace(cublas_h, d_cublas_ws, 4ULL << 20));
+#endif
         cvec_scale_mult = cvec_scale;
 
         cudaDeviceProp prop{};
@@ -1122,6 +1200,9 @@ struct Qwen4IQEngine {
             m.nbytes = e.nbytes;
             m.row_bytes = (m.N > 0) ? (e.nbytes / (size_t)m.N) : 0;
             m.is_s8tc = is_packed[name];
+#ifdef Q4_AMD_HIP
+            m.name = name;
+#endif
             return m;
         };
         auto get_f32 = [&](const std::string& name) -> const float* {
@@ -1277,6 +1358,9 @@ struct Qwen4IQEngine {
                 m.N = (int)e.shape[0]; m.K = (e.ndim >= 2) ? (int)e.shape[1] : 1;
                 m.nbytes = e.nbytes; m.row_bytes = e.nbytes / (size_t)m.N;
                 m.is_s8tc = df_packed[name];
+#ifdef Q4_AMD_HIP
+                m.name = name;
+#endif
                 return m;
             };
             df_fc        = df_mat("fc");
@@ -1367,7 +1451,11 @@ struct Qwen4IQEngine {
                 ple_direct_mode = true;
                 ple_stage_rows = (size_t)std::max(std::max(pf_chunk, max_verify_T), 8) * 16;
                 CUDA_CHECK(cudaHostAlloc(&h_ple_stage, ple_stage_rows * ple_row_bytes, cudaHostAllocMapped));
+#ifdef Q4_AMD_HIP
+                CUDA_CHECK(cudaMalloc(&d_ple_stage, ple_stage_rows * ple_row_bytes));
+#else
                 CUDA_CHECK(cudaHostGetDevicePointer(&d_ple_stage, h_ple_stage, 0));
+#endif
                 ple_row_scratch.resize(ple_stage_rows);
                 CUDA_CHECK(cudaEventCreateWithFlags(&ple_stage_ev, cudaEventDisableTiming));
                 if (ple_cache_rows && !ple_direct.set_row_cache(ple_cache_rows, derr)) {
@@ -1495,7 +1583,11 @@ struct Qwen4IQEngine {
                 all_hybrid = false;
             }
         }
+#ifdef Q4_AMD_HIP
+        bool want_hybrid = q4amd::WANT_HYBRID && (all_exp_aligned_bytes > avail_for_exp) && all_hybrid;
+#else
         bool want_hybrid = (all_exp_aligned_bytes > avail_for_exp) && all_hybrid;
+#endif
         size_t stage_reserve = want_hybrid ? (2ULL * PF_STAGE_CAP * max_bsz_a + (4ULL << 20)) : 0ULL;
         if (want_hybrid && avail_for_exp > stage_reserve + (256ULL << 20)) {
             avail_for_exp -= stage_reserve;
@@ -1729,9 +1821,16 @@ struct Qwen4IQEngine {
             printf("Wave 9 Hybrid Offload ON: %d CPU threads (%s) + %d-slot Adaptive VRAM Cache + 2x%d DMA Prefill Staging\n",
                    cpu_pool.n_threads, cpu_pool.use_avx2 ? "AVX2+FMA exact-INT8" : "scalar", vram_experts, PF_STAGE_CAP);
         }
+#ifdef Q4_AMD_HIP
+        printf("Ready! %s (%s) max_seq=%d (%s KV, QSA-Top2048 INT8-TC) | VRAM used: %.2f / %.2f GiB (%.2f GiB free)\n",
+               prop.name, prop.gcnArchName, max_seq, kv_str,
+               (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, free_b / 1073741824.0);
+#else
         printf("Ready! max_seq=%d (%s KV, QSA-Top2048 INT8-TC) | VRAM used: %.2f / %.2f GiB (%.2f GiB free)\n",
                max_seq, kv_str, (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, free_b / 1073741824.0);
+#endif
 
+#ifndef Q4_AMD_HIP
         // Warm up cuBLAS BF16-TC + FP16-TC kernels during init() so the very first cold prefill pays ZERO JIT overhead!
         {
             float al = 1.0f, be = 0.0f;
@@ -1750,6 +1849,7 @@ struct Qwen4IQEngine {
             }
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
+#endif
 
         prefix_cache.init(prefix_cache_slots, has_dflash);
         reset_state();
@@ -2043,6 +2143,13 @@ struct Qwen4IQEngine {
         // Prefill cuBLAS workspace: W [12288, 2048] = 48 MiB + A_f16 [C, 4096] = 8-16 MiB (for 114-TFLOPS FP16-TC!)
         CUDA_CHECK(cudaMalloc(&d_pf_W_bf16, (size_t)12288 * 2048 * sizeof(__nv_bfloat16)));
         if (enable_wy) CUDA_CHECK(cudaMalloc(&d_pf_A_f16, (size_t)C * 4096 * sizeof(half)));
+#ifdef Q4_AMD_HIP
+        amd_w_cap  = (size_t)12288 * 2048;                       // d_pf_W_bf16 elements (gdn.qkvz)
+        amd_xy_cap = (size_t)std::max(C, max_verify_T) * 12288;  // widest BLAS dimension: gdn.qkvz N
+        CUDA_CHECK(cudaMalloc(&d_amd_W_f32, amd_w_cap * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_amd_X_f32, amd_xy_cap * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_amd_Y_f32, amd_xy_cap * sizeof(float)));
+#endif
 
         if (has_dflash) {
             CUDA_CHECK(cudaMalloc(&d_df_taps,     (size_t)C * 10240 * sizeof(__nv_bfloat16)));
@@ -2275,9 +2382,11 @@ struct Qwen4IQEngine {
     void ple_stage_done() {
         if (ple_direct_mode) CUDA_CHECK(cudaEventRecord(ple_stage_ev, stream));
     }
+#ifndef Q4_AMD_HIP
     static void CUDART_CB ple_row_check_delay(void*) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
+#endif
 
     // --ple-row-check: run the unified PLE lookup kernel for a fixed token batch through
     // this process's I/O path and compare every bf16 output against the CPU dequant of
@@ -2329,8 +2438,13 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         if (ple_direct_mode) {
             ple_stage_batch(toks.data(), B, nullptr);
+#ifdef Q4_AMD_HIP
+            CUDA_CHECK(cudaMemcpyAsync(d_ple_stage, h_ple_stage, (size_t)B * PLE_NUM_HEADS * ple_row_bytes,
+                                       cudaMemcpyHostToDevice, stream));
+#else
             // Give the next CPU fill time to overtake this lookup if the fence is wrong.
             CUDA_CHECK(cudaLaunchHostFunc(stream, ple_row_check_delay, nullptr));
+#endif
             k_ple_lookup_iq<<<dim3(B, 16), 128, 0, stream>>>(
                 (const uint8_t*)d_ple_stage, ple_fmt, ple_row_bytes,
                 nullptr, nullptr, nullptr, nullptr, nullptr, d_ple_emb);
@@ -2428,6 +2542,10 @@ struct Qwen4IQEngine {
                         ple_fill->get();
                         if (ple_debug) ple_prefetch_wait_ms += (now_sec() - wait_start) * 1000;
                     }
+#ifdef Q4_AMD_HIP
+                    CUDA_CHECK(cudaMemcpyAsync(d_ple_stage, h_ple_stage, (size_t)B * PLE_NUM_HEADS * ple_row_bytes,
+                                               cudaMemcpyHostToDevice, stream));
+#endif
                     k_ple_lookup_iq<<<dim3(B, 16), 128, 0, stream>>>(
                         (const uint8_t*)d_ple_stage, ple_fmt, ple_row_bytes,
                         nullptr, nullptr, nullptr, nullptr, nullptr, d_ple_emb);
@@ -3202,6 +3320,9 @@ struct Qwen4IQEngine {
         clr(graph_df_verify_dense);  clr(graph_df_verify_sparse);
         for (int i = 0; i < 8; ++i) { clr(graph_commit[i]); clr(graph_commit_tree[i]); }
 
+#ifdef Q4_AMD_HIP
+        auto cap = [&](auto fn) -> cudaGraphExec_t { return new q4amd::Replay(fn); };
+#else
         auto cap = [&](auto fn) -> cudaGraphExec_t {
             cudaGraph_t g = nullptr;
             cudaGraphExec_t ex = nullptr;
@@ -3212,6 +3333,7 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaGraphDestroy(g));
             return ex;
         };
+#endif
         int64_t dummy[128];
         for (int i = 0; i < 128; ++i) dummy[i] = 1;
         {
@@ -3258,7 +3380,12 @@ struct Qwen4IQEngine {
         }
         if (has_dflash) {
             const float eff_sp = (tree_stop_p >= 0.0f) ? tree_stop_p : (hybrid_offload ? 0.22f : 0.0f);
+#ifdef Q4_AMD_HIP
+            amd_tree_mega = (use_tree && df_conf_thresh <= 0.0f && eff_sp <= 0.0f);
+            const bool& tree_mega = amd_tree_mega;
+#else
             const bool tree_mega = (use_tree && df_conf_thresh <= 0.0f && eff_sp <= 0.0f);
+#endif
             graph_df_draft = cap([&]() { dflash2_draft_body(d_df_ctx_len, 0); });
             if (use_tree && df_conf_thresh <= 0.0f && (eff_sp > 0.0f || ple_direct_mode)) {
                 graph_t4_tree_dense  = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true, true); });
@@ -4214,6 +4341,14 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ERROR: PLE cache and lookahead require --ple-io direct\n");
         return 1;
     }
+#ifdef Q4_AMD_HIP
+    for (const std::string* path : {&model_path, &ple_path, &dflash_path}) {
+        if (!path->empty() && !std::ifstream(*path, std::ios::binary)) {
+            fprintf(stderr, "ERROR: file not found: %s\n", path->c_str());
+            return 1;
+        }
+    }
+#endif
     Qwen4IQEngine eng;
     eng.df_vocab_limit = df_vocab;
     eng.use_tree = use_tree && (tree_temp > 0.0f);

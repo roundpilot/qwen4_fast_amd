@@ -4,9 +4,11 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
 
+#include <functional>
+
 #include "amd/arith_host.hpp"
 
-// Runtime: every cuda* name of engine_iq.cu and prefix_cache.cuh.
+// Runtime: every cuda* name of engine_iq.cu and prefix_cache.cuh (graphs: the replay shim below).
 #define cudaDeviceProp hipDeviceProp_t
 #define cudaErrorCudartUnloading hipErrorDeinitialized
 #define cudaError_t hipError_t
@@ -23,12 +25,6 @@
 #define cudaGetDeviceProperties hipGetDeviceProperties
 #define cudaGetErrorString hipGetErrorString
 #define cudaGetLastError hipGetLastError
-#define cudaGraphDestroy hipGraphDestroy
-#define cudaGraphExecDestroy hipGraphExecDestroy
-#define cudaGraphExec_t hipGraphExec_t
-#define cudaGraphInstantiate hipGraphInstantiate
-#define cudaGraphLaunch hipGraphLaunch
-#define cudaGraph_t hipGraph_t
 #define cudaHostAlloc hipHostMalloc
 #define cudaHostAllocDefault hipHostMallocDefault
 #define cudaHostAllocMapped hipHostMallocMapped
@@ -38,7 +34,6 @@
 #define cudaHostRegisterPortable hipHostRegisterPortable
 #define cudaHostRegisterReadOnly hipHostRegisterReadOnly
 #define cudaHostUnregister hipHostUnregister
-#define cudaLaunchHostFunc hipLaunchHostFunc
 #define cudaMalloc hipMalloc
 #define cudaMemGetInfo hipMemGetInfo
 #define cudaMemcpy hipMemcpy
@@ -48,16 +43,30 @@
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
 #define cudaMemset hipMemset
 #define cudaMemsetAsync hipMemsetAsync
-#define cudaStreamBeginCapture hipStreamBeginCapture
-#define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
-#define cudaStreamEndCapture hipStreamEndCapture
 #define cudaStreamNonBlocking hipStreamNonBlocking
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaStreamWaitEvent hipStreamWaitEvent
 #define cudaStream_t hipStream_t
 #define cudaSuccess hipSuccess
+
+// Graphs: hipGraph is not used; an exec is the stored closure, run again on launch (every site passes `stream`).
+namespace q4amd {
+using Replay = std::function<void()>;
+inline hipError_t replay_launch(Replay* g, hipStream_t) {
+    if (!g) return hipErrorInvalidValue;
+    (*g)();
+    return hipSuccess;
+}
+inline hipError_t replay_destroy(Replay* g) {
+    delete g;
+    return hipSuccess;
+}
+}  // namespace q4amd
+#define cudaGraphExec_t q4amd::Replay*
+#define cudaGraphLaunch q4amd::replay_launch
+#define cudaGraphExecDestroy q4amd::replay_destroy
 
 // Types and the one conversion HIP lacks; every other conversion the tree uses has its CUDA name in HIP.
 typedef __hip_bfloat16 __nv_bfloat16;
