@@ -121,10 +121,27 @@ jobs:
       - name: Compile reference kernels for gfx1100
         run: hipcc $HIP_FLAGS -c csrc/amd/ref_kernels_tu.cu -o ref_kernels_tu.o
 
+      - name: Install rocBLAS
+        run: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends rocblas-dev
+
+      - name: Build qwen4_fast_amd for gfx1100
+        run: hipcc $HIP_FLAGS csrc/engine_iq.cu -x none -lrocblas -o qwen4_fast_amd
+
+      - name: Argument errors exit cleanly
+        shell: bash
+        run: |
+          set +e
+          ./qwen4_fast_amd --model /nonexistent.gguf 2> err.txt
+          rc=$?
+          set -e
+          cat err.txt
+          [ "$rc" -eq 1 ] || { echo "exit status $rc, want 1"; exit 1; }
+          grep -qxF 'ERROR: file not found: /nonexistent.gguf' err.txt
+
       - name: Spill report
         run: |
-          hipcc $HIP_FLAGS --cuda-device-only --no-gpu-bundle-output -c csrc/amd/ref_kernels_tu.cu -o ref_kernels_tu.co
-          llvm-readelf --notes ref_kernels_tu.co > notes.txt
+          hipcc $HIP_FLAGS --cuda-device-only --no-gpu-bundle-output -c csrc/engine_iq.cu -o engine_iq.co
+          llvm-readelf --notes engine_iq.co > notes.txt
           python3 -m tools.amd.spill_check notes.txt --report spills.md
 
       - name: Upload spill report
