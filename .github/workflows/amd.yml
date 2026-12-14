@@ -1,0 +1,77 @@
+name: AMD
+
+on:
+  push:
+    branches:
+      - 'amd/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: amd-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Compile-check Python tools
+        run: python -m py_compile tools/*.py tools/amd/*.py
+
+      - name: Python unit tests
+        run: python -m unittest discover -s tests -v
+
+  host-cpp:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and run (g++)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for t in tests/amd/test_*.cpp tests/test_gguf_trunk.cpp; do
+            g++ -std=c++17 -O2 -Wall -Werror -Icsrc "$t" -o "${t%.cpp}.bin"
+            "./${t%.cpp}.bin"
+          done
+
+      - name: Build and run (cl)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          for %%t in (tests\amd\test_*.cpp tests\test_gguf_trunk.cpp) do (
+            cl /nologo /std:c++17 /EHsc /W4 /Icsrc %%t /Fe:%%~nt.exe /Fo:%%~nt.obj || exit /b 1
+            %%~nt.exe || exit /b 1
+          )
+
+  nvcc:
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:12.8.1-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile engine_iq.cu
+        run: |
+          export PATH="/usr/local/cuda/bin:${PATH}"
+          nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
+            -gencode arch=compute_80,code=sm_80 \
+            -gencode arch=compute_86,code=sm_86 \
+            -gencode arch=compute_89,code=sm_89 \
+            -gencode arch=compute_90,code=sm_90 \
+            -gencode arch=compute_120,code=sm_120 \
+            csrc/engine_iq.cu -lcublas -o /dev/null
