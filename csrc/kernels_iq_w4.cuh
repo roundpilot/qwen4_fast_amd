@@ -3994,9 +3994,15 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
     __nv_bfloat16* __restrict__ core_out,
     int C, int C_pad, int n_chunks
 ) {
+#ifdef Q4_AMD_HIP
+    alignas(16) __shared__ __nv_bfloat16 s_S[2][16][132];
+    alignas(16) __shared__ __nv_bfloat16 s_Ut[2][16][66];
+    alignas(16) __shared__ __nv_bfloat16 s_Kt[128][66];
+#else
     __shared__ alignas(16) __nv_bfloat16 s_S[2][16][132];
     __shared__ alignas(16) __nv_bfloat16 s_Ut[2][16][66];
     __shared__ alignas(16) __nv_bfloat16 s_Kt[128][66];
+#endif
 
     const int vh = blockIdx.x, tid = threadIdx.x, wid = tid >> 5;
     const int vh_loc = wid >> 2, wid4 = wid & 3, lane = tid & 31, grp = lane >> 2, t4 = lane & 3;
