@@ -116,10 +116,10 @@ jobs:
       - name: Add ROCm to PATH
         run: |
           echo /opt/rocm/bin >> "$GITHUB_PATH"
-          echo /opt/rocm/llvm/bin >> "$GITHUB_PATH"
+          echo /opt/rocm/lib/llvm/bin >> "$GITHUB_PATH"
 
       - name: Compile reference kernels for gfx1100
-        run: hipcc $HIP_FLAGS -c csrc/amd/ref_kernels_tu.cu -o ref_kernels_tu.o
+        run: hipcc $HIP_FLAGS -ferror-limit=0 -c csrc/amd/ref_kernels_tu.cu -o ref_kernels_tu.o
 
       - name: Spill report
         run: |

@@ -5,9 +5,13 @@
 // Block structures and codebook arithmetic follow ggml-org/llama.cpp (MIT License,
 // Copyright (c) 2023-2026 The ggml authors).
 
+#ifdef Q4_AMD_HIP
+#include "amd/compat_hip.hpp"
+#else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#endif
 #include <cstdint>
 #include "model_format_iq.hpp"
 #include "ggml_iq_tables.cuh"
