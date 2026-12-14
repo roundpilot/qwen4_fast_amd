@@ -63,6 +63,8 @@ static std::vector<SnapSection> sample_sections(std::vector<std::vector<uint8_t>
 
 int main(int argc, char** argv) {
     if (argc == 3 && !std::strcmp(argv[1], "--emit")) {
+        std::error_code mk;
+        fs::create_directories(argv[2], mk);
         std::string err;
         write_trace(argv[2], err);
         std::vector<std::vector<uint8_t>> b;
