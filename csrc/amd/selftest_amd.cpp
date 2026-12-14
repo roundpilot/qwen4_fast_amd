@@ -1,4 +1,4 @@
-// Risk-check selftest for gfx1100 (R0 to R5, R11): one JSON line per check, as in the plan's "Shared formats".
+// Risk-check selftest for gfx1100 (R0 to R5, R1b, R11): one JSON line per check, as in the plan's "Shared formats".
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +33,7 @@
 #include "amd/arith_host.hpp"
 #include "amd/compat_int.hpp"
 #include "amd/defaults_amd.hpp"
+#include "amd/tape.hpp"
 
 typedef _Float16 h16v __attribute__((ext_vector_type(16)));
 typedef float f8v __attribute__((ext_vector_type(8)));
@@ -347,6 +349,39 @@ __global__ __launch_bounds__(1024) void k_amd_idx_top512(const float* scores, in
         if (take) o[pos + __popcll(tm & lt)] = (uint32_t)i;
         er += __popcll(em);
         pos += __popcll(tm);
+    }
+}
+
+// One whole R1b tape per launch: thread 0 claims and waits, the workgroup loads the dep stage and writes one task.
+__global__ __launch_bounds__(q4amd::R1B_WORDS) void k_amd_tape_step(q4amd::TapeState* st, const q4amd::TapeTask* tasks, uint32_t n_tasks,
+                                                                     uint32_t* scratch, uint64_t* cks, uint32_t max_polls) {
+    using namespace q4amd;
+    using A = DeviceAtomics;
+    constexpr uint32_t SPREAD = R1B_WORDS / R1B_ITEMS;  // one item per 16 threads, so every wave stores
+    __shared__ uint32_t dep[R1B_WORDS];
+    __shared__ int claim;
+    const uint32_t t = threadIdx.x;
+    for (;;) {
+        if (t == 0) {
+            const int i = tape_claim<A>(st, n_tasks);
+            claim = (i >= 0 && tape_wait<A>(st, tasks[i].dep_stage, max_polls)) ? i : -1;
+        }
+        __syncthreads();
+        const int i = claim;
+        if (i < 0) return;
+        const TapeTask k = tasks[i];
+        const bool has_dep = k.dep_stage != TAPE_NO_DEP;
+        if (has_dep) dep[t] = A::load_relaxed(scratch + (k.dep_stage % 2) * R1B_WORDS + t);
+        __syncthreads();
+        // The next stage's first task checksums its dep before publishing, while the slot cannot be overwritten.
+        if (has_dep && k.first == 0 && t == 0) cks[k.dep_stage] = stage_checksum(dep, R1B_WORDS);
+        if (t % SPREAD == 0) {
+            const uint32_t j = k.first + t / SPREAD;
+            scratch[(k.stage % 2) * R1B_WORDS + j] = synth_task(k.stage, j, dep, has_dep ? R1B_WORDS : 0);
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // each wave waits for its loads and for its stores to reach L2
+        __syncthreads();
+        if (t == 0) tape_publish<A>(st, k.stage);
     }
 }
 
@@ -1004,18 +1039,89 @@ static Res r11(Ctx& x) {
     return r;
 }
 
+constexpr uint32_t R1B_MAX_POLLS = 20000;  // bounded wait, about 20 ms at about 1 us per poll
+constexpr float R1B_STEP_MS = 50;
+
+static Res r1b(Ctx& x, int minutes, std::vector<int> wgs) {
+    using namespace q4amd;
+    Res r;
+    int occ = 0;
+    HIPCK(hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_amd_tape_step, (int)R1B_WORDS, 0));
+    if (occ < 1) throw Fail{"k_amd_tape_step: no occupancy"};
+    const int full = occ * x.cus;
+    if (wgs.empty()) wgs = {full, std::max(1, full / 2), std::max(1, full / 4)};
+
+    std::vector<TapeTask> tasks;
+    for (uint32_t s = 0; s < R1B_STAGES; ++s)
+        for (uint32_t k = 0; k < R1B_TASKS; ++k) tasks.push_back({s, s ? s - 1 : TAPE_NO_DEP, k * R1B_ITEMS, R1B_ITEMS});
+    const std::vector<uint32_t> total(R1B_STAGES, R1B_TASKS);
+    DMem dst(sizeof(TapeState)), dtasks(tasks.size() * sizeof(TapeTask)), dscr(2 * R1B_WORDS * 4), dcks(R1B_STAGES * 8);
+    char* const st = dst.as<char>();
+    HIPCK(hipMemset(st, 0, sizeof(TapeState)));
+    HIPCK(hipMemcpy(st + offsetof(TapeState, stage_total), total.data(), R1B_STAGES * 4, hipMemcpyHostToDevice));
+    HIPCK(hipMemcpy(dtasks.p, tasks.data(), dtasks.n, hipMemcpyHostToDevice));
+    std::vector<uint64_t> want(R1B_STAGES), got(R1B_STAGES);
+    for (uint32_t s = 0; s < R1B_STAGES; ++s) want[s] = r1b_expected_checksum(s);
+    std::vector<uint32_t> last(R1B_WORDS);
+    std::vector<std::vector<uint64_t>> first(wgs.size());
+    std::vector<double> ms;
+    long long steps = 0, aborts = 0, resets = 0, errors = 0;
+
+    // One launch runs the whole tape; the host waits on its event, then reads abort.
+    auto step = [&](int wg) {
+        HIPCK(hipMemsetAsync(st, 0, offsetof(TapeState, stage_total), nullptr));
+        HIPCK(hipMemsetAsync(dcks.p, 0, dcks.n, nullptr));
+        ms.push_back(timed(x, [&] {
+            k_amd_tape_step<<<wg, R1B_WORDS>>>(dst.as<TapeState>(), dtasks.as<TapeTask>(), (uint32_t)tasks.size(), dscr.as<uint32_t>(),
+                                               dcks.as<uint64_t>(), R1B_MAX_POLLS);
+        }));
+        ++steps;
+        uint32_t ab = 0;
+        HIPCK(hipMemcpy(&ab, st + offsetof(TapeState, abort), 4, hipMemcpyDeviceToHost));
+        aborts += ab != 0;
+        return ab == 0;
+    };
+
+    const auto end = clk::now() + std::chrono::minutes(minutes);
+    try {
+        for (size_t n = 0; clk::now() < end; ++n) {
+            const size_t w = n % wgs.size();
+            if (!step(wgs[w]) && !step(wgs[w])) continue;  // an aborted step is retried once
+            HIPCK(hipMemcpy(got.data(), dcks.p, dcks.n, hipMemcpyDeviceToHost));
+            HIPCK(hipMemcpy(last.data(), dscr.as<uint32_t>() + (R1B_STAGES - 1) % 2 * R1B_WORDS, R1B_WORDS * 4, hipMemcpyDeviceToHost));
+            got[R1B_STAGES - 1] = stage_checksum(last.data(), R1B_WORDS);
+            for (uint32_t s = 0; s < R1B_STAGES; ++s) errors += got[s] != want[s];
+            if (first[w].empty()) first[w] = got;
+        }
+    } catch (const Fail& f) {
+        ++resets;  // any HIP error inside the step loop counts as a device reset and ends the check
+        r.note = f.what;
+    }
+
+    bool same = true;
+    for (const auto& f : first) same = same && !f.empty() && f == first[0];
+    std::string tested;
+    for (int w : wgs) tested += (tested.empty() ? "" : ", ") + std::to_string(w);
+    const double mx = ms.empty() ? 0.0 : *std::max_element(ms.begin(), ms.end());
+    r.m.i("minutes", minutes).i("steps", steps).i("aborts", aborts).i("resets", resets).i("checksum_errors", errors);
+    if (!ms.empty()) r.m.obj("step_ms", J().f("median", pct(ms, 0.5)).f("p99", pct(ms, 0.99)).f("max", mx));
+    r.m.raw("workgroups_tested", "[" + tested + "]").b("identical_across_workgroups", same);
+    r.pass = steps > 0 && aborts == 0 && resets == 0 && errors == 0 && mx <= R1B_STEP_MS && same;
+    return r;
+}
+
 // ---------------------------------------------------------------- main
 
 static const char* const NAMES[] = {"r0", "r1", "r1b", "r2", "r3a", "r3b", "r4", "r5", "r11"};
 
 static bool record_only(const std::string& c) { return c == "r1" || c == "r2" || c == "r3b" || c == "r4"; }
 
-static Res run_check(const std::string& c, Ctx& x, int minutes) {
+static Res run_check(const std::string& c, Ctx& x, int minutes, const std::vector<int>& wgs) {
     x.longest = 0;
     Res r;
     try {
         if (c == "r1") r = r1(x);
-        else if (c == "r1b") { r.m.i("minutes", minutes); r.note = "not implemented"; }
+        else if (c == "r1b") r = r1b(x, minutes, wgs);
         else if (c == "r2") r = r2(x);
         else if (c == "r3a") r = r3a(x);
         else if (c == "r3b") r = r3b(x);
@@ -1044,12 +1150,23 @@ static void emit(const std::string& c, const Res& r) {
 }
 
 static int usage() {
-    std::fprintf(stderr, "usage: selftest_amd --check <r0,r1,...> [--minutes N] | --list\n");
+    std::fprintf(stderr, "usage: selftest_amd --check <r0,r1,...> [--minutes N] [--workgroups a,b,...] | --list\n");
     return 2;
+}
+
+static std::vector<std::string> split_commas(const std::string& v) {
+    std::vector<std::string> out;
+    for (size_t p = 0; p <= v.size();) {
+        const size_t q = std::min(v.find(',', p), v.size());
+        out.push_back(v.substr(p, q - p));
+        p = q + 1;
+    }
+    return out;
 }
 
 int main(int argc, char** argv) {
     std::vector<std::string> want;
+    std::vector<int> wgs;
     bool list = false;
     int minutes = 30;
     for (int i = 1; i < argc; ++i) {
@@ -1057,16 +1174,22 @@ int main(int argc, char** argv) {
         if (a == "--list") {
             list = true;
         } else if (a == "--check" && i + 1 < argc) {
-            const std::string v = argv[++i];
-            for (size_t p = 0; p <= v.size();) {
-                const size_t q = std::min(v.find(',', p), v.size());
-                want.push_back(v.substr(p, q - p));
-                p = q + 1;
-            }
+            for (const std::string& c : split_commas(argv[++i])) want.push_back(c);
         } else if (a == "--minutes" && i + 1 < argc) {
             char* end = nullptr;
             minutes = (int)std::strtol(argv[++i], &end, 10);
             if (!end || *end) return usage();
+            if (minutes < 1) {
+                std::fprintf(stderr, "--minutes must be at least 1\n");
+                return 2;
+            }
+        } else if (a == "--workgroups" && i + 1 < argc) {
+            for (const std::string& w : split_commas(argv[++i])) {
+                char* end = nullptr;
+                const long n = std::strtol(w.c_str(), &end, 10);
+                if (w.empty() || *end || n < 1 || n > 1000000) return usage();
+                wgs.push_back((int)n);
+            }
         } else {
             return usage();
         }
@@ -1089,7 +1212,7 @@ int main(int argc, char** argv) {
         Res r;
         if (c == "r0") r = r0;
         else if (x.dev < 0) r.note = "refused: " + r0.note;
-        else r = run_check(c, x, minutes);
+        else r = run_check(c, x, minutes, wgs);
         emit(c, r);
         ok = ok && (r.pass || (record_only(c) && x.dev >= 0));
     }

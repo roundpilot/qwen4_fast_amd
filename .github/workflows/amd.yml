@@ -114,12 +114,25 @@ jobs:
           llvm-readelf --notes selftest_amd.co > notes.txt
           python3 -m tools.amd.spill_check notes.txt --report spills_selftest.md
 
+      - name: Disassemble k_amd_tape_step and check its hand-off instructions
+        run: |
+          set -euo pipefail
+          export PATH="/opt/rocm/bin:/opt/rocm/llvm/bin:${PATH}"
+          llvm-objdump -d -C --no-show-raw-insn --mcpu=gfx1100 selftest_amd.co | awk '/<k_amd_tape_step/,/^$/' > tape_step.s
+          cat tape_step.s
+          # glc poll and stage loads, L1 then L0 invalidate on acquire, store-count wait before publish
+          for p in 'global_load_b32 .* glc' buffer_gl1_inv buffer_gl0_inv 's_waitcnt_vscnt null, 0x0' global_atomic_add_u32; do
+            grep -Eq "$p" tape_step.s || { echo "missing in k_amd_tape_step: $p"; exit 1; }
+          done
+
       - name: Upload spill report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: spills-selftest
-          path: spills_selftest.md
+          path: |
+            spills_selftest.md
+            tape_step.s
           if-no-files-found: ignore
 
       - name: Selftest CLI test (no GPU)
