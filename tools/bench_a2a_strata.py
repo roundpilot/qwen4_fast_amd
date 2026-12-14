@@ -339,6 +339,38 @@ def build_16_prompts() -> List[Dict[str, Any]]:
     ]
 
 
+LONG_MODULES = {"128k": 595, "246k": 1140, "500k": 2320}
+LONG_BANDS = {"128k": (120000, 131072), "246k": (236000, 250000), "500k": (480000, 510000)}
+_LONG_QUESTIONS = {
+    "code": (
+        "Above are Python pipeline stage modules from a production repository.\n"
+        "Find every module whose `ingest()` keeps stale evicted keys in `self._index`, "
+        "quote each one's class name, `DEFAULT_PORT` and `ALERT_THRESHOLD`, and write the corrected `ingest` method."
+    ),
+    "prose": (
+        "Above are Python pipeline stage modules from a production repository.\n"
+        "Explain in prose how the modules are structured, what they have in common, "
+        "and which design problems you would fix first."
+    ),
+}
+
+
+def build_long_prompts(sizes: List[str]) -> List[Dict[str, Any]]:
+    for size in sizes:
+        if size not in LONG_MODULES:
+            raise ValueError(f"unknown long-context size {size!r}; use one of {sorted(LONG_MODULES)}")
+    return [
+        {
+            "id": f"{kind}_{size}",
+            "category": f"long_{size}",
+            "max_tokens": 1024,
+            "prompt": _build_codebase_context(LONG_MODULES[size]) + "\n\n" + _LONG_QUESTIONS[kind],
+        }
+        for size in sizes
+        for kind in ("code", "prose")
+    ]
+
+
 def get_first_model_id(base_url: str, api_key: str) -> str:
     req = urllib.request.Request(f"{base_url.rstrip('/')}/v1/models")
     if api_key:
@@ -470,9 +502,12 @@ def run_one_request(
 
 
 def summarize_results(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-    by_cat: Dict[str, List[Dict[str, Any]]] = {}
+    errors = sum(1 for r in rows if "error" in r)
+    by_cat: Dict[str, List[Dict[str, Any]]] = {r["category"]: [] for r in rows}
     for r in rows:
-        by_cat.setdefault(r["category"], []).append(r)
+        if "error" not in r:
+            by_cat[r["category"]].append(r)
+    rows = [r for r in rows if "error" not in r]
 
     def _agg(items: List[Dict[str, Any]]) -> Dict[str, Any]:
         tot_tok = sum(x["completion_tokens"] for x in items)
@@ -499,9 +534,9 @@ def summarize_results(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
             "prefill_tps_micro": round(tot_ptok / max(tot_ttft, 1e-6), 1),
         }
 
-    summary = {"overall": _agg(rows), "categories": {}}
+    summary = {"overall": _agg(rows) if rows else None, "errors": errors, "categories": {}}
     for cat, items in by_cat.items():
-        summary["categories"][cat] = _agg(items)
+        summary["categories"][cat] = _agg(items) if items else None
     long_items = by_cat.get("long_8k", []) + by_cat.get("long_16k", [])
     if long_items:
         summary["categories"]["long_all_8k_18k"] = _agg(long_items)
@@ -524,14 +559,23 @@ def main() -> None:
     ap.add_argument("--max-tokens-override", type=int, default=0, help="Override per-prompt max_tokens (e.g. 256 for fast sanity or 1024 for thinking)")
     ap.add_argument("--categories", default="", help="Optional comma-separated category filter (prose,code,json,edit,long_8k,long_16k)")
     ap.add_argument("--warmup", type=int, default=1, help="Number of warmup calls before measuring")
+    ap.add_argument("--long-context", default="", help="Comma-separated long sizes to append (128k,246k,500k)")
+    ap.add_argument("--long-gen-tokens", type=int, default=0, help="Append one long generation prompt (code_246k text) with this max_tokens")
+    ap.add_argument("--only-long", action="store_true", help="Drop the 16 short prompts")
+    ap.add_argument("--timeout-s", type=float, default=300.0, help="Per-request timeout in seconds")
     ap.add_argument("--cold-nonce", default="", help="Optional unique nonce prepended to every prompt so repeat runs cannot hit conversation prefix caches on any engine")
     args = ap.parse_args()
 
     model_id = args.model or get_first_model_id(args.url, args.api_key)
-    prompts = build_16_prompts()
+    prompts = [] if args.only_long else build_16_prompts()
     if args.categories:
         wanted = {c.strip() for c in args.categories.split(",") if c.strip()}
         prompts = [p for p in prompts if p["category"] in wanted]
+    sizes = [s.strip() for s in args.long_context.split(",") if s.strip()]
+    prompts += build_long_prompts(sizes)
+    if args.long_gen_tokens > 0:
+        gen = dict(build_long_prompts(["246k"])[0], id="longgen_246k", category="long_gen_246k", max_tokens=args.long_gen_tokens)
+        prompts.append(gen)
     if args.cold_nonce:
         for p in prompts:
             p["prompt"] = f"[bench-session: {args.cold_nonce}/{p['id']}]\n" + p["prompt"]
@@ -554,13 +598,22 @@ def main() -> None:
     rows: List[Dict[str, Any]] = []
     for idx, p in enumerate(prompts):
         mt = args.max_tokens_override if args.max_tokens_override > 0 else p["max_tokens"]
-        res = run_one_request(
-            args.url, args.api_key, model_id,
-            p["prompt"], mt,
-            args.temperature, args.top_p, args.top_k, args.seed,
-            args.thinking, args.reasoning_effort,
-        )
+        try:
+            res = run_one_request(
+                args.url, args.api_key, model_id,
+                p["prompt"], mt,
+                args.temperature, args.top_p, args.top_k, args.seed,
+                args.thinking, args.reasoning_effort,
+                timeout_s=args.timeout_s,
+            )
+        except Exception as e:  # keep the run going; the row records the failure
+            rows.append({"id": p["id"], "category": p["category"], "error": f"{type(e).__name__}: {e}"})
+            print(f"  [{idx+1:2d}/{len(prompts)}] {p['id']:20s} | ERROR {type(e).__name__}")
+            continue
         row = {"id": p["id"], "category": p["category"], "max_tokens": mt, **res}
+        band = LONG_BANDS.get(p["id"].rsplit("_", 1)[-1])
+        if band and p["category"].startswith("long_"):
+            row["band_ok"] = band[0] <= res["prompt_tokens"] <= band[1]
         rows.append(row)
         print(
             f"  [{idx+1:2d}/{len(prompts)}] {p['id']:20s} | ptok={res['prompt_tokens']:5d} ctok={res['completion_tokens']:4d} "
@@ -587,13 +640,20 @@ def main() -> None:
         "summary": summary,
         "results": rows,
     }
+    if summary["errors"]:
+        out_obj["incomplete"] = True
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(out_obj, indent=2), encoding="utf-8")
 
     ov = summary["overall"]
     print(f"\n=== SUMMARY [{args.label}] ===")
-    print(f"  Overall : decode={ov['decode_tps_micro']:.1f} tok/s (macro {ov['decode_tps_macro']:.1f}) | e2e={ov['e2e_tps_micro']:.1f} | ttft_mean={ov['ttft_mean_s']:.3f}s")
+    if ov:
+        print(f"  Overall : decode={ov['decode_tps_micro']:.1f} tok/s (macro {ov['decode_tps_macro']:.1f}) | e2e={ov['e2e_tps_micro']:.1f} | ttft_mean={ov['ttft_mean_s']:.3f}s")
+    print(f"  Errors  : {summary['errors']}")
     for cat, st in summary["categories"].items():
+        if st is None:
+            print(f"  {cat:16s}: no good rows")
+            continue
         print(f"  {cat:16s}: decode={st['decode_tps_micro']:6.1f} tok/s (macro {st['decode_tps_macro']:6.1f}) | ttft={st['ttft_min_s']:.2f}-{st['ttft_max_s']:.2f}s | pp={st['prefill_tps_micro']:.0f} tok/s")
     print(f"Saved -> {args.out}")
 
