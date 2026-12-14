@@ -48,6 +48,15 @@ jobs:
             "./${t%.cpp}.bin"
           done
 
+      - name: Cross-check trace and snapshot writers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./tests/amd/test_snap_trace.bin --emit out
+          python3 -m tools.amd.trace stats out
+          python3 -m tools.amd.trace verify-snapshot out/s.q4snap
+
       - name: Build and run (cl)
         if: runner.os == 'Windows'
         shell: cmd
