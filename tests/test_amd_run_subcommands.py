@@ -1,0 +1,448 @@
+import json
+import os
+import socket
+import sys
+import tempfile
+import textwrap
+import unittest
+from unittest import mock
+
+from tools.amd import run as R
+
+SAME_FILE = R.SAME
+
+HEAD = """\
+import json, os, sys
+argv = sys.argv[1:]
+def arg(k, d=None):
+    return argv[argv.index(k) + 1] if k in argv else d
+"""
+
+SERVER = """\
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+    def log_message(self, *a):
+        pass
+with open(ORDER, "a") as f:
+    f.write(TAG + "\\n")
+http.server.HTTPServer(("127.0.0.1", PORT), H).serve_forever()
+"""
+
+BENCH = """\
+label = arg("--label")
+eng = "strata" if label.startswith("strata") else "qwen4"
+if "--long-gen-tokens" in argv:
+    ids = [("longgen_246k", "long_gen_246k")]
+elif "--only-long" in argv:
+    ids = [(k + "_" + s, "long_" + s) for s in arg("--long-context").split(",") for k in ("code", "prose")]
+else:
+    ids = [(c + "_" + str(i), c) for c in ("prose", "code", "json", "edit", "long_8k", "long_16k") for i in (1, 2)]
+rows = []
+for pid, cat in ids:
+    dec = DEC[eng] * (DEC_246K_SCALE if "246k" in pid else 1.0)
+    pf = PF[eng]
+    row = {"id": pid, "category": cat, "prompt_tokens": 1000, "completion_tokens": 101, "gen_s": 100 / dec,
+           "ttft_s": 1000 / pf, "decode_tps": dec, "prefill_tps": pf, "gpu_mem_mib": 20000}
+    if cat.startswith("long_") and pid[-1] == "k":
+        row["band_ok"] = True
+    if label == ERR_LABEL and pid == "prose_1":
+        row = {"id": pid, "category": cat, "error": "TimeoutError: timed out"}
+    rows.append(row)
+out = {"label": label, "results": rows}
+if any("error" in r for r in rows):
+    out["incomplete"] = True
+with open(arg("--out"), "w") as f:
+    json.dump(out, f)
+"""
+
+
+ORIG_TOKENIZE = R._tokenize
+
+FAKE_EVAL_ACCURACY = """\
+class T:
+    def encode(self, text, add_special_tokens=False):
+        return [len(w) for w in text.split()]
+def load_tokenizer(path):
+    return T()
+def format_chat(tok, msg):
+    return "user " + msg
+def get_stop_ids(tok):
+    return [7]
+"""
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.d = d.name
+        self.root = os.path.join(self.d, "bench")
+        for p in (mock.patch.object(R, "collect_env", return_value={}),
+                  mock.patch.object(R, "BENCH_DIR", self.root),
+                  mock.patch.object(R, "_ps_json", return_value=None),
+                  mock.patch.object(R, "query_gpu_mem_mib", return_value=1000),
+                  mock.patch.object(R, "_tokenize", self.fake_tokenize),
+                  mock.patch.dict(R.TOOLS)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.cfg = {"python": sys.executable, "tokenizer_dir": self.d}
+        for k in ("trunk_gguf", "ple_gguf", "dflash", "mixed_trunk_gguf", "gguf_check_exe", "llama_quantize_exe"):
+            self.cfg[k] = os.path.join(self.d, k + ".bin")
+            open(self.cfg[k], "wb").close()
+
+    def double(self, name, body, **consts):
+        path = os.path.join(self.d, name + ".py")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(HEAD + "".join(f"{k} = {v!r}\n" for k, v in consts.items()) + textwrap.dedent(body))
+        return path
+
+    @staticmethod
+    def fake_tokenize(run, cfg, name, texts):
+        path = os.path.join(run.dir, name + ".ids")
+        with open(path, "w") as f:
+            f.writelines("1,2,3\n" for _ in texts)
+        return path, [0]
+
+    def run_cmd(self, *argv, **cfg):
+        path = os.path.join(self.d, "home.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({**self.cfg, **cfg}, f)
+        before = set(os.listdir(self.root)) if os.path.isdir(self.root) else set()
+        with mock.patch("sys.stderr"):
+            rc = R.main(list(argv) + ["--config", path])
+        (name,) = set(os.listdir(self.root)) - before
+        run_dir = os.path.join(self.root, name)
+        with open(os.path.join(run_dir, "summary.json"), encoding="utf-8") as f:
+            return rc, json.load(f), run_dir
+
+
+class Tokenize(Base):
+    def test_tokenize_writes_ids_file(self):
+        repo = os.path.join(self.d, "repo")
+        os.makedirs(os.path.join(repo, "tools"))
+        with open(os.path.join(repo, "tools", "eval_accuracy.py"), "w") as f:
+            f.write(FAKE_EVAL_ACCURACY)
+        with mock.patch.object(R, "REPO", repo), R.Run("t", {}, root=self.root) as run:
+            path, stops = ORIG_TOKENIZE(run, self.cfg, "tok", ["a bb", "ccc"])
+        with open(path) as f:
+            self.assertEqual(f.read(), "4,1,2\n4,3\n")
+        self.assertEqual(stops, [7])
+
+
+class Risk(Base):
+    SELFTEST = """\
+    checks = arg("--check").split(",")
+    for c in checks:
+        if c == "r0" and NO_R0:
+            continue
+        line = {"check": c.upper(), "pass": True, "metrics": {"longest_kernel_ms": LONGEST.get(c, 1.0)}, "note": ""}
+        if c == "r1b":
+            line["check"] = "R1b"
+            line["metrics"].update(minutes=int(arg("--minutes")), aborts=R1B_ABORTS)
+            line["pass"] = R1B_ABORTS == 0
+        print(json.dumps(line))
+    sys.exit(0 if all(c != "r1b" or R1B_ABORTS == 0 for c in checks) else 1)
+    """
+
+    def selftest(self, no_r0=False, aborts=0):
+        return self.double("selftest", self.SELFTEST, NO_R0=no_r0, R1B_ABORTS=aborts,
+                           LONGEST={"r5": 12.5, "r1b": 40.0, "r11": 0.4})
+
+    def test_risk_passes_and_records_metrics(self):
+        rc, s, _ = self.run_cmd("risk", "--quick", selftest_exe=self.selftest())
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        res = s["results"]
+        self.assertEqual(sorted(res["checks"]), ["r0", "r1", "r11", "r1b", "r2", "r3a", "r3b", "r4", "r5"])
+        self.assertEqual(res["checks"]["r1b"]["metrics"]["minutes"], 2)
+        self.assertEqual(res["checks"]["r5"]["source"], "selftest.log")
+        self.assertEqual(res["longest_kernel_ms"], {"value": 40.0, "check": "r1b", "source": "selftest_r1b.log"})
+
+    def test_risk_fails_on_r1b_abort(self):
+        rc, s, _ = self.run_cmd("risk", "--quick", selftest_exe=self.selftest(aborts=1))
+        self.assertEqual((rc, s["status"]), (1, "failed"))
+        self.assertEqual(s["results"]["checks"]["r1b"]["metrics"]["aborts"], 1)
+
+    def test_risk_fails_without_r0(self):
+        rc, s, _ = self.run_cmd("risk", "--quick", selftest_exe=self.selftest(no_r0=True))
+        self.assertEqual((rc, s["status"]), (1, "failed"))
+        self.assertNotIn("r0", s["results"]["checks"])
+
+
+ENGINE = """\
+trace, mode = arg("--trace"), arg("--mode")
+if trace:
+    os.makedirs(trace, exist_ok=True)
+    out = 7 if MISMATCH and os.path.basename(trace) == "d2" else 5
+    steps = [{"step": 0, "kind": "nospec", "pos": 3, "n": 1, "in_ids": [1], "out_ids": [out],
+              "top64_ids": [[out, 9]], "top64_logits": [[2.0, 1.0]], "hash": {"kv_rows": "ab"}}]
+    if mode == "hybrid":
+        steps = [{"step": 0, "kind": "draft", "pos": 3, "n": 2, "in_ids": [1], "conf": [0.95, 0.15], "hash": {}},
+                 {"step": 1, "kind": "verify", "pos": 3, "n": 2, "in_ids": [1, 5], "u": list(range(40)), "hash": {}},
+                 {"step": 2, "kind": "commit", "pos": 3, "n": 2, "in_ids": [1, 5], "accepted": 2, "hash": {}}]
+    with open(os.path.join(trace, "steps.jsonl"), "w") as f:
+        f.writelines(json.dumps(s) + "\\n" for s in steps)
+if arg("--dump-expert-profile"):
+    open(arg("--dump-expert-profile"), "wb").close()
+if arg("--dump-logits"):
+    open(arg("--dump-logits"), "wb").close()
+n = sum(1 for l in open(arg("--ids-file")) if l.strip()) if arg("--ids-file") else 1
+for i in range(n):
+    print("=== PROMPT_IDX %d (3 tokens) ===" % i)
+    if mode in ("nospec", "both", "hybrid-both"):
+        print("[NOSPEC]  4 tokens | 50.0 tok/s | prefill=900.0 tok/s (ttft=0.003s) | first 16 ids: 5 5 5 5")
+        print("ALL_NOSPEC_IDS:5,5,5,5")
+    if mode in ("hybrid", "both", "hybrid-both"):
+        acc = ACCEPT[i] if ACCEPT else 2.0
+        print("[HYBRID] 4 tokens | 90.0 tok/s | avg_accept=%.3f | prefill=900.0 tok/s (ttft=0.003s) | first 16 ids: 5" % acc)
+        print("ALL_DFLASH2_IDS:5,5,5,5")
+    if mode in ("both", "hybrid-both") and i < PARITY_LINES.get(mode, n):
+        print("[PARITY]  4/4 exact match (%s)" % ("DIFF" if mode == DIFF_MODE else "0-DIFF PASS"))
+"""
+
+LONGCTX = """\
+lengths = arg("--lengths").split(",")
+mode = arg("--mode", "both")
+for i, L in enumerate(lengths):
+    print("--- [%d/%d] Context = %s tokens (needle=1) ---" % (i + 1, len(lengths), L))
+    print("  [NOSPEC]  256 tokens | %.1f tok/s | prefill=%.1f tok/s (ttft=1.0s) | first 16 ids: 1" % (60 - 10 * i, 3000 - 500 * i))
+    for ms in ((100.0,), (240.0,), (200.0, 230.5))[i]:
+        print("[pf-chunk] n=2048 ms=%.1f" % ms)
+    if mode in ("both", "hybrid-both"):
+        print("[PARITY]  256/256 exact match (0-DIFF PASS)")
+print("Needle: %d/%d" % (len(lengths), len(lengths)))
+"""
+
+
+class EngineBase(Base):
+    def engine(self, mismatch=False, accept=None, parity_lines=None, diff_mode=None):
+        return self.double("engine", ENGINE, MISMATCH=mismatch, ACCEPT=accept, PARITY_LINES=parity_lines or {},
+                           DIFF_MODE=diff_mode)
+
+    def setUp(self):
+        super().setUp()
+        R.TOOLS["eval_longctx"] = self.double("longctx", LONGCTX)
+
+
+class RefSmoke(EngineBase):
+    def test_ref_smoke_determinism_mismatch_fails(self):
+        rc, s, _ = self.run_cmd("ref-smoke", engine_exe=self.engine(mismatch=True))
+        self.assertEqual((rc, s["status"]), (1, "failed"))
+        self.assertFalse(s["results"]["determinism"]["pass"])
+
+    def test_ref_smoke_records_u_and_rates(self):
+        rc, s, d = self.run_cmd("ref-smoke", engine_exe=self.engine())
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        res = s["results"]
+        self.assertTrue(res["determinism"]["pass"])
+        self.assertTrue(res["trace_neutral"]["pass"])
+        self.assertEqual(res["u_mean"]["value"], [float(x) for x in range(40)])
+        self.assertEqual(res["u_mean"]["source"], "d3/steps.jsonl")
+        self.assertEqual(res["conf_hist"]["value"][9], 1)
+        self.assertEqual(res["reference_rates"]["246k"], {"decode_tok_s": 40.0, "prefill_tok_s": 2000.0,
+                                                          "source": "shape.log", "label": "reference, shape only"})
+        self.assertEqual(res["longest_kernel_ms"], {"value": 230.5, "source": "shape.log"})
+        self.assertTrue(os.path.isfile(os.path.join(d, "heretic_v2.q4ep")))
+
+
+class R9(EngineBase):
+    def r9(self, chat, code):
+        rc, s, _ = self.run_cmd("r9", engine_exe=self.engine(accept=[chat] * 4 + [code] * 4 + [4.0]))
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        return s["results"]
+
+    def test_r9_trigger_none(self):
+        res = self.r9(2.5, 3.4)
+        self.assertEqual(res["trigger"], "none")
+        self.assertEqual(res["avg_accept"]["chat"], {"value": 2.5, "source": "r9.log"})
+        self.assertEqual(res["avg_accept"]["code_128k"]["value"], 4.0)
+
+    def test_r9_trigger_mtp_phase2(self):
+        self.assertEqual(self.r9(2.0, 3.4)["trigger"], "mtp_phase2")
+
+    def test_r9_trigger_mtp_primary(self):
+        self.assertEqual(self.r9(1.7, 3.4)["trigger"], "mtp_primary")
+
+
+class GateA(EngineBase):
+    def test_gate_a_all_parity_pass(self):
+        rc, s, _ = self.run_cmd("gate-a", engine_exe=self.engine())
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        par = s["results"]["parity"]
+        self.assertEqual(sorted(par), ["long_both", "long_hybrid_both", "short_both", "short_hybrid_both"])
+        self.assertEqual(par["short_both"]["expected"], 3)
+        self.assertEqual(len(par["long_both"]["lines"]), 3)
+
+    def test_gate_a_one_diff_fails(self):
+        rc, s, _ = self.run_cmd("gate-a", engine_exe=self.engine(diff_mode="both"))
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "short_both"))
+
+    def test_gate_a_missing_parity_line_fails(self):
+        rc, s, _ = self.run_cmd("gate-a", engine_exe=self.engine(parity_lines={"hybrid-both": 2}))
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "short_hybrid_both"))
+        self.assertEqual(len(s["results"]["parity"]["short_hybrid_both"]["lines"]), 2)
+
+
+ACC = """\
+kv = "int4" if "int4" in argv else "int8"
+track = "mixed" if any("mixed" in a for a in argv) else "base"
+he, gsm = COUNTS[track][kv]
+print("  => CUSTOM: pass@1 = %d/164 | exact_vs_ref = 164/164 | avg_tps = 1.0 tok/s" % he)
+print("  => CUSTOM: accuracy = %d/200 | exact_vs_ref = 200/200 | avg_tps = 1.0 tok/s" % gsm)
+"""
+
+KLD = """\
+rec = {"label": "mixed", "mean_kld": 0.02, "top1_match_pct": 97.1}
+with open(arg("--out"), "w") as f:
+    json.dump({"tracks": {"assistant_chat": {"quants": [rec]}, "wikitext2_raw": {"quants": []}}}, f)
+"""
+
+
+class GateB(EngineBase):
+    def gate_b(self, counts, *argv):
+        R.TOOLS["eval_accuracy"] = self.double("acc", ACC, COUNTS=counts)
+        R.TOOLS["eval_kld"] = self.double("kld", KLD)
+        return self.run_cmd("gate-b", *argv, engine_exe=self.engine())
+
+    def test_gate_b_int4_within_two(self):
+        rc, s, _ = self.gate_b({"base": {"int8": (150, 180), "int4": (148, 180)}})
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        self.assertEqual(s["results"]["solved"]["int4"]["humaneval"], {"solved": 148, "total": 164, "source": "acc_int4.log"})
+        rc, s, _ = self.gate_b({"base": {"int8": (150, 180), "int4": (147, 180)}})
+        self.assertEqual((rc, s["status"]), (1, "failed"))
+        self.assertFalse(s["results"]["int4_vs_int8"]["humaneval"]["pass"])
+
+    def mixed(self, fewer):
+        base = {"int8": (150, 180), "int4": (150, 180)}
+        _, _, bdir = self.gate_b({"base": base})
+        mixed = {"int8": (150 - fewer, 180), "int4": (150 - fewer, 180)}
+        return self.gate_b({"base": base, "mixed": mixed}, "--track", "mixed", "--baseline", bdir)
+
+    def test_gate_b_mixed_four_of_364(self):
+        rc, s, _ = self.mixed(4)
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        self.assertEqual(s["results"]["lighter_vs_baseline"]["int4"]["fewer"], 4)
+        rc, s, _ = self.mixed(5)
+        self.assertEqual((rc, s["status"]), (1, "failed"))
+
+    def test_gate_b_agreement_marked_proposal(self):
+        rc, s, d = self.mixed(0)
+        res = s["results"]
+        self.assertEqual(res["agreement_status"], "proposal")
+        self.assertEqual(res["agreement"]["top1_match_pct"], 97.1)
+        self.assertEqual(res["agreement"]["source"], "kld.json")
+        self.assertTrue(res["agreement"]["pass"])
+        self.assertTrue(os.path.isfile(os.path.join(d, "logits_mixed.q4lg")))
+
+    def test_gate_b_missing_baseline_stops_before_run(self):
+        os.makedirs(self.root)
+        path = os.path.join(self.d, "home.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({**self.cfg, "engine_exe": self.engine()}, f)
+        with mock.patch("sys.stderr"):
+            rc = R.main(["gate-b", "--config", path, "--track", "mixed", "--baseline", os.path.join(self.d, "nope")])
+        self.assertEqual(rc, 2)
+        self.assertEqual(os.listdir(self.root), [])
+
+
+SERVE = """\
+PORT = int(arg("--port"))
+with open(CMDS, "a") as f:
+    f.write(arg("--engine-cmd") + (" NOGUARD" if "--no-thinking-loop-guard" in argv else "") + "\\n")
+""" + SERVER
+
+
+class H2H(Base):
+    LIGHT = "mixed 3-bit, 16 layers"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp, cls.runs = tempfile.TemporaryDirectory(), {}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def h2h(self, s_dec=200.0, scale_246k=0.9, err_label="", track=SAME_FILE):
+        # one run per scenario, shared by the tests that read it
+        key = (s_dec, scale_246k, err_label, track)
+        if key not in self.runs:
+            self.d = os.path.join(self.tmp.name, str(len(self.runs)))
+            self.root = os.path.join(self.d, "bench")
+            os.makedirs(self.d)
+            sp, qp = free_port(), free_port()
+            order, cmds = os.path.join(self.d, "order.txt"), os.path.join(self.d, "cmds.txt")
+            launch = self.double("strata_launch", SERVER, ORDER=order, TAG="S", PORT=sp)
+            R.TOOLS["serve"] = self.double("serve", SERVE, ORDER=order, TAG="Q", CMDS=cmds)
+            R.TOOLS["bench_a2a_strata"] = self.double("bench", BENCH, DEC={"strata": s_dec, "qwen4": 400.0},
+                                                      PF={"strata": 2200.0, "qwen4": 5000.0},
+                                                      DEC_246K_SCALE=scale_246k, ERR_LABEL=err_label)
+            with mock.patch.object(R, "BENCH_DIR", self.root), mock.patch.object(R, "POLL_S", 0.05):
+                rc, s, d = self.run_cmd("h2h", "--track", track, engine_exe=self.double("engine", ""),
+                                        strata_launch_script=launch, strata_url=f"http://127.0.0.1:{sp}",
+                                        qwen4_url=f"http://127.0.0.1:{qp}")
+            with open(order) as f, open(cmds) as g:
+                self.runs[key] = (rc, s, d, f.read().split(), g.read().splitlines(), launch)
+        return self.runs[key]
+
+    def test_h2h_alternates_engines(self):
+        rc, s, _, order, _, _ = self.h2h()
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        self.assertEqual(order[:8], ["S", "Q"] * 4)
+        self.assertEqual(s["results"]["start_order"], ["strata", "qwen4"] * 6)
+
+    def test_h2h_no_multiple_when_strata_row_errors(self):
+        rc, s, *_ = self.h2h(err_label="strata_greedy_2")
+        self.assertEqual(rc, 0)
+        fig = s["results"]["judged"]["chat_decode"]["short"]
+        self.assertFalse(fig["strata"]["complete"])
+        self.assertIsNone(fig["multiple"]["qwen4"])
+        self.assertIsNotNone(s["results"]["judged"]["coding_decode"]["short"]["multiple"]["qwen4"])
+        self.assertIsNone(s["results"]["claim"]["qwen4"])
+
+    def test_h2h_strata_out_of_range_flagged(self):
+        rc, s, *_ = self.h2h(s_dec=150.0, track=self.LIGHT)
+        self.assertFalse(s["results"]["strata_in_range"]["pass"])
+        self.assertIn("chat_decode.short", s["results"]["strata_in_range"]["out_of_range"])
+        self.assertEqual(s["results"]["claim"], {"qwen4": None, "qwen4_same": None})
+
+    def test_h2h_lighter_track_runs_same_file_beside(self):
+        rc, s, _, _, cmds, _ = self.h2h(s_dec=150.0, track=self.LIGHT)
+        self.assertEqual(s["results"]["start_order"][:3], ["strata", "qwen4", "qwen4_same"])
+        fig = s["results"]["judged"]["chat_decode"]["short"]
+        self.assertEqual((fig["qwen4"]["track"], fig["qwen4_same"]["track"]), (self.LIGHT, SAME_FILE))
+        self.assertEqual(len(cmds), 11)  # serve starts only: Q and C alternate, C skips the long generation
+        self.assertTrue(all("mixed_trunk_gguf.bin" in c and "524288" in c for c in cmds[0::2]))
+        self.assertTrue(all("mixed_trunk" not in c and "262144" in c for c in cmds[1::2]))
+        self.assertEqual([c.endswith("NOGUARD") for c in cmds].count(True), 1)
+        self.assertTrue(cmds[-1].endswith("NOGUARD"))
+        self.assertIsNone(s["results"]["judged"]["coding_decode"]["246k_long_gen"]["multiple"]["qwen4_same"])
+
+    def test_h2h_copies_launch_script(self):
+        rc, s, d, _, _, launch = self.h2h()
+        with open(os.path.join(d, "strata_launch.py"), encoding="utf-8") as a, open(launch, encoding="utf-8") as b:
+            self.assertEqual(a.read(), b.read())
+
+    def test_h2h_bands_not_blended(self):
+        rc, s, *_ = self.h2h()
+        j = s["results"]["judged"]
+        self.assertEqual(j["chat_decode"]["short"]["qwen4"]["median"], 400.0)
+        self.assertEqual(j["chat_decode"]["246k"]["qwen4"]["median"], 360.0)
+        self.assertEqual(j["chat_decode"]["short"]["qwen4"]["track"], "same file")
+        self.assertEqual(j["prefill"]["246k"]["strata"]["median"], 2200.0)
+        self.assertEqual(j["chat_decode"]["246k"]["multiple"]["qwen4"], 2.0)
+        self.assertEqual(s["results"]["claim"]["qwen4"], "decode 2.00x, track same file")
+
+
+if __name__ == "__main__":
+    unittest.main()

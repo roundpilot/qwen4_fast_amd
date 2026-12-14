@@ -1,19 +1,37 @@
 import argparse
+import contextlib
 import json
 import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import statistics
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
+import uuid
 from collections import namedtuple
 
-from tools.amd import gguf_inspect
+from tools.amd import gguf_inspect, trace
 from tools.gpu_mem import query_gpu_mem_mib
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BENCH_DIR = os.path.join(REPO, "benchmarks", "a2a_rx7900xtx_heretic_v2_ud_iq4xs")
 HASHED = ("engine_exe", "selftest_exe", "gguf_check_exe", "trunk_gguf", "ple_gguf", "dflash",
           "llama_server_exe", "llama_quantize_exe", "mixed_trunk_gguf")
+
+TOOLS = {n: os.path.join(REPO, "tools", n + ".py") for n in
+         ("eval_accuracy", "eval_longctx", "eval_kld", "bench_a2a_strata", "bench_standard_v1_a2a", "serve")}
+ENGINE_KEYS = ["engine_exe", "trunk_gguf", "ple_gguf", "dflash"]
+SAME = "same file"
+STEP_S, LONG_S, LOAD_S, POLL_S = 3600, 12 * 3600, 900, 0.25
+GATE_B = {"max_fewer_fast": 2, "max_fewer_lighter": 4, "top1_min_pct": 96.0, "kld_max": 0.03}
+STRATA_RANGE = {"decode": (171, 224), "prefill": (2000, 2430)}
 
 StepResult = namedtuple("StepResult", "rc log_path seconds")
 
@@ -95,7 +113,7 @@ def _dump(path, obj):
 
 class Run:
     def __init__(self, name, config, root=None):
-        self.name, self.steps, self.done, self.current = name, [], False, None
+        self.name, self.steps, self.done, self.current, self.status = name, [], False, None, None
         root = root or BENCH_DIR
         base = os.path.join(root, f"{name}-{time.strftime('%Y%m%d-%H%M%S')}")
         self.dir, n = base, 1
@@ -125,14 +143,14 @@ class Run:
         if error:
             s["error"] = error
         _dump(os.path.join(self.dir, "summary.json"), s)
-        self.done = True
+        self.done, self.status = True, status
 
     def _fail(self, step, error=None):
         if not self.done:
             self._write("failed", step or self.current, error=error)
 
-    def finish(self, results):
-        self._write("ok", results=results)
+    def finish(self, results, failed=None):
+        self._write("failed" if failed else "ok", failed, results)
 
     def _tee(self, pipe, log):
         for line in pipe:
@@ -188,7 +206,7 @@ class Run:
         return out
 
 
-def cmd_check_model(run, cfg):
+def _check_model(run, cfg):
     def listing(key, file, ple):
         info = gguf_inspect.read_gguf(cfg[key])
         if ple:
@@ -201,31 +219,671 @@ def cmd_check_model(run, cfg):
     run.step("trunk_loader", [cfg["gguf_check_exe"], cfg["trunk_gguf"]], 600, required=True)
     sums = run.call("sha256", lambda: {k: gguf_inspect.sha256_file(cfg[k]) for k in ("trunk_gguf", "ple_gguf")})
     names = lambda t: [gguf_inspect.TYPES.get(x, (f"type_{x}",))[0] for x in t]
-    run.finish({"ple_status": ple["status"], "ple": ple, "sha256": sums,
-                "expert_types": {str(n): names(t) for n, t in gguf_inspect.expert_types(trunk).items()}})
+    return {"ple_status": ple["status"], "ple": ple, "sha256": sums,
+            "expert_types": {str(n): names(t) for n, t in gguf_inspect.expert_types(trunk).items()}}
 
 
-SUBCOMMANDS = {"check-model": (["trunk_gguf", "ple_gguf", "gguf_check_exe"], cmd_check_model)}
+def cmd_check_model(run, cfg, args=None):
+    run.finish(_check_model(run, cfg))
+
+
+def _launch(path):
+    ext = os.path.splitext(path)[1].lower()
+    return {".py": [sys.executable, path], ".ps1": ["powershell", "-NoProfile", "-File", path],
+            ".cmd": ["cmd", "/c", path], ".bat": ["cmd", "/c", path]}.get(ext, [path])
+
+
+def _engine_files(cfg, model="trunk_gguf"):
+    return ["--model", cfg[model], "--ple-gguf", cfg["ple_gguf"], "--dflash", cfg["dflash"]]
+
+
+def _engine(cfg, model="trunk_gguf"):
+    return _launch(cfg["engine_exe"]) + _engine_files(cfg, model)
+
+
+def _tool(cfg, name, *args):
+    return [cfg.get("python") or sys.executable, TOOLS[name], *args]
+
+
+def _longctx(cfg, model, *args):
+    return _tool(cfg, "eval_longctx", "--bin", cfg["engine_exe"], "--model-dir", cfg["tokenizer_dir"], *args,
+                 *_engine_files(cfg, model))
+
+
+def _grep(path, prefix):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return [ln.strip() for ln in f if ln.strip().startswith(prefix)]
+
+
+_RATE = re.compile(r"\[(\w+)\]\s+\d+ tokens \| ([\d.]+) tok/s(?: \| avg_accept=([\d.]+))? \| prefill=([\d.]+) tok/s")
+
+
+def _rates(path, tag):
+    ms = [_RATE.match(ln) for ln in _grep(path, f"[{tag}]")]
+    return [{"tok_s": float(m[2]), "avg_accept": float(m[3]) if m[3] else None, "prefill_tok_s": float(m[4])}
+            for m in ms if m]
+
+
+def _ids(path, key):
+    return [[int(x) for x in ln.split(":", 1)[1].split(",") if x.strip()] for ln in _grep(path, key + ":")]
+
+
+_TOK = ("import json,sys\nsys.path.insert(0,sys.argv[1])\n"
+        "from eval_accuracy import load_tokenizer,format_chat,get_stop_ids\n"
+        "t=load_tokenizer(sys.argv[2])\n"
+        "with open(sys.argv[3],encoding='utf-8') as f: ps=json.load(f)\n"
+        "ids=[t.encode(format_chat(t,p),add_special_tokens=False) for p in ps]\n"
+        "with open(sys.argv[4],'w') as f: json.dump({'ids':ids,'stop_ids':get_stop_ids(t)},f)\n")
+
+
+def _tokenize(run, cfg, name, texts):
+    src, out, ids = (os.path.join(run.dir, name + x) for x in (".prompts.json", ".tok.json", ".ids"))
+    _dump(src, texts)
+    run.step(name, [cfg.get("python") or sys.executable, "-c", _TOK, os.path.join(REPO, "tools"),
+                    cfg["tokenizer_dir"], src, out], 600, required=True)
+    with open(out, encoding="utf-8") as f:
+        tok = json.load(f)
+    with open(ids, "w", encoding="utf-8") as f:
+        f.writelines(",".join(map(str, t)) + "\n" for t in tok["ids"])
+    return ids, tok["stop_ids"]
+
+
+def _suite():
+    from tools import bench_a2a_strata
+    return bench_a2a_strata
+
+
+def cmd_risk(run, cfg, args):
+    exe, minutes = _launch(cfg["selftest_exe"]), 2 if args.quick else 30
+    logs = [run.step("selftest", exe + ["--check", "r0,r1,r2,r3a,r3b,r4,r5,r11"], STEP_S),
+            run.step("selftest_r1b", exe + ["--check", "r1b", "--minutes", str(minutes)], minutes * 60 + 900)]
+    checks = {}
+    for res in logs:
+        for ln in _grep(res.log_path, "{"):
+            try:
+                d = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(d, dict) and "check" in d:
+                checks[str(d["check"]).lower()] = {**d, "source": os.path.basename(res.log_path)}
+    kern = [(c["metrics"]["longest_kernel_ms"], k, c["source"]) for k, c in checks.items()
+            if isinstance(c.get("metrics"), dict) and isinstance(c["metrics"].get("longest_kernel_ms"), (int, float))]
+    top = max(kern, default=None)
+    bad = ["r0"] if "r0" not in checks else []
+    bad += [k for k in ("r1b", "r3a", "r5", "r11") if checks.get(k, {}).get("pass") is not True]
+    run.finish({"checks": checks, "longest_kernel_ms": dict(zip(("value", "check", "source"), top)) if top else None},
+               failed=bad[0] if bad else None)
+
+
+def _pf_chunk_max(path, prompt_no):
+    cur, best = 0, None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for ln in f:
+            m = re.match(r"--- \[(\d+)/", ln.strip())
+            cur = int(m[1]) if m else cur
+            m = re.search(r"\[pf-chunk\].*\bms=([\d.]+)", ln)
+            if m and cur == prompt_no:
+                best = max(best or 0.0, float(m[1]))
+    return best
+
+
+def cmd_ref_smoke(run, cfg, args):
+    ids, _ = _tokenize(run, cfg, "suite_tok", [p["prompt"] for p in _suite().build_16_prompts()])
+    short = _engine(cfg) + ["--max-seq", "65536", "--max-new", "128"]
+    d = {k: os.path.join(run.dir, k) for k in ("d1", "d2", "d3")}
+    for k in d:
+        os.makedirs(d[k])
+    traced = lambda k, mode: run.step(k, short + ["--ids-file", ids, "--mode", mode, "--trace", d[k], "--trace-u"],
+                                      STEP_S, required=True)
+    r1 = traced("d1", "nospec")
+    traced("d2", "nospec")
+    det = run.call("compare_d1_d2", lambda: trace.compare(trace.read_trace(d["d1"]), trace.read_trace(d["d2"]), True))
+    with open(ids, encoding="utf-8") as f:
+        first = f.readline().strip()
+    r0 = run.step("untraced", short + ["--ids", first, "--mode", "nospec"], STEP_S, required=True)
+    a, b = _ids(r0.log_path, "ALL_NOSPEC_IDS"), _ids(r1.log_path, "ALL_NOSPEC_IDS")
+    neutral = bool(a and b) and a[0] == b[0]
+    traced("d3", "hybrid")
+    st = run.call("stats_d3", lambda: trace.round_stats(trace.read_trace(d["d3"])))
+    prof = os.path.join(run.dir, "heretic_v2.q4ep")
+    run.step("profile", _engine(cfg) + ["--max-seq", "262144", "--max-new", "128", "--ids-file", ids, "--mode", "nospec",
+                                        "--dump-expert-profile", prof], STEP_S, required=True)
+    sh = run.step("shape", _longctx(cfg, "trunk_gguf", "--lengths", "65536,131072,246000", "--max-seq", "262144",
+                                    "--kv", "int4", "--mode", "nospec", "--debug=true"), LONG_S)
+    rates = {lab: {"decode_tok_s": r["tok_s"], "prefill_tok_s": r["prefill_tok_s"], "source": "shape.log",
+                   "label": "reference, shape only"}
+             for lab, r in zip(("64k", "128k", "246k"), _rates(sh.log_path, "NOSPEC"))}
+    src = "d3/steps.jsonl"
+    run.finish({"determinism": {**det, "source": "compare_d1_d2.log"},
+                "trace_neutral": {"pass": neutral, "source": ["untraced.log", "d1.log"]},
+                "u_mean": {"value": st["u_mean"], "source": src}, "conf_hist": {"value": st["conf_hist"], "source": src},
+                "tokens_per_round": {"value": st["tokens_per_round"], "source": src},
+                "expert_profile": os.path.basename(prof), "reference_rates": rates,
+                "longest_kernel_ms": {"value": _pf_chunk_max(sh.log_path, 3), "source": "shape.log"}},
+               failed="compare_d1_d2" if not det["pass"] else None if neutral else "untraced")
+
+
+def cmd_r9(run, cfg, args):
+    bench = _suite()
+    ps = [p for p in bench.build_16_prompts() if p["category"] in ("prose", "code")]
+    ps += [p for p in bench.build_long_prompts(["128k"]) if p["id"] == "code_128k"]
+    ids, stops = _tokenize(run, cfg, "r9_tok", [p["prompt"] for p in ps])
+    res = run.step("r9", _engine(cfg) + ["--max-seq", "262144", "--max-new", "512", "--mode", "hybrid", "--ids-file", ids,
+                                         "--stop-ids", ",".join(map(str, stops))], LONG_S, required=True)
+    by = {}
+    for p, r in zip(ps, _rates(res.log_path, "HYBRID")):
+        cat = {"prose": "chat", "code": "code"}.get(p["category"], p["id"])
+        by.setdefault(cat, []).append(r["avg_accept"])
+    avg = {c: {"value": round(statistics.mean(v), 3), "source": "r9.log"} for c, v in by.items()}
+    chat, code = (avg.get(k, {}).get("value") for k in ("chat", "code"))
+    trigger = None if chat is None or code is None else "mtp_primary" if chat < 1.8 else \
+        "none" if chat >= 2.2 and code >= 3.0 else "mtp_phase2"
+    run.finish({"avg_accept": avg, "trigger": trigger})
+
+
+def cmd_gate_a(run, cfg, args):
+    bench = _suite()
+    prose = next(p["prompt"] for p in bench.build_16_prompts() if p["category"] == "prose")
+    # about 10K and 20K tokens at ~216 tokens per module
+    texts = [prose] + [bench._build_codebase_context(n) + "\n\n" + bench._LONG_QUESTIONS["code"] for n in (46, 92)]
+    ids, _ = _tokenize(run, cfg, "gate_a_tok", texts)
+    runs = {}
+    for mode in ("hybrid-both", "both"):
+        k = "short_" + mode.replace("-", "_")
+        runs[k] = (run.step(k, _engine(cfg) + ["--max-seq", "65536", "--max-new", "128", "--ids-file", ids,
+                                               "--mode", mode], STEP_S), len(texts))
+    for mode in ("hybrid-both", "both"):
+        k = "long_" + mode.replace("-", "_")
+        runs[k] = (run.step(k, _longctx(cfg, "trunk_gguf", "--lengths", "131072,246000,500000", "--max-seq", "524288",
+                                        "--kv", "int4", "--mode", mode), LONG_S), 3)
+    parity = {}
+    for k, (res, n) in runs.items():
+        lines = _grep(res.log_path, "[PARITY]")
+        parity[k] = {"lines": lines, "expected": n, "source": k + ".log",
+                     "pass": len(lines) == n and all("0-DIFF PASS" in ln for ln in lines)}
+    bad = [k for k, p in parity.items() if not p["pass"]]
+    run.finish({"parity": parity}, failed=bad[0] if bad else None)
+
+
+def _baseline(d):
+    try:
+        with open(os.path.join(d, "summary.json"), encoding="utf-8") as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        raise ValueError(f"--baseline {d}: no readable summary.json")
+    r = s.get("results") or {}
+    if s.get("name") != "gate-b" or s.get("status") != "ok" or r.get("track") != SAME or "solved" not in r:
+        raise ValueError(f"--baseline {d}: not a passed same-file gate-b run")
+    return r
+
+
+def _gate_b_keys(a):
+    if a.track == SAME:
+        return ENGINE_KEYS + ["tokenizer_dir"]
+    if not a.baseline:
+        raise ValueError("gate-b --track needs --baseline <same-file gate-b run directory>")
+    a.baseline_results = _baseline(a.baseline)
+    return ENGINE_KEYS + ["tokenizer_dir", "mixed_trunk_gguf"]
+
+
+def _engine_args(argv):
+    out = []
+    for x in argv:
+        out += [f"--engine-arg={x}"] if x.startswith("--") else ["--engine-arg", x]
+    return out
+
+
+def _accuracy(run, cfg, model, kv):
+    k = "acc_" + kv
+    res = run.step(k, _tool(cfg, "eval_accuracy", "--suite", "all", "--configs", "CUSTOM", "--mode", "hybrid",
+                            "--bin", cfg["engine_exe"], "--tokenizer", cfg["tokenizer_dir"],
+                            "--out-prefix", os.path.join(run.dir, k),
+                            *_engine_args(_engine_files(cfg, model) + ["--max-seq", "65536", "--kv", kv])),
+                   LONG_S, required=True)
+    out = {}
+    for ln in _grep(res.log_path, "=> CUSTOM:"):
+        m = re.search(r"(pass@1|accuracy) = (\d+)/(\d+)", ln)
+        if m:
+            out["humaneval" if m[1] == "pass@1" else "gsm8k"] = {"solved": int(m[2]), "total": int(m[3]),
+                                                                  "source": k + ".log"}
+    if set(out) != {"humaneval", "gsm8k"}:
+        raise RuntimeError(f"{k}.log: missing suite result")
+    return out
+
+
+def cmd_gate_b(run, cfg, args):
+    g, mixed = {**GATE_B, **cfg.get("gate_b", {})}, args.track != SAME
+    model = "mixed_trunk_gguf" if mixed else "trunk_gguf"
+    solved = {kv: _accuracy(run, cfg, model, kv) for kv in ("int8", "int4")}
+    fast = {}
+    for s in ("humaneval", "gsm8k"):
+        fewer = solved["int8"][s]["solved"] - solved["int4"][s]["solved"]
+        fast[s] = {"fewer": fewer, "max_fewer": g["max_fewer_fast"], "pass": fewer <= g["max_fewer_fast"],
+                   "source": ["acc_int8.log", "acc_int4.log"]}
+    nd = run.step("needle", _longctx(cfg, model, "--depth", "0.5", "--lengths", "256000,500000", "--max-seq", "524288",
+                                     "--kv", "int4"), LONG_S)
+    hits = [re.match(r"Needle: (\d+)/(\d+)", ln) for ln in _grep(nd.log_path, "Needle:")]
+    found = int(hits[-1][1]) if hits and hits[-1] else 0
+    results = {"track": args.track, "solved": solved, "int4_vs_int8": fast,
+               "needle": {"found": found, "total": 2, "pass": found == 2, "source": "needle.log"}}
+    bad = [f"int4_vs_int8.{s}" for s, v in fast.items() if not v["pass"]] + ([] if found == 2 else ["needle"])
+    if mixed:
+        base = args.baseline_results["solved"]
+        total = lambda sv, kv: sum(v["solved"] for v in sv[kv].values())
+        lighter = {}
+        for kv in ("int8", "int4"):
+            fewer = total(base, kv) - total(solved, kv)
+            lighter[kv] = {"solved": total(solved, kv), "baseline": total(base, kv), "fewer": fewer,
+                           "of": sum(v["total"] for v in solved[kv].values()), "max_fewer": g["max_fewer_lighter"],
+                           "pass": fewer <= g["max_fewer_lighter"],
+                           "source": [f"acc_{kv}.log", os.path.join(args.baseline, "summary.json")]}
+        bad += [f"lighter_vs_baseline.{kv}" for kv, v in lighter.items() if not v["pass"]]
+        kld_ids = os.path.join(REPO, "benchmarks", "quality", "kld_v2.ids")
+        dumps = {n: os.path.join(run.dir, f"logits_{n}.q4lg") for n in ("4bit", "mixed")}
+        for n, key in (("4bit", "trunk_gguf"), ("mixed", "mixed_trunk_gguf")):
+            run.step("logits_" + n, _engine(cfg, key) + ["--max-seq", "65536", "--ids-file", kld_ids,
+                                                          "--dump-logits", dumps[n]], STEP_S, required=True)
+        out = os.path.join(run.dir, "kld.json")
+        run.step("kld", _tool(cfg, "eval_kld", "compare", "--meta",
+                              os.path.join(REPO, "benchmarks", "quality", "kld_v2.meta.json"),
+                              "--ref", dumps["4bit"], "--cand", "mixed=" + dumps["mixed"], "--out", out),
+                 STEP_S, required=True)
+        with open(out, encoding="utf-8") as f:
+            rec = json.load(f)["tracks"]["assistant_chat"]["quants"][0]
+        agree = {"top1_match_pct": rec["top1_match_pct"], "kld": rec["mean_kld"], "top1_min_pct": g["top1_min_pct"],
+                 "kld_max": g["kld_max"], "source": "kld.json"}
+        agree["pass"] = agree["top1_match_pct"] >= g["top1_min_pct"] and agree["kld"] <= g["kld_max"]
+        results.update(baseline=args.baseline, lighter_vs_baseline=lighter, agreement=agree,
+                       agreement_status="proposal")
+    run.finish(results, failed=bad[0] if bad else None)
+
+
+def _mixed_keys(a):
+    if a.verify:
+        if not a.layers:
+            raise ValueError("mixed-plan --verify needs --layers <layers.json of the plan run>")
+        return ENGINE_KEYS + ["mixed_trunk_gguf", "gguf_check_exe"]
+    if not (a.profile and os.path.isfile(a.profile)) or a.share is None:
+        raise ValueError("mixed-plan needs --profile <existing heretic_v2.q4ep> and --share")
+    return ["trunk_gguf", "llama_quantize_exe"]
+
+
+def cmd_mixed_plan(run, cfg, args):
+    mt = lambda *a: [cfg.get("python") or sys.executable, "-m", "tools.amd.mixed_track", *a]
+    env = {"PYTHONPATH": REPO}
+    if not args.verify:
+        if not cfg.get("mixed_trunk_gguf"):
+            raise ValueError("config key 'mixed_trunk_gguf': missing or empty")
+        layers = os.path.join(run.dir, "layers.json")
+        run.step("plan", mt("plan", "--profile", args.profile, "--share", str(args.share), "--out", layers), 600,
+                 env=env, required=True)
+        res = run.step("command", mt("command", "--llama-quantize", cfg["llama_quantize_exe"], "--src",
+                                     cfg["trunk_gguf"], "--dst", cfg["mixed_trunk_gguf"], "--layers", layers), 1800,
+                       env=env, required=True)
+        with open(res.log_path, encoding="utf-8") as f:
+            command = f.read().strip()
+        with open(layers, encoding="utf-8") as f:
+            chosen = json.load(f)
+        print(command)
+        run.finish({"layers": {"value": chosen, "source": "layers.json"}, "share": args.share,
+                    "quantize_command": {"value": command, "source": "command.log"}})
+        return
+    with open(args.layers, encoding="utf-8") as f:
+        chosen = json.load(f)
+    v = run.step("verify", mt("verify", "--src", cfg["trunk_gguf"], "--dst", cfg["mixed_trunk_gguf"], "--layers",
+                              args.layers), 1800, env=env)
+    model = _check_model(run, {**cfg, "trunk_gguf": cfg["mixed_trunk_gguf"]})
+    load = run.step("load", _engine(cfg, "mixed_trunk_gguf") + ["--max-seq", "524288", "--kv", "int4", "--mode",
+                                                                 "nospec", "--ids", "9707,1879", "--max-new", "8"], STEP_S)
+    with open(load.log_path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    ex = re.search(r"Experts resident: (\d+)/(\d+)", text)
+    vr = re.search(r"VRAM used: ([\d.]+) / ([\d.]+) GiB \(([\d.]+) GiB free\)", text)
+    vram = {"used_mib": round(float(vr[1]) * 1024), "free_mib": round(float(vr[3]) * 1024), "source": "load.log"} \
+        if vr else None
+    ok_load = bool(ex and vr) and ex[1] == ex[2] and vram["free_mib"] >= 1024
+    run.finish({"layers": {"value": chosen, "source": args.layers},
+                "verify": {"pass": v.rc == 0, "source": "verify.log"}, "check_model": model,
+                "experts_resident": {"value": [int(ex[1]), int(ex[2])] if ex else None, "source": "load.log"},
+                "vram": vram}, failed="verify" if v.rc else None if ok_load else "load")
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _local(url):
+    u = urllib.parse.urlsplit(url or "")
+    if u.hostname != "127.0.0.1" or not u.port:
+        raise ValueError(f"{url}: must be http://127.0.0.1:<port>")
+    return u.port
+
+
+def _answers(url, timeout=5):
+    try:
+        # a refused connect takes 2 s on Windows; a listening socket accepts at once
+        socket.create_connection(("127.0.0.1", urllib.parse.urlsplit(url).port), timeout=POLL_S).close()
+        with _OPENER.open(url + "/v1/models", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _ram_used_mib():
+    d = _ps_json("$o=Get-CimInstance Win32_OperatingSystem;"
+                 "[pscustomobject]@{t=$o.TotalVisibleMemorySize;f=$o.FreePhysicalMemory}|ConvertTo-Json -Compress")
+    return (d["t"] - d["f"]) // 1024 if d else None
+
+
+def _stop_tree(p):
+    # whole tree of the PID we started, never by name
+    if os.name == "nt":
+        if p.poll() is None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+    try:
+        p.wait(60)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+
+
+@contextlib.contextmanager
+def _served(run, label, argv, url, cwd=None):
+    if _answers(url):
+        raise RuntimeError(f"{label}: {url} answers before start")
+    entry = {"name": label, "rc": None, "seconds": None, "log": label + ".log", "timed_out": False}
+    run.steps.append(entry)
+    t0 = time.time()
+    with open(os.path.join(run.dir, label + ".log"), "w", encoding="utf-8") as log:
+        p = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             env={**os.environ, "PYTHONUTF8": "1"}, start_new_session=os.name != "nt")
+        try:
+            while not _answers(url):
+                if p.poll() is not None:
+                    raise RuntimeError(f"{label}: exited with rc {p.returncode} before answering")
+                if time.time() - t0 > LOAD_S:
+                    raise RuntimeError(f"{label}: no answer on {url} after {LOAD_S} s")
+                time.sleep(POLL_S)
+            yield {"cold_load_s": round(time.time() - t0, 2), "vram_mib": query_gpu_mem_mib(),
+                   "ram_used_mib": _ram_used_mib(), "source": label + ".log"}
+        finally:
+            _stop_tree(p)
+            entry.update(rc=p.returncode, seconds=round(time.time() - t0, 2))
+    t1 = time.time()
+    while _answers(url, 2):
+        if time.time() - t1 > 30:
+            raise RuntimeError(f"{label}: {url} still answers after stop")
+        time.sleep(POLL_S)
+
+
+def _rows(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f).get("results", [])
+    except (OSError, ValueError):
+        return []
+
+
+def _stat(vals):
+    if not vals:
+        return {"median": None, "spread": None, "n": 0}
+    return {"median": round(statistics.median(vals), 2), "spread": round(max(vals) - min(vals), 2), "n": len(vals)}
+
+
+def _figure(paths, keys, prefill):
+    vals, complete = [], bool(paths)
+    for p in paths:
+        rows = [r for r in _rows(p) if r.get("category") in keys or r.get("id") in keys]
+        ok = [r for r in rows if "error" not in r]
+        complete = complete and bool(rows) and len(ok) == len(rows) and all(r.get("band_ok", True) for r in rows)
+        if ok:
+            vals.append(sum(r["prompt_tokens"] for r in ok) / max(sum(r["ttft_s"] for r in ok), 1e-6) if prefill else
+                        sum(max(r["completion_tokens"] - 1, 0) for r in ok) / max(sum(r["gen_s"] for r in ok), 1e-6))
+    return {**_stat(vals), "complete": complete, "source": [os.path.basename(p) for p in paths]}
+
+
+# spec 10.4 judged figures: figure -> band -> (run kind, categories or prompt ids); bands are never blended
+FIGURES = {
+    "chat_decode": {"short": ("greedy", {"prose"}), "128k": ("long", {"prose_128k"}), "246k": ("long", {"prose_246k"})},
+    "coding_decode": {"short": ("greedy", {"code", "long_8k", "long_16k"}), "short_code_only": ("greedy", {"code"}),
+                      "128k": ("long", {"code_128k"}), "246k": ("long", {"code_246k"}),
+                      "246k_long_gen": ("longgen", {"longgen_246k"})},
+    "prefill": {"16k": ("greedy", {"long_16k"}), "128k": ("long", {"code_128k", "prose_128k"}),
+                "246k": ("long", {"code_246k", "prose_246k"})},
+}
+CLAIM = [("chat_decode", "short"), ("chat_decode", "246k"), ("coding_decode", "short"), ("coding_decode", "246k"),
+         ("coding_decode", "short_code_only")]
+
+
+def _h2h_keys(a):
+    keys = ["strata_launch_script"]
+    if not a.strata_only:
+        keys += ENGINE_KEYS + ["tokenizer_dir"] + ([] if a.track == SAME else ["mixed_trunk_gguf"])
+    if a.sanity_llama:
+        keys += ENGINE_KEYS + ["tokenizer_dir", "llama_server_exe"]
+    return keys
+
+
+def _serve_argv(cfg, model, max_seq):
+    eng = _engine(cfg, model) + ["--max-seq", str(max_seq), "--kv", "int4", "--serve-stdin"]
+    line = subprocess.list2cmdline(eng) if os.name == "nt" else shlex.join(eng)
+    base = _tool(cfg, "serve", "--host", "127.0.0.1", "--port", str(_local(cfg["qwen4_url"])), "--tokenizer",
+                 cfg["tokenizer_dir"], "--track", "ud_iq4_xs", "--engine-cmd", line)
+    return lambda no_guard: base + (["--no-thinking-loop-guard"] if no_guard else [])
+
+
+def _llama_greedy(url, ids, n):
+    body = json.dumps({"prompt": ids, "n_predict": n, "temperature": 0, "top_k": 1, "cache_prompt": False,
+                       "return_tokens": True}).encode()
+    req = urllib.request.Request(url + "/completion", body, {"Content-Type": "application/json"})
+    with _OPENER.open(req, timeout=STEP_S) as r:
+        return json.load(r).get("tokens", [])
+
+
+def _sanity_llama(run, cfg):
+    ids, _ = _tokenize(run, cfg, "sanity_tok", [p["prompt"] for p in _suite().build_16_prompts()])
+    ref = run.step("sanity_reference", _engine(cfg) + ["--max-seq", "65536", "--max-new", "128", "--mode", "nospec",
+                                                       "--ids-file", ids], STEP_S, required=True)
+    with open(ids, encoding="utf-8") as f:
+        prompts = [[int(x) for x in ln.split(",")] for ln in f if ln.strip()]
+    port = _free_port()
+    url = f"http://127.0.0.1:{port}"
+    argv = _launch(cfg["llama_server_exe"]) + ["-m", cfg["trunk_gguf"], "--host", "127.0.0.1", "--port", str(port),
+                                               "-c", "65536", "-ngl", "999"]
+    with _served(run, "llama_server", argv, url):
+        got = run.call("sanity_llama", lambda: [_llama_greedy(url, p, 128) for p in prompts])
+    out = []
+    for i, (a, b) in enumerate(zip(_ids(ref.log_path, "ALL_NOSPEC_IDS"), got)):
+        div = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), None)
+        out.append({"prompt": i, "first_divergence": div, "n_reference": len(a), "n_llama": len(b)})
+    return {"prompts": out, "source": ["sanity_reference.log", "sanity_llama.log"], "label": "sanity only"}
+
+
+def _h2h_engines(cfg, args):
+    script = cfg["strata_launch_script"]
+    _local(cfg["strata_url"])
+    engines = {"strata": {"track": SAME, "argv": lambda no_guard: _launch(script), "url": cfg["strata_url"],
+                          "cwd": os.path.dirname(os.path.abspath(script)), "max_seq": 524288}}
+    if not args.strata_only:
+        lighter = args.track != SAME
+        engines["qwen4"] = {"track": args.track, "url": cfg["qwen4_url"], "cwd": None, "max_seq": 524288,
+                            "argv": _serve_argv(cfg, "mixed_trunk_gguf" if lighter else "trunk_gguf", 524288)}
+        if lighter:
+            engines["qwen4_same"] = {"track": SAME, "url": cfg["qwen4_url"], "cwd": None, "max_seq": 262144,
+                                     "argv": _serve_argv(cfg, "trunk_gguf", 262144)}
+    return engines
+
+
+def _engine_summary(e, sessions, receipts, stdv1):
+    paths = [p for v in receipts.values() for p in v]
+    src = [s["source"] for s in sessions]
+    peak = [r["gpu_mem_mib"] for p in paths for r in _rows(p) if isinstance(r.get("gpu_mem_mib"), (int, float))]
+    sv = "skipped: no corpus"
+    if stdv1:
+        with open(stdv1, encoding="utf-8") as f:
+            d = json.load(f)
+        sv = {"performance": d.get("performance"), "sanity": d.get("sanity"), "source": os.path.basename(stdv1)}
+    mem = lambda k: {**_stat([s[k] for s in sessions if s[k] is not None]), "source": src}
+    return {
+        "track": e["track"], "cold_load_s": mem("cold_load_s"), "vram_mib_loaded": mem("vram_mib"),
+        "ram_used_mib_loaded": mem("ram_used_mib"),
+        "vram_mib_peak": {"value": max(peak, default=None), "source": [os.path.basename(p) for p in paths]},
+        "categories": {k: {c: {"decode_tok_s": _figure(ps, {c}, False), "prefill_tok_s": _figure(ps, {c}, True)}
+                           for c in sorted({r["category"] for p in ps for r in _rows(p) if "category" in r})}
+                       for k, ps in receipts.items() if ps},
+        "standard_v1": sv, "sessions": sessions,
+    }
+
+
+def _judge(engines, receipts):
+    judged = {}
+    for fig, bands in FIGURES.items():
+        judged[fig] = {}
+        for band, (kind, keys) in bands.items():
+            ent = {n: {**_figure(receipts[n][kind], keys, fig == "prefill"), "track": engines[n]["track"]}
+                   for n in engines}
+            s = ent["strata"]
+            ent["multiple"] = {n: round(ent[n]["median"] / s["median"], 2)
+                               if s["complete"] and ent[n]["complete"] and s["median"] else None
+                               for n in engines if n != "strata"}
+            judged[fig][band] = ent
+    out, seen = [], 0
+    for fig, bands in judged.items():
+        lo, hi = STRATA_RANGE["prefill" if fig == "prefill" else "decode"]
+        for band, ent in bands.items():
+            v = ent["strata"]["median"]
+            seen += v is not None
+            if v is not None and not lo <= v <= hi:
+                out.append(f"{fig}.{band}")
+    rng = {**STRATA_RANGE, "out_of_range": out, "pass": seen > 0 and not out}
+    claim = {}
+    for n in engines:
+        if n != "strata":
+            ms = [judged[f][b]["multiple"][n] for f, b in CLAIM]
+            claim[n] = f"decode {min(ms):.2f}x, track {engines[n]['track']}" if rng["pass"] and None not in ms else None
+    return judged, rng, claim
+
+
+def cmd_h2h(run, cfg, args):
+    shutil.copy2(cfg["strata_launch_script"], run.dir)
+    engines = _h2h_engines(cfg, args)
+    corpus = cfg.get("standard_v1_corpus")
+    corpus = corpus if isinstance(corpus, str) and os.path.isfile(os.path.join(corpus, "MANIFEST.sha256")) else None
+    order, sessions, stdv1 = [], {n: [] for n in engines}, {}
+    receipts = {n: {k: [] for k in ("greedy", "sampled", "long", "longgen", "512k")} for n in engines}
+
+    def bench(name, kind, label, *extra, timeout=STEP_S):
+        out = os.path.join(run.dir, label + ".json")
+        run.step(label, _tool(cfg, "bench_a2a_strata", "--url", engines[name]["url"], "--label", label, "--out", out,
+                              "--cold-nonce", f"{label}-{uuid.uuid4().hex[:12]}", *extra), timeout, required=True)
+        if kind:
+            receipts[name][kind].append(out)
+
+    def session(name, kind, jobs, no_guard=False):
+        e = engines[name]
+        order.append(name)
+        with _served(run, f"{name}_server_{len(order)}", e["argv"](no_guard), e["url"], e["cwd"]) as info:
+            sessions[name].append({**info, "kind": kind, "no_thinking_loop_guard": no_guard})
+            jobs(name)
+
+    def extras(name):
+        bench(name, "sampled", f"{name}_sampled", "--temperature", "1.0")
+        bench(name, "long", f"{name}_long", "--only-long", "--long-context", "128k,246k", "--timeout-s", "1800",
+              timeout=4 * 1800 + 600)
+        if corpus:
+            stdv1[name] = os.path.join(run.dir, f"{name}_standard_v1.json")
+            run.step(f"{name}_standard_v1", _tool(cfg, "bench_standard_v1_a2a", "--url", engines[name]["url"],
+                                                  "--corpus-dir", corpus, "--label", f"{name}_standard_v1",
+                                                  "--out", stdv1[name]), STEP_S, required=True)
+        if engines[name]["max_seq"] >= 524288:
+            bench(name, "512k", f"{name}_512k", "--only-long", "--long-context", "500k", "--timeout-s", "3600",
+                  timeout=2 * 3600 + 600)
+
+    def longgen(name):
+        bench(name, "longgen", f"{name}_longgen", "--only-long", "--long-gen-tokens", "48000", "--timeout-s", "3600",
+              timeout=3600 + 600)
+
+    for n in engines:
+        session(n, "warmup", lambda name: bench(name, None, f"{name}_warmup"))
+    for i in (1, 2, 3):
+        for n in engines:
+            session(n, "greedy", lambda name: bench(name, "greedy", f"{name}_greedy_{i}"))
+    for n in engines:
+        session(n, "extras", extras)
+    for n in engines:
+        if engines[n]["max_seq"] >= 524288:
+            session(n, "longgen", longgen, no_guard=n != "strata")
+    judged, rng, claim = _judge(engines, receipts)
+    run.finish({"track": args.track, "launch_script": os.path.basename(cfg["strata_launch_script"]),
+                "start_order": order,
+                "engines": {n: _engine_summary(e, sessions[n], receipts[n], stdv1.get(n)) for n, e in engines.items()},
+                "judged": judged, "strata_in_range": rng, "claim": claim,
+                "sanity_llama": _sanity_llama(run, cfg) if args.sanity_llama else None})
+
+
+def _replay_keys(a):
+    if len(a.paths) != 2:
+        raise ValueError("replay needs REF and CAND trace directories")
+    return []
+
+
+def cmd_replay(run, cfg, args):
+    ref, cand = args.paths
+    res = run.call("compare", lambda: trace.compare(trace.read_trace(ref), trace.read_trace(cand), False))
+    run.finish({**res, "ref": ref, "cand": cand, "source": "compare.log"}, failed=None if res["pass"] else "compare")
+
+
+SUBCOMMANDS = {
+    "check-model": (["trunk_gguf", "ple_gguf", "gguf_check_exe"], cmd_check_model),
+    "risk": (["selftest_exe"], cmd_risk),
+    "ref-smoke": (ENGINE_KEYS + ["tokenizer_dir"], cmd_ref_smoke),
+    "r9": (ENGINE_KEYS + ["tokenizer_dir"], cmd_r9),
+    "mixed-plan": (_mixed_keys, cmd_mixed_plan),
+    "gate-a": (ENGINE_KEYS + ["tokenizer_dir"], cmd_gate_a),
+    "gate-b": (_gate_b_keys, cmd_gate_b),
+    "h2h": (_h2h_keys, cmd_h2h),
+    "replay": (_replay_keys, cmd_replay),
+}
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m tools.amd.run")
     ap.add_argument("subcommand", choices=sorted(SUBCOMMANDS))
+    ap.add_argument("paths", nargs="*", help="replay: REF CAND trace directories")
     ap.add_argument("--config", required=True)
+    ap.add_argument("--quick", action="store_true", help="risk: R1b for 2 minutes")
+    ap.add_argument("--profile", help="mixed-plan: R10 expert profile")
+    ap.add_argument("--share", type=float, help="mixed-plan: share of expert layers at 3 bits")
+    ap.add_argument("--verify", action="store_true", help="mixed-plan: check the quantised file")
+    ap.add_argument("--layers", help="mixed-plan --verify: layers.json of the plan run")
+    ap.add_argument("--track", default=SAME, help="gate-b, h2h: weight track")
+    ap.add_argument("--baseline", help="gate-b lighter track: same-file gate-b run directory")
+    ap.add_argument("--strata-only", action="store_true", help="h2h: R8 alone")
+    ap.add_argument("--sanity-llama", action="store_true", help="h2h: stock llama.cpp greedy tokens")
     a = ap.parse_args(argv)
+    if a.paths and a.subcommand != "replay":
+        ap.error(f"unexpected arguments: {' '.join(a.paths)}")
     required, fn = SUBCOMMANDS[a.subcommand]
     try:
-        cfg = load_config(a.config, required)
+        cfg = load_config(a.config, required(a) if callable(required) else required)
     except (ValueError, OSError) as e:
         print(e, file=sys.stderr)
         return 2
     try:
         with Run(a.subcommand, cfg) as run:
-            fn(run, cfg)
+            fn(run, cfg, a)
     except (Exception, KeyboardInterrupt) as e:
         print(f"failed: {e!r}", file=sys.stderr)
         return 1
-    return 0
+    return 0 if run.status == "ok" else 1
 
 
 if __name__ == "__main__":

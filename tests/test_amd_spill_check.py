@@ -1,0 +1,96 @@
+import os
+import tempfile
+import unittest
+
+from tools.amd import spill_check as S
+
+NOTES = """
+Displaying notes found in: .note
+  Owner                Data size 	Description
+  AMDGPU               0x00000a1c	NT_AMDGPU_METADATA (AMDGPU Metadata)
+    AMDGPU Metadata:
+    ---
+amdhsa.kernels:
+  - .agpr_count:     0
+    .args:
+      - .address_space:  global
+        .name:           out
+        .offset:         0
+        .size:           8
+        .value_kind:     global_buffer
+    .group_segment_fixed_size: 0
+    .kernarg_segment_size: 8
+    .name:           _ZN5q4amd13k_amd_tape_xyEPf
+    .private_segment_fixed_size: {amd_priv}
+    .sgpr_count:     18
+    .symbol:         _ZN5q4amd13k_amd_tape_xyEPf.kd
+    .vgpr_count:     42
+    .wavefront_size: 32
+  - .agpr_count:     0
+    .args:
+      - .address_space:  global
+        .name:           x
+        .offset:         0
+        .size:           8
+        .value_kind:     global_buffer
+    .name:           _Z14k_gemv_iq4_refPf
+    .private_segment_fixed_size: {ref_priv}
+    .sgpr_count:     24
+    .symbol:         _Z14k_gemv_iq4_refPf.kd
+    .vgpr_count:     96
+    .wavefront_size: 32
+amdhsa.target:   amdgcn-amd-amdhsa--gfx1100
+amdhsa.version:
+  - 1
+  - 2
+...
+"""
+
+
+def notes(amd_priv=0, ref_priv=0):
+    return NOTES.format(amd_priv=amd_priv, ref_priv=ref_priv)
+
+
+class T(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.d = d.name
+
+    def cli(self, text):
+        path, rep = os.path.join(self.d, "notes.txt"), os.path.join(self.d, "spills.md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        rc = S.main([path, "--report", rep])
+        with open(rep, encoding="utf-8") as f:
+            return rc, f.read()
+
+    def test_parses_kernels(self):
+        ks = S.parse_notes(notes())
+        self.assertEqual([k["name"] for k in ks], ["_ZN5q4amd13k_amd_tape_xyEPf", "_Z14k_gemv_iq4_refPf"])
+        self.assertEqual([k["vgpr_count"] for k in ks], [42, 96])
+        self.assertEqual(ks[0], {"name": "_ZN5q4amd13k_amd_tape_xyEPf", "private_segment_fixed_size": 0,
+                                 "vgpr_count": 42, "sgpr_count": 18, "wavefront_size": 32})
+
+    def test_enforced_kernel_with_scratch_fails(self):
+        errs = S.check(S.parse_notes(notes(amd_priv=64)))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("k_amd_tape_xy", errs[0])
+        rc, report = self.cli(notes(amd_priv=64))
+        self.assertEqual(rc, 1)
+
+    def test_reference_kernel_with_scratch_reported_only(self):
+        self.assertEqual(S.check(S.parse_notes(notes(ref_priv=64))), [])
+        rc, report = self.cli(notes(ref_priv=64))
+        self.assertEqual(rc, 0)
+        self.assertIn("_Z14k_gemv_iq4_refPf", report)
+        self.assertIn("| 64 |", report)
+
+    def test_empty_notes_fail(self):
+        self.assertEqual(S.parse_notes(""), [])
+        rc, report = self.cli("Displaying notes found in: .note\n")
+        self.assertEqual(rc, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
