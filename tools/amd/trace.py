@@ -1,6 +1,7 @@
 """Step trace and snapshot readers, trace comparison."""
 import argparse
 import json
+import math
 import os
 import statistics
 import struct
@@ -110,12 +111,18 @@ def compare(ref, cand, exact):
                 res.update({"first_diff": {"step": i, "field": f}, "pass": False})
                 break
         return res
-    per_step, missing, checked, adiff, hdiff = [], 0, 0, 0, {}
+    per_step, missing, checked, adiff, hdiff, rowdiff, nonfinite = [], 0, 0, 0, {}, 0, 0
     for i in range(n):
         r, c = ref[i], cand[i]
         worst = None
+        shape = [[len(x) for x in s.get(k, [])] for s in (r, c) for k in ("top64_ids", "top64_logits")]
+        if shape[0] != shape[2] or shape[1] != shape[3]:
+            rowdiff += 1
         for ri, rl, ci, cl in zip(r.get("top64_ids", []), r.get("top64_logits", []),
                                   c.get("top64_ids", []), c.get("top64_logits", [])):
+            if not all(map(math.isfinite, rl + cl)):
+                nonfinite += 1
+                continue
             cmap = dict(zip(ci, cl))
             rmap = dict(zip(ri, rl))
             missing += len(set(rmap) ^ set(cmap))
@@ -135,9 +142,9 @@ def compare(ref, cand, exact):
                 hdiff[k] = hdiff.get(k, 0) + 1
     res["worst_abs"] = max(per_step, default=0.0)
     res["median_abs"] = statistics.median(per_step) if per_step else 0.0
-    res.update({"missing_ids": missing, "argmax_checked": checked, "argmax_diff": adiff,
+    res.update({"row_mismatch": rowdiff, "nonfinite": nonfinite, "missing_ids": missing, "argmax_checked": checked, "argmax_diff": adiff,
                 "hash_diffs": hdiff})
-    if res["worst_abs"] > WORST or res["median_abs"] > MEDIAN or adiff:
+    if res["worst_abs"] > WORST or res["median_abs"] > MEDIAN or adiff or rowdiff or nonfinite:
         res["pass"] = False
     return res
 

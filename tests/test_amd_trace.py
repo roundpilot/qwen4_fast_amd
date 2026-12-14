@@ -96,6 +96,30 @@ class Compare(unittest.TestCase):
         self.assertEqual(r["missing_ids"], 2)
         self.assertTrue(r["pass"])
 
+    def test_missing_candidate_rows_fail(self):
+        c = trace()
+        c[2]["top64_ids"], c[2]["top64_logits"] = [], []
+        r = t.compare(trace(), c, False)
+        self.assertFalse(r["pass"])
+        self.assertEqual(r["row_mismatch"], 1)
+
+    def test_extra_candidate_rows_fail(self):
+        c = trace()
+        c[2]["top64_ids"] *= 2
+        c[2]["top64_logits"] *= 2
+        r = t.compare(trace(), c, False)
+        self.assertFalse(r["pass"])
+        self.assertEqual(r["row_mismatch"], 1)
+
+    def test_nonfinite_logit_fails(self):
+        for side in (0, 1):
+            for bad in (float("nan"), float("inf")):
+                ref, c = trace(), trace()
+                (ref, c)[side][3]["top64_logits"][0][7] = bad
+                r = t.compare(ref, c, False)
+                self.assertFalse(r["pass"])
+                self.assertEqual(r["nonfinite"], 1)
+
     def test_hash_diff_reported_not_failed(self):
         c = trace()
         c[2]["hash"]["kv_rows"] = "dead"
