@@ -166,16 +166,29 @@ static void test_mma_hand() {
     CHECK(b16[14].d[3] == 6.0f && nonzero_words(b16) == 3, "bf16 emul lane map");
 }
 
-template <class L>
-static void run_s8(std::mt19937& rng, Map ma, Map mb, int K, void (*emul)(L*), const char* msg) {
+// Device path: each lane fetches the other lanes' fragment registers (shuffles on device); must equal the emul bit for bit.
+template <int KW, bool BF, class L>
+static bool lane_path_ok(const L* in, const L* out) {
+    for (int l = 0; l < 32; ++l) {
+        L x = in[l];
+        q4amd::mma_lane_<KW, BF>(l, x.d, [&](int r, int s) { return in[s].a[r]; }, [&](int r, int s) { return in[s].b[r]; });
+        if (std::memcmp(x.d, out[l].d, sizeof x.d) != 0) return false;
+    }
+    return true;
+}
+
+template <int K, class L>
+static void run_s8(std::mt19937& rng, Map ma, Map mb, void (*emul)(L*), const char* msg) {
     for (int it = 0; it < 1000; ++it) {
         Tile t{};
         for (int r = 0; r < 16; ++r) for (int k = 0; k < K; ++k) t.a[r][k] = rng() & 0xFFu;
         for (int k = 0; k < K; ++k) for (int c = 0; c < 8; ++c) t.b[k][c] = rng() & 0xFFu;
         for (int r = 0; r < 16; ++r) for (int c = 0; c < 8; ++c) t.c[r][c] = rng();
-        L lanes[32];
+        L lanes[32], in[32];
         pack(t, lanes, ma, mb, 8);
+        std::copy(lanes, lanes + 32, in);
         emul(lanes);
+        if (!lane_path_ok<K / 4, false>(in, lanes)) { CHECK(false, "mma s8 lane path"); return; }
         uint32_t d[16][8] = {};
         unpack_d(lanes, d);
         bool ok = true;
@@ -197,17 +210,20 @@ static uint32_t rand_half(std::mt19937& rng, bool bf) {
 
 static float ref_cvt(uint32_t h, bool bf) { return bf ? bitsf(h << 16) : gguf_trunk::f16_to_f32((uint16_t)h); }
 
-template <class L>
-static void run_f(std::mt19937& rng, bool bf, void (*emul)(L*), const char* msg) {
+template <bool BF, class L>
+static void run_f(std::mt19937& rng, void (*emul)(L*), const char* msg) {
+    const bool bf = BF;
     std::uniform_real_distribution<float> cd(-1000.0f, 1000.0f);
     for (int it = 0; it < 1000; ++it) {
         Tile t{};
         for (int r = 0; r < 16; ++r) for (int k = 0; k < 16; ++k) t.a[r][k] = rand_half(rng, bf);
         for (int k = 0; k < 16; ++k) for (int c = 0; c < 8; ++c) t.b[k][c] = rand_half(rng, bf);
         for (int r = 0; r < 16; ++r) for (int c = 0; c < 8; ++c) t.c[r][c] = fbits(cd(rng));
-        L lanes[32];
+        L lanes[32], in[32];
         pack(t, lanes, a_k16f, b_k16f, 16);
+        std::copy(lanes, lanes + 32, in);
         emul(lanes);
+        if (!lane_path_ok<8, BF>(in, lanes)) { CHECK(false, "mma f16/bf16 lane path"); return; }
         uint32_t d[16][8] = {};
         unpack_d(lanes, d);
         bool ok = true;
@@ -223,10 +239,10 @@ static void run_f(std::mt19937& rng, bool bf, void (*emul)(L*), const char* msg)
 }
 
 static void test_mma_random(std::mt19937& rng) {
-    run_s8<q4amd::MmaK32Lane>(rng, a_k32, b_k32, 32, q4amd::mma_m16n8k32_s8_emul, "mma k32 s8 random");
-    run_s8<q4amd::MmaK16Lane>(rng, a_k16s8, b_k16s8, 16, q4amd::mma_m16n8k16_s8_emul, "mma k16 s8 random");
-    run_f<q4amd::MmaK16F16Lane>(rng, false, q4amd::mma_m16n8k16_f16_emul, "mma k16 f16 random");
-    run_f<q4amd::MmaK16Bf16Lane>(rng, true, q4amd::mma_m16n8k16_bf16_emul, "mma k16 bf16 random");
+    run_s8<32, q4amd::MmaK32Lane>(rng, a_k32, b_k32, q4amd::mma_m16n8k32_s8_emul, "mma k32 s8 random");
+    run_s8<16, q4amd::MmaK16Lane>(rng, a_k16s8, b_k16s8, q4amd::mma_m16n8k16_s8_emul, "mma k16 s8 random");
+    run_f<false, q4amd::MmaK16F16Lane>(rng, q4amd::mma_m16n8k16_f16_emul, "mma k16 f16 random");
+    run_f<true, q4amd::MmaK16Bf16Lane>(rng, q4amd::mma_m16n8k16_bf16_emul, "mma k16 bf16 random");
 }
 
 static int64_t ref_dot(const int8_t* x, const int8_t* y) {
