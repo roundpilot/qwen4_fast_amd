@@ -2,6 +2,7 @@
 import argparse
 import json
 import struct
+import subprocess
 import sys
 
 from tools.amd import gguf_inspect as g
@@ -47,10 +48,13 @@ def verify(src_info, dst_info, layers):
     errs = [f"missing in output: {n}" for n in s if n not in d]
     errs += [f"extra in output: {n}" for n in d if n not in s]
     chosen = {f"blk.{l}.ffn_{k}_exps.weight" for l in layers for k in KINDS}
+    errs += [f"requested tensor not in source: {n}" for n in sorted(chosen - s.keys())]
     for n in s.keys() & d.keys():
         if n in chosen:
             if d[n]["type"] != IQ3_XXS:
                 errs.append(f"{n}: type {d[n].get('type_name', d[n]['type'])}, expected IQ3_XXS")
+            if d[n]["dims"] != s[n]["dims"]:
+                errs.append(f"{n}: dims changed from source")
         elif (d[n]["type"], d[n]["dims"]) != (s[n]["type"], s[n]["dims"]):
             errs.append(f"{n}: changed from source")
     return errs
@@ -82,7 +86,10 @@ def main(argv=None):
         src = g.read_gguf(a.src)
         if a.cmd == "command":
             quant = any(t["type"] not in (0, 1, 30) for t in src["tensors"] if "_exps." in t["name"])
-            print(" ".join(quantize_command(a.llama_quantize, a.src, a.dst, layers, quant)))
+            argv = quantize_command(a.llama_quantize, a.src, a.dst, layers, quant)
+            # list2cmdline quotes for cmd and PowerShell native-exe calls; the JSON line is the exact argv
+            print(subprocess.list2cmdline(argv))
+            print(json.dumps(argv))
             return 0
         errs = verify(src, g.read_gguf(a.dst), layers)
     except (ValueError, g.GgufError, OSError) as e:

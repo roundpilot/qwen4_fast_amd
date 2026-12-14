@@ -1,9 +1,13 @@
+import contextlib
+import io
 import json
 import os
+import subprocess
 import struct
 import tempfile
 import unittest
 
+from tests.test_amd_gguf_inspect import make_gguf
 from tools.amd import mixed_track as m
 
 IQ3, IQ4 = 18, 23
@@ -83,6 +87,35 @@ class MixedTrack(unittest.TestCase):
         e = m.verify(info(), info(low={39}, drop="blk.3.ffn_up_exps.weight"), [39])
         self.assertEqual(len(e), 1)
         self.assertIn("blk.3.ffn_up_exps.weight", e[0])
+
+    def test_verify_flags_dims_changed_in_chosen_layer(self):
+        dst = info(low={39})
+        dst["tensors"][-1]["dims"] = [8, 8, 128]
+        e = m.verify(info(), dst, [39])
+        self.assertEqual(len(e), 1)
+        self.assertIn("dims", e[0])
+
+    def test_verify_flags_requested_layer_missing(self):
+        e = m.verify(info(layers=10), info(layers=10), [39])
+        self.assertTrue(e)
+        self.assertTrue(all("blk.39." in x for x in e))
+
+    def test_command_prints_quoted_line_and_json_argv(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, lay = os.path.join(d, "my models", "src.gguf"), os.path.join(d, "layers.json")
+            os.makedirs(os.path.dirname(src))
+            make_gguf(src, [("blk.1.ffn_gate_exps.weight", 0, [4], 16)])
+            with open(lay, "w") as f:
+                json.dump([1], f)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = m.main(["command", "--llama-quantize", "C:/my tools/lq.exe", "--src", src,
+                             "--dst", os.path.join(d, "out dir", "d.gguf"), "--layers", lay])
+        line, js = out.getvalue().splitlines()
+        argv = json.loads(js)
+        self.assertEqual((rc, argv[0], argv[-3]), (0, "C:/my tools/lq.exe", src))
+        self.assertEqual(line, subprocess.list2cmdline(argv))
+        self.assertIn('"C:/my tools/lq.exe"', line)
 
 
 if __name__ == "__main__":
