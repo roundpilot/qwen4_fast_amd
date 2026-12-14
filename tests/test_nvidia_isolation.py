@@ -36,7 +36,20 @@ class BaselineTests(unittest.TestCase):
         base = json.loads((ROOT / "tests" / "nvidia_baseline.json").read_text())
         self.assertEqual(sorted(base), sorted(isolation.GUARDED))
         for rel in isolation.GUARDED:
-            self.assertEqual(isolation.visible_sha256(ROOT / rel), base[rel], rel)
+            self.assertEqual(isolation.guard_sha256(rel), base[rel], rel)
+
+    def test_forbidden_files_hashed_raw(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            for rel in ("csrc/engine.cu", "csrc/engine_iq.cu"):
+                f = Path(d, rel)
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(b"a\n#ifdef Q4_AMD_HIP\nx\n#endif\n")
+            clean = Path(d, "clean")
+            clean.write_bytes(b"a\n")
+            self.assertNotEqual(isolation.guard_sha256("csrc/engine.cu", Path(d)),
+                                isolation.visible_sha256(clean))
+            self.assertEqual(isolation.guard_sha256("csrc/engine_iq.cu", Path(d)), isolation.visible_sha256(clean))
 
 
 if __name__ == "__main__":

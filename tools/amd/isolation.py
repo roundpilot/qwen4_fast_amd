@@ -12,6 +12,7 @@ GUARDED = [f"csrc/{n}" for n in (
     "ple_table_iq.hpp", "cpu_moe_iq.hpp", "gguf_trunk.hpp", "model_format_iq.hpp", "engine.cu",
 )] + [".github/workflows/ci.yml", ".github/workflows/build-release.yml"]
 
+RAW = {"csrc/engine.cu", ".github/workflows/ci.yml", ".github/workflows/build-release.yml"}
 _DIRECTIVE = re.compile(r"^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)")
 
 
@@ -61,7 +62,14 @@ def visible_sha256(path) -> str:
     return hashlib.sha256(strip_amd(text).encode("utf-8")).hexdigest()
 
 
+def guard_sha256(rel, root=ROOT) -> str:
+    # files the port must not edit are hashed raw (CRLF folded), so any edit fails the guard
+    if rel not in RAW:
+        return visible_sha256(Path(root) / rel)
+    return hashlib.sha256((Path(root) / rel).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
 if __name__ == "__main__":
     if sys.argv[1:] != ["--write"]:
         sys.exit("usage: python -m tools.amd.isolation --write")
-    BASELINE.write_text(json.dumps({r: visible_sha256(ROOT / r) for r in GUARDED}, indent=2) + "\n")
+    BASELINE.write_text(json.dumps({r: guard_sha256(r) for r in GUARDED}, indent=2) + "\n")
