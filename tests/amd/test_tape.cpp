@@ -14,9 +14,9 @@ using namespace q4amd;
 static int g_fail = 0;
 #define CHECK(cond, msg) do { if (!(cond)) { std::fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); ++g_fail; } } while (0)
 
-static const uint32_t kStages = 580;  // decode-like stage count (spec D1)
-static const uint32_t kTasks = 16;    // tasks per stage
-static const uint32_t kItems = 16;    // words per task
+static const uint32_t kStages = R1B_STAGES;  // decode-like stage count (spec D1)
+static const uint32_t kTasks = R1B_TASKS;    // tasks per stage
+static const uint32_t kItems = R1B_ITEMS;    // words per task
 static const uint32_t kWords = kTasks * kItems;
 static const uint32_t kRunPolls = 100000000u;  // far beyond any scheduler stall; a hang still ends in abort
 static const uint32_t kAbortPolls = 50000u;    // tens of ms of yields, well under the 1 s join bound
@@ -164,6 +164,16 @@ int main() {
         run(t, n, kRunPolls, TAPE_NO_DEP, 0, ws);
         check_complete(t, ref, n == 1 ? "1 worker" : n == 2 ? "2 workers" : n == 7 ? "7 workers" : "64 workers");
         if (n == 1) CHECK(ws[0].claimed == kStages * kTasks && ws[0].pauses == 0, "one worker finishes the tape without waiting");
+    }
+
+    {
+        Tape t;
+        std::vector<Worker> ws;
+        run(t, 4, kRunPolls, TAPE_NO_DEP, 0, ws);
+        t.cks[kStages - 1] = stage_checksum(t.slot(kStages - 1), kWords);
+        bool same = true;
+        for (uint32_t s = 0; s < kStages; ++s) same = same && t.cks[s] == r1b_expected_checksum(s);
+        CHECK(same, "host R1b tape with reused scratch gives r1b_expected_checksum");
     }
 
     {

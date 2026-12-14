@@ -23,4 +23,8 @@ assert isinstance(d["note"], str) and d["note"], d
 ' || fail "--check r0 line: $out"
 case "$out" in *'"pass": false'*) ;; *) fail "--check r0 line lacks \"pass\": false: $out" ;; esac
 
-echo "selftest CLI: 3 cases OK"
+out=$("$exe" --check r1b --minutes 0 2>&1); rc=$?
+[ "$rc" -eq 2 ] || fail "--minutes 0 exited $rc"
+case "$out" in *"--minutes must be at least 1"*) ;; *) fail "--minutes 0 printed: $out" ;; esac
+
+echo "selftest CLI: 4 cases OK"
