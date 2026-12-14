@@ -109,7 +109,7 @@ jobs:
       # rocm/dev-ubuntu-24.04:7.1.1, pinned by digest
       image: rocm/dev-ubuntu-24.04:7.1.1@sha256:383859242afc0ab21b8823265eeba8b148a9b8d09a4274b39d81e715f4816666
     env:
-      HIP_FLAGS: -x hip -std=c++17 -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100 -Icsrc
+      HIP_FLAGS: -x hip -std=c++17 -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100 -Icsrc -Werror=ignored-attributes
     steps:
       - uses: actions/checkout@v4
 
