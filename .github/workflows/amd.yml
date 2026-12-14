@@ -85,6 +85,46 @@ jobs:
           path: test_gguf_trunk.exe
           if-no-files-found: error
 
+  hip-selftest:
+    runs-on: ubuntu-24.04
+    container:
+      # rocm/dev-ubuntu-24.04:7.1.1, digest recorded 2026-12-14
+      image: rocm/dev-ubuntu-24.04:7.1.1@sha256:383859242afc0ab21b8823265eeba8b148a9b8d09a4274b39d81e715f4816666
+    defaults:
+      run:
+        shell: bash
+    env:
+      HIPFLAGS: -x hip -std=c++17 -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100 -Icsrc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build selftest_amd
+        run: |
+          set -euo pipefail
+          export PATH="/opt/rocm/bin:/opt/rocm/llvm/bin:${PATH}"
+          hipcc --version
+          hipcc ${HIPFLAGS} csrc/amd/selftest_amd.cpp -o selftest_amd
+
+      - name: Spill report for the selftest kernels
+        run: |
+          set -euo pipefail
+          export PATH="/opt/rocm/bin:/opt/rocm/llvm/bin:${PATH}"
+          command -v python3 >/dev/null || { apt-get update && apt-get install -y --no-install-recommends python3; }
+          hipcc ${HIPFLAGS} --cuda-device-only --no-gpu-bundle-output -c csrc/amd/selftest_amd.cpp -o selftest_amd.co
+          llvm-readelf --notes selftest_amd.co > notes.txt
+          python3 -m tools.amd.spill_check notes.txt --report spills_selftest.md
+
+      - name: Upload spill report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spills-selftest
+          path: spills_selftest.md
+          if-no-files-found: ignore
+
+      - name: Selftest CLI test (no GPU)
+        run: bash tests/amd/test_selftest_cli.sh ./selftest_amd
+
   nvcc:
     runs-on: ubuntu-24.04
     container:
