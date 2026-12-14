@@ -251,6 +251,14 @@ def norm_num(s):
         return s.strip()
 
 
+def _gen_ids(outputs, idx, mode):
+    o = outputs.get(idx, {})
+    if mode == "nospec":
+        return o.get("nospec", [])
+    # the IQ engine labels hybrid output ALL_DFLASH2_IDS
+    return o["hybrid"] if "hybrid" in o else o.get("dflash2", [])
+
+
 def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164, mode="dflash2"):
     rows = load_humaneval()[:limit]
     prompt_ids = []
@@ -272,9 +280,8 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164, 
         tok_exact_vs_ref = 0
         tps_vals, acc_vals = [], []
         details = []
-        out_key = "nospec" if mode == "nospec" else "dflash2"  # IQ hybrid prints ALL_DFLASH2_IDS
         for idx, r in enumerate(rows):
-            gen_ids = outputs.get(idx, {}).get(out_key, [])
+            gen_ids = _gen_ids(outputs, idx, mode)
             # Strip trailing stop token before decoding
             clean_ids = [t for t in gen_ids if t not in stop_ids]
             text = tok.decode(clean_ids, skip_special_tokens=True)
@@ -297,7 +304,7 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164, 
                 "avg_accept": st.get("avg_accept", 0.0),
             })
         if ref_ids_map is None:
-            ref_ids_map = {idx: outputs.get(idx, {}).get(out_key, []) for idx in range(len(rows))}
+            ref_ids_map = {idx: _gen_ids(outputs, idx, mode) for idx in range(len(rows))}
             tok_exact_vs_ref = len(rows)
 
         pass1 = 100.0 * passed / len(rows)
@@ -357,9 +364,8 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200, mode
         tok_exact_vs_ref = 0
         tps_vals, acc_vals = [], []
         details = []
-        out_key = "nospec" if mode == "nospec" else "dflash2"  # IQ hybrid prints ALL_DFLASH2_IDS
         for idx, r in enumerate(rows):
-            gen_ids = outputs.get(idx, {}).get(out_key, [])
+            gen_ids = _gen_ids(outputs, idx, mode)
             clean_ids = [t for t in gen_ids if t not in stop_ids]
             text = tok.decode(clean_ids, skip_special_tokens=True)
             pred = norm_num(extract_gsm8k_number(text))
@@ -384,7 +390,7 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200, mode
                 "avg_accept": st.get("avg_accept", 0.0),
             })
         if ref_ids_map is None:
-            ref_ids_map = {idx: outputs.get(idx, {}).get(out_key, []) for idx in range(len(rows))}
+            ref_ids_map = {idx: _gen_ids(outputs, idx, mode) for idx in range(len(rows))}
             tok_exact_vs_ref = len(rows)
 
         acc = 100.0 * correct / len(rows)

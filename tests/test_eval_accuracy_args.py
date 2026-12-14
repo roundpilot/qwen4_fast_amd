@@ -64,6 +64,10 @@ class ModeArgTests(unittest.TestCase):
         self.assertEqual(s["CUSTOM"]["correct"], 1)
         self.assertEqual(s["CUSTOM"]["avg_accept"], 2.5)
 
+    def test_hybrid_outputs_read_from_hybrid_ids(self):
+        _, s = run_main(["--configs", "CUSTOM", "--mode", "hybrid"], engine_stdout("HYBRID", "HYBRID"))
+        self.assertEqual(s["CUSTOM"]["correct"], 1)
+
     def test_custom_config_uses_engine_args(self):
         path = "C:/my models/m.gguf"
         cmds, _ = run_main(["--bin", "C:/eng/q.exe", "--configs", "CUSTOM", "--engine-arg=--model", "--engine-arg", path],
