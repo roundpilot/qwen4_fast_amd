@@ -3670,7 +3670,11 @@ __global__ void __launch_bounds__(128) k_pf_gdn_wy_prep_iq(
     float* __restrict__ G_last,               // [32, n_chunks]
     int C, int C_pad, int n_chunks
 ) {
+#ifdef Q4_AMD_HIP
+    __shared__ union {
+#else
     union {
+#endif
         struct { alignas(16) __nv_bfloat16 s_q[64][132]; alignas(16) __nv_bfloat16 s_k[64][132]; } qk;
         struct { alignas(16) float         s_A[64][66];  alignas(16) __nv_bfloat16 s_k2[64][132]; } ak;
         struct { alignas(16) float         s_A2[64][66]; alignas(16) float         s_T[64][66]; } inv;
@@ -3683,7 +3687,11 @@ __global__ void __launch_bounds__(128) k_pf_gdn_wy_prep_iq(
             alignas(16) float         s_T_keep[64][66];
         } schur;
         struct { alignas(16) __nv_bfloat16 s_x[64][132]; alignas(16) __nv_bfloat16 s_Tbf[64][68]; } mm;
+#ifdef Q4_AMD_HIP
+    } sm;
+#else
     } __shared__ sm;
+#endif
     __shared__ float s_beta[64];
     __shared__ float s_G[64];
 
