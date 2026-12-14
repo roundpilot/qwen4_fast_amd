@@ -36,26 +36,61 @@ def parse_notes(text):
     return kernels
 
 
+def _name(sym, i):
+    # length-prefixed name at i -> (name, next index), or None
+    j = i
+    while j < len(sym) and sym[j].isdigit():
+        j += 1
+    if j == i or j + int(sym[i:j]) > len(sym):
+        return None
+    return sym[j:j + int(sym[i:j])], j + int(sym[i:j])
+
+
+def _skip_args(sym, i):
+    # i is at 'I'; return the index after the matching 'E', or None
+    depth = 0
+    while i < len(sym):
+        c = sym[i]
+        if c.isdigit():
+            r = _name(sym, i)
+            if r is None:
+                return None
+            i = r[1]
+            continue
+        depth += c in "INLX"
+        depth -= c == "E"
+        i += 1
+        if depth == 0:
+            return i
+    return None
+
+
 def base_name(sym):
-    """Unmangled name of a plain, _Z, _ZL or _ZN[K] symbol; None when it can't be parsed."""
+    """Last name component of a plain, _Z, _ZL or _ZN[K] symbol; None when it can't be parsed."""
     if not sym.startswith("_Z"):
         return sym
-    i = 2 + sym.startswith("_ZL")
-    nested = sym[2:3] == "N"
-    if nested:
-        i += 1 + (sym[3:4] == "K")
-    last = None
-    while i < len(sym) and sym[i].isdigit():
-        j = i
-        while j < len(sym) and sym[j].isdigit():
-            j += 1
-        n = int(sym[i:j])
-        if j + n > len(sym):
+    if sym[2:3] != "N":
+        r = _name(sym, 2 + (sym[2:3] == "L"))
+        return r[0] if r else None
+    i, last = 3 + (sym[3:4] == "K"), None
+    while i < len(sym):
+        c = sym[i]
+        if c == "L":
+            i += 1
+        elif c.isdigit():
+            r = _name(sym, i)
+            if r is None:
+                return None
+            last, i = r
+        elif c == "I" and last:
+            i = _skip_args(sym, i)
+            if i is None:
+                return None
+        elif c == "E":
+            return last
+        else:
             return None
-        last, i = sym[j:j + n], j + n
-        if not nested:
-            break
-    return last
+    return None
 
 
 def enforced(sym, prefix="k_amd_"):

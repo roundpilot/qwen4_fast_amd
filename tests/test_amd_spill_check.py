@@ -104,6 +104,18 @@ class T(unittest.TestCase):
             self.assertEqual(len(S.check([self.kern(sym)])), 1, sym)
         self.assertEqual(S.check([self.kern("_ZZ4mainE9k_ref_loc")]), [])
 
+    def test_nested_internal_linkage_and_template_args(self):
+        self.assertEqual(S.base_name("_ZN5q4amdL13k_amd_tape_xyEPf"), "k_amd_tape_xy")
+        self.assertEqual(S.base_name("_ZN5q4amd6HelperIiE9k_amd_fooEv"), "k_amd_foo")
+        self.assertEqual(S.base_name("_ZN5q4amd6HelperIN1a1bEiE9k_amd_fooEv"), "k_amd_foo")
+        for sym in ("_ZN5q4amdL13k_amd_tape_xyEPf", "_ZN5q4amd6HelperIiE9k_amd_fooEv"):
+            self.assertEqual(len(S.check([self.kern(sym)])), 1, sym)
+
+    def test_malformed_nested_symbol_fails_safe(self):
+        self.assertIsNone(S.base_name("_ZN5q4amd6HelperIiEk_amd_fooEv"))
+        self.assertEqual(len(S.check([self.kern("_ZN5q4amd6HelperIiEk_amd_fooEv")])), 1)
+        self.assertEqual(S.check([self.kern("_ZN5q4amdXYZ")]), [])
+
     def test_truncated_symbol_does_not_raise(self):
         self.assertIsNone(S.base_name("_ZN5q4amd13"))
 
