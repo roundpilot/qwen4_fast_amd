@@ -21,7 +21,7 @@ class BuildScriptTest(unittest.TestCase):
         wf = WORKFLOW.read_text(encoding="utf-8")
         lines = re.findall(r"^\s*HIP_?FLAGS:\s*(.+)$", wf, re.M)
         self.assertEqual(len(lines), 2)  # hip-selftest and hip-linux
-        core = set(FLAGS.split()) | {"-std=c++17"}
+        core = set(FLAGS.split()) | {"-std=c++17", "-Werror=ignored-attributes"}
         for line in lines:
             self.assertTrue(core <= set(line.split()), core - set(line.split()))
         self.assertIn("'-Werror=ignored-attributes'", SCRIPT.read_text(encoding="utf-8"))

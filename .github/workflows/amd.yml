@@ -119,7 +119,7 @@ jobs:
       run:
         shell: bash
     env:
-      HIPFLAGS: -x hip -std=c++17 -O3 -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -DQ4_AMD_HIP --offload-arch=gfx1100 -Icsrc
+      HIPFLAGS: -x hip -std=c++17 -O3 -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -DQ4_AMD_HIP --offload-arch=gfx1100 -Icsrc -Werror=ignored-attributes
     steps:
       - uses: actions/checkout@v4
 
