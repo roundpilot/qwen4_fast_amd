@@ -1,4 +1,4 @@
-// CPU-only test for csrc/amd/snap_trace.hpp; with --emit <dir> it writes steps.jsonl and s.q4snap for tools.amd.trace.
+// CPU-only test for csrc/amd/snap_trace.hpp; with --emit <dir> it writes steps.jsonl, tree.jsonl and s.q4snap for tools.amd.
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
@@ -8,6 +8,10 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#if defined(__unix__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "amd/snap_trace.hpp"
 
@@ -50,6 +54,34 @@ static void write_trace(const std::string& dir, std::string& err) {
     t.end(0, 1.0);
 }
 
+// tree, linear and lookup rounds of one prompt; out_ids follow tools.amd.tree_oracle's walk
+static void write_tree(const std::string& dir, std::string& err) {
+    TraceWriter t;
+    if (!t.open(dir, err, "tree.jsonl")) return;
+    int64_t ci[112]; float cl[112];
+    for (int i = 0; i < 112; ++i) { ci[i] = 1000 + i; cl[i] = (float)(16 - i % 16); }
+    const int8_t tr[8] = {-1, 0, 0, 2, 2, 0, 5, 5};
+    const int64_t t0[8] = {100, 11, 12, 21, 22, 13, 31, 32}, v0[8] = {12, 7, 22, 7, 50, 7, 7, 7}, o0[3] = {12, 22, 50};
+    tree_record(t, "tree", 40, 0, 8, t0, tr, v0, ci, cl, o0, 3);
+    const int64_t t1[6] = {50, 60, 61, 62, 63, 64}, v1[6] = {60, 61, 62, 99, 1, 2}, o1[4] = {60, 61, 62, 99};
+    tree_record(t, "linear", 43, 0, 6, t1, nullptr, v1, ci, cl, o1, 4);
+    int64_t t2[16], v2[16];
+    for (int i = 0; i < 16; ++i) { t2[i] = i ? 69 + i : 99; v2[i] = 70 + i; }
+    v2[4] = 5;
+    const int64_t o2[5] = {70, 71, 72, 73, 5};
+    tree_record(t, "lookup", 47, 0, 16, t2, nullptr, v2, nullptr, nullptr, o2, 5);
+}
+
+#if defined(__unix__)
+// Eight bytes that end where a PROT_NONE page starts, so reading a ninth faults.
+static int8_t* guarded8() {
+    const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    void* m = mmap(nullptr, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED || mprotect((uint8_t*)m + pg, pg, PROT_NONE) != 0) return nullptr;
+    return (int8_t*)m + pg - 8;
+}
+#endif
+
 static std::string slurp(const std::string& p) {
     std::ifstream f(p, std::ios::binary);
     std::stringstream ss; ss << f.rdbuf();
@@ -75,6 +107,7 @@ int main(int argc, char** argv) {
         fs::create_directories(argv[2], mk);
         std::string err;
         write_trace(argv[2], err);
+        if (err.empty()) write_tree(argv[2], err);
         std::vector<std::vector<uint8_t>> b;
         if (err.empty() && !snapshot_write(std::string(argv[2]) + "/s.q4snap", 1, 25, 4096, sample_sections(b), err)) {}
         if (!err.empty()) { std::fprintf(stderr, "emit failed: %s\n", err.c_str()); return 1; }
@@ -105,6 +138,52 @@ int main(int argc, char** argv) {
         exp += "{\"step\": 2, \"kind\": \"verify\", \"pos\": 25, \"n\": 0, \"in_ids\": [], \"u\": [7, 8, 9], \"u_path\": \"non_fused\", \"hash\": {\"idx_keys_rows\": \"skipped on tree verify\"}, \"accepted\": 2, \"ms\": 2}\n";
         exp += "{\"step\": 3, \"kind\": \"nospec\", \"pos\": 26, \"n\": 0, \"in_ids\": [], \"dbg\": [NaN, Infinity, -Infinity], \"hash\": {}, \"accepted\": 0, \"ms\": 1}\n";
         CHECK(slurp(dir + "/steps.jsonl") == exp, "trace text exact");
+
+        TraceWriter t;
+        CHECK(t.open(dir, err, "tree.jsonl"), "open tree.jsonl");
+        const int64_t tok[2] = {5, 6}, ver[2] = {6, 9};
+        tree_record(t, "lookup", 7, 3, 2, tok, nullptr, ver, nullptr, nullptr, ver, 2);
+        t.begin("tree", 9, 0);
+        t.num("prompt", -4);
+        t.end(0, 0);
+        CHECK(slurp(dir + "/tree.jsonl") ==
+                  "{\"step\": 0, \"kind\": \"lookup\", \"pos\": 7, \"n\": 2, \"prompt\": 3, \"tok\": [5, 6], \"parent\": [-1, 0], "
+                  "\"verify\": [6, 9], \"out_ids\": [6, 9], \"hash\": {}, \"accepted\": 2, \"ms\": 0}\n"
+                  "{\"step\": 1, \"kind\": \"tree\", \"pos\": 9, \"n\": 0, \"prompt\": -4, \"hash\": {}, \"accepted\": 0, \"ms\": 0}\n",
+              "tree text exact");
+        CHECK(slurp(dir + "/steps.jsonl") == exp, "named open leaves steps.jsonl alone");
+    }
+    {
+        int out[128];
+        bool ok = true;
+        tree_parents(out, 8, nullptr);
+        for (int i = 0; i < 8; ++i) ok = ok && out[i] == i - 1;
+        CHECK(ok, "no tree, n 8: chain");
+        tree_parents(out, 128, nullptr);
+        CHECK(out[0] == -1 && out[1] == 0 && out[127] == 126, "no tree, n 128: chain");
+
+        const int8_t tr[8] = {-1, 0, 0, 2, 2, 0, 5, 5};
+        int8_t plain[8];
+        int8_t* p8 = plain;
+#if defined(__unix__)
+        p8 = guarded8();
+        CHECK(p8 != nullptr, "guard page");
+        if (!p8) p8 = plain;
+#endif
+        std::memcpy(p8, tr, 8);
+        tree_parents(out, 8, p8);
+        ok = true;
+        for (int i = 0; i < 8; ++i) ok = ok && out[i] == tr[i];
+        CHECK(ok, "tree, n 8: unchanged");
+        for (int& v : out) v = 77;
+        tree_parents(out, 6, p8);
+        ok = out[6] == 77;
+        for (int i = 0; i < 6; ++i) ok = ok && out[i] == tr[i];
+        CHECK(ok, "tree, n 6: its first six");
+        tree_parents(out, 16, p8);  // on the guard page a read past element 7 faults
+        ok = true;
+        for (int i = 0; i < 16; ++i) ok = ok && out[i] == (i < 8 ? tr[i] : i - 1);
+        CHECK(ok, "tree, n 16: tree below 8, chain from 8");
     }
     {
         TraceWriter t; std::string err;

@@ -47,6 +47,8 @@ check pf_chunk_3000   line 'ERROR: --pf-chunk expects 256, 512, 1024, 2048, 4096
 check pf_chunk_512    line 'ERROR: file not found: /nonexistent' --pf-chunk 512 --model /nonexistent
 check snap_load       has  '/nonexistent' --snap-load /nonexistent
 check trace_dir       has  '/proc/nonexistent/x' --trace /proc/nonexistent/x --model "$tmp/m" --ple-gguf "$tmp/m"
+check tree_dir        has  '/proc/nonexistent/x' --trace-tree /proc/nonexistent/x --model "$tmp/m" --ple-gguf "$tmp/m"
+check tree_greedy     line 'ERROR: --trace-tree needs greedy decoding' --trace-tree "$tmp" --temp 0.7
 
 check model_empty     line 'ERROR: --model needs a path' --model '' --ple-gguf "$tmp/m"
 check ple_no_value    line 'ERROR: --ple-gguf needs a path' --model "$tmp/m" --ple-gguf
@@ -75,4 +77,18 @@ mkdir "$tmp/tr"
 echo keep > "$tmp/tr/steps.jsonl"
 check trace_kept      line 'ERROR: file not found: /nonexistent' --trace "$tmp/tr" --model /nonexistent
 [ "$(cat "$tmp/tr/steps.jsonl")" = keep ] || { echo "FAIL trace_kept: steps.jsonl was truncated"; fail=1; }
+
+mkdir "$tmp/tt"
+echo keep > "$tmp/tt/tree.jsonl"
+check tree_kept       line 'ERROR: file not found: /nonexistent' --trace-tree "$tmp/tt" --model /nonexistent
+[ "$(cat "$tmp/tt/tree.jsonl")" = keep ] || { echo "FAIL tree_kept: tree.jsonl was truncated"; fail=1; }
+
+# --caps exits 0, so it is checked outside check()
+"$exe" --caps > "$tmp/caps" 2> "$err"
+rc=$?
+if [ "$rc" -ne 0 ] || ! printf 'AMD_CAPS trace-tree\n' | cmp -s - "$tmp/caps"; then
+  echo "FAIL caps: exit status $rc, stdout:"; cat "$tmp/caps" "$err"; fail=1
+else
+  echo "ok   caps"
+fi
 exit $fail

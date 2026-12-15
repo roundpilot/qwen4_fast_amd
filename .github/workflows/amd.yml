@@ -81,6 +81,7 @@ jobs:
           c = last["dbg"]
           assert math.isnan(c[0]) and c[1] == math.inf and c[2] == -math.inf, c
           PY
+          python3 -m tools.amd.tree_oracle out --out out/tree.json
 
       - name: Tape test, 20 runs and ThreadSanitizer (g++)
         if: runner.os == 'Linux'
