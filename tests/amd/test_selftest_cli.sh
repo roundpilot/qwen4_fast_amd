@@ -69,7 +69,6 @@ stubs=(
 
   dot2
 
-  cgemm
 
   primeq
 
