@@ -37,4 +37,4 @@ Both passes share the weights, the KV cache and the recurrent state, so no draft
 
 ## Recommendation
 
-Add items 1 and 2 to the merged novel-techniques list as borrowed techniques, labelled prior art. Keep self-drafting as a watch item: if NVIDIA publishes a Qwen4-35B-A3B adapter, measure its accepted length against DFlash2 on Heretic-v2, since MoE union cost limits its gain.
+Add items 1 and 2 to the merged novel-techniques list as borrowed techniques, labelled prior art. Keep self-drafting as a watch item: if NVIDIA publishes a Qwen4-35B-A3B adapter, measure its accepted length against DFlash2 on Heretic-v3, since MoE union cost limits its gain.

@@ -21,7 +21,7 @@ from tools.amd import gguf_inspect, trace
 from tools.gpu_mem import query_gpu_mem_mib
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-BENCH_DIR = os.path.join(REPO, "benchmarks", "a2a_rx7900xtx_heretic_v2_ud_iq4xs")
+BENCH_DIR = os.path.join(REPO, "benchmarks", "a2a_rx7900xtx_heretic_v3")
 HASHED = ("engine_exe", "selftest_exe", "gguf_check_exe", "trunk_gguf", "ple_gguf", "dflash",
           "llama_server_exe", "llama_quantize_exe", "mixed_trunk_gguf")
 
@@ -355,7 +355,7 @@ def cmd_ref_smoke(run, cfg, args):
     neutral = bool(a and b) and a[0] == b[0]
     traced("d3", "hybrid")
     st = run.call("stats_d3", lambda: trace.round_stats(trace.read_trace(d["d3"])))
-    prof = os.path.join(run.dir, "heretic_v2.q4ep")
+    prof = os.path.join(run.dir, "heretic_v3.q4ep")
     run.step("profile", _engine(cfg) + ["--max-seq", "262144", "--max-new", "128", "--ids-file", ids, "--mode", "nospec",
                                         "--dump-expert-profile", prof], STEP_S, required=True)
     sh = run.step("shape", _longctx(cfg, "trunk_gguf", "--lengths", "65536,131072,246000", "--max-seq", "262144",
@@ -516,7 +516,7 @@ def _mixed_keys(a):
             raise ValueError("mixed-plan --verify needs --layers <layers.json of the plan run>")
         return ENGINE_KEYS + ["mixed_trunk_gguf", "gguf_check_exe"]
     if not (a.profile and os.path.isfile(a.profile)) or a.share is None:
-        raise ValueError("mixed-plan needs --profile <existing heretic_v2.q4ep> and --share")
+        raise ValueError("mixed-plan needs --profile <existing heretic_v3.q4ep> and --share")
     return ["trunk_gguf", "llama_quantize_exe"]
 
 

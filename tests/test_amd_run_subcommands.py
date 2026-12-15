@@ -263,7 +263,7 @@ class RefSmoke(EngineBase):
         self.assertEqual(res["reference_rates"]["246k"], {"decode_tok_s": 40.0, "prefill_tok_s": 2000.0,
                                                           "source": "shape.log", "label": "reference, shape only"})
         self.assertEqual(res["longest_kernel_ms"], {"value": 230.5, "source": "shape.log"})
-        self.assertTrue(os.path.isfile(os.path.join(d, "heretic_v2.q4ep")))
+        self.assertTrue(os.path.isfile(os.path.join(d, "heretic_v3.q4ep")))
 
 
     def shape_fails(self, body):

@@ -15,7 +15,7 @@ No number in this document is a measurement of this engine on AMD. Every such fi
 
 ## 1. Intent
 
-Run the owner's model, Qwen4-35B-A3B-Uncensored-Heretic-v2, on the owner's RX 7900 XTX under native Windows, two to three times faster than the owner's tuned Strata setup, for coding and chat, at the context lengths the owner actually uses (256K and more), with no quality loss that has not been measured and accepted.
+Run the owner's model, Qwen4-35B-A3B-Uncensored-Heretic-v3, on the owner's RX 7900 XTX under native Windows, two to three times faster than the owner's tuned Strata setup, for coding and chat, at the context lengths the owner actually uses (256K and more), with no quality loss that has not been measured and accepted.
 
 Why this engine: on an NVIDIA card of the same memory bandwidth it already beats Strata on identical weights at short context (RTX 3090, 936 GB/s: 428 vs 313 tok/s on the 16-prompt suite, `README.md`). Its speed comes from algorithms (exact speculative decoding with tree verify, grouped MoE, chunked GDN). Every public engine runs this model family at 82 to 96 tok/s without speculation on this card, against a bandwidth floor near 3 ms per token; all lose a factor of three to four to per-kernel overhead [S9]. That overhead is what this design removes.
 
@@ -39,7 +39,7 @@ What this revision adds, plainly: the owner's baseline sits at long context with
 1. **[Owner]** +100% to +200% over the owner's Strata setup (section 10.4 defines it exactly: decode 171 to 224 tok/s, prefill 2,000 to 2,430 tok/s). The multiple is computed against a Strata run in the same session with the owner's exact configuration. The absolute aim from the first brief stands beside it and is not lowered by a weak Strata run: decode 420 to 630 tok/s, prefill 4,800 to 7,200 tok/s.
 2. **[Owner]** The multiple must hold at 256K context and beyond; 512K must work.
 3. **[Owner]** The workload is coding and chat. The multiple is judged on those categories (mapping in 10.4); every category is still reported.
-4. **[Owner]** The model is Heretic-v2, UD-IQ4_XS GGUF. Strata keeps the owner's file. This engine may differ from it only by a lighter track that has passed Gate B under the owner's quality bar; such a track counts toward the multiple and is named in every claim (9.5).
+4. **[Owner, 2026-12-15]** The model is OS-Software's Qwen4-35B-A3B-Uncensored-Heretic-v3 (https://huggingface.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF), replacing v2: Strata runs its UD-IQ4_XS file; this engine's main track is its GSQ-RCO-IQ3_XXS file (the floor's format, MTP layer kept) once it passes Gate B against the v3 UD-IQ4_XS file. The owner's Strata numbers (171-224 decode, 2,000-2,430 prefill) were measured on v2; 10.4 re-measures Strata on v3 in the same session. Strata keeps the owner's file. This engine may differ from it only by a lighter track that has passed Gate B under the owner's quality bar; such a track counts toward the multiple and is named in every claim (9.5).
 5. Gate A holds on AMD: greedy `--mode dflash2` and `--mode hybrid` match `--mode nospec` token for token, including at 256K and 512K.
 6. Gate B holds on AMD.
 7. One Windows executable, `qwen4_fast_amd.exe`, speaking the existing `--serve-stdin` protocol; `tools/serve.py` drives it through `--engine-cmd` (tool changes in 10.6).
@@ -76,9 +76,9 @@ The port has failed, even if it runs, when any of these is true:
 
 **Toolchain [Owner].** If CI cannot build the Windows executable, the owner installs the HIP SDK and VS Build Tools on the home PC and builds there with a script.
 
-**Model [Owner].** Heretic-v2 is an abliterated fine-tune, not the official model. Consequences:
+**Model [Owner].** Heretic-v3 is an abliterated fine-tune, not the official model. Consequences:
 
-- The DFlash2 drafter was trained against the official model. Its acceptance on Heretic-v2 is unknown, and the whole decode budget rests on it (R9).
+- The DFlash2 drafter was trained against the official model. Its acceptance on Heretic-v3 is unknown, and the whole decode budget rests on it (R9).
 - The repo has no quality baseline for this model. The on-card reference path sets it (10.2).
 - Loading: the repo already packs an abliterated community GGUF for the `iq3_xxs` track (`docs/SAFETY.md:35`) and a UD-IQ4_XS GGUF for the 4-bit track (`benchmarks/a2a_rtx3090_longtasks/pack_ud_iq4xs.log`), and can read a GGUF trunk directly with `--iq-model` (`docs/gguf-trunk.md`, tested on IQ3_XXS). **[Call]** Load the owner's GGUF directly, so both engines read the same bytes. This is a Phase 0 check that needs no GPU: run the loader's host side and `tools/pack_gguf_iq.py` on the file and confirm every tensor name and type is accepted. `pack_gguf_iq.py` strips `blk.40` (the MTP layer); the direct loader must tolerate it.
 - The owner's PLE table (11.5 GB on disk) is used as it is with `--ple-gguf`, if its type allows. The loader accepts only IQ4_NL, Q8_0 and BF16, with `per_layer_token_embd.weight` as the first tensor (`ple_table_iq.hpp:180-187`). A "Q4" table of this size is either IQ4_NL or Q4_0; both are 72 bytes per row. Phase 0 reads the file's header to find out. If it is Q4_0, **[Call]** Q4_0 row decoding is added to the loader, the lookup kernel and the CPU row check on both paths, so the file stays the same one Strata reads; converting the table is not done.
@@ -269,7 +269,7 @@ Evidence on this card ([S9]): Caminus 6,577 to 7,275 tok/s on Qwen3-30B-A3B, a l
 | Step | Decode | Status |
 |---|---|---|
 | Persistent-kernel nospec at Caminus's fraction of the bound | 190 to 280 tok/s | Hypothesis; Proven for another model on this card |
-| Speculation, 8-token rounds at 1.2x to 1.6x of the floor | chat 230 to 380, coding 350 to 550 | Hypothesis on AMD; the algorithm is Proven on NVIDIA; assumes DFlash2 accepts on Heretic-v2 as on the official model |
+| Speculation, 8-token rounds at 1.2x to 1.6x of the floor | chat 230 to 380, coding 350 to 550 | Hypothesis on AMD; the algorithm is Proven on NVIDIA; assumes DFlash2 accepts on Heretic-v3 as on the official model |
 | Windows sized by the cost model (D4) | chat toward 420 | Hypothesis |
 | Fewer bytes per round (D5, D6) and acceptance near 4 | 630 | Hypothesis |
 
@@ -313,9 +313,9 @@ On the 5090 that is 0.6 to 0.9 ms per token at 256K to 512K, several times the b
 Plainly:
 
 - The mixed track is first a VRAM lever. Its coldest experts are rarely read, so it shortens a round only a little; what it buys is every expert resident at 512K.
-- **Dense at 4.5 bits is the lever that moves the multiple**: 2x on coding at 246K comes into range with it. 2x on chat needs the top of the range, which means the persistent kernel near 1.2x of its floor, window sizing (D4), and DFlash2 accepting on Heretic-v2 as on the official model.
+- **Dense at 4.5 bits is the lever that moves the multiple**: 2x on coding at 246K comes into range with it. 2x on chat needs the top of the range, which means the persistent kernel near 1.2x of its floor, window sizing (D4), and DFlash2 accepting on Heretic-v3 as on the official model.
 - 3x at long context appears only in the last row and only for coding, at the top of its range. It is a stretch, and it depends on quality that has not been measured.
-- Every row is Derived. All of them fall if R9 shows DFlash2 accepting less on Heretic-v2.
+- Every row is Derived. All of them fall if R9 shows DFlash2 accepting less on Heretic-v3.
 
 **Prefill at long context.** Rate is the whole-prompt average: prompt tokens divided by wall time from request to first token, cold. It falls with length because each prompt token scans all earlier groups (the average token of a 256K prompt adds about 6% arithmetic, of a 512K prompt 12%), and because chunk size shrinks at long context in the CUDA engine (2,048 to 1,024 above 262,144, `engine_iq.cu:996`). Proven losses: 10% to 13% on the 3090 IQ engine, 27% to 36% on the Blackwell engine. **[Call]** The prefill target is judged at three prompt lengths: 16K, 128K and 246K, each against Strata's same-session number at that length, and the absolute 4,800 to 7,200 is reported at each. A 246K prompt at 4,800 tok/s is 51 s; no single kernel in it may exceed 250 ms. With cold experts on the host, every prefill chunk also reads nearly all of them over PCIe; that cost is budgeted in 9.3.
 
@@ -349,7 +349,7 @@ Lesson from Caminus's trace: fewer, wider stages matter more than faster product
 Measured by: R1, R1b, then step times for (c) and (b) against the floor.
 
 **D2. Speculative decoding: DFlash2, lattice tree, suffix lookup.** Proven on NVIDIA with the official model.
-1.8x to 2.4x over nospec on the 3090; up to 853 tok/s on edits. Host logic, reused unchanged. Its gain on Heretic-v2 is unknown.
+1.8x to 2.4x over nospec on the 3090; up to 853 tok/s on edits. Host logic, reused unchanged. Its gain on Heretic-v3 is unknown.
 Measured by: R9 first, then tokens per round and round time per category.
 
 **D3. Union-aware verify.** Proven as an algorithm; the AMD cost is the open question.
@@ -467,7 +467,7 @@ The CUDA engine already supports experts behind a device pointer array that poin
 - Evidence for hit rates (Proven, official model): with the repo's profile the hottest 75% of experts cover 98.76% of routing hits (`docs/BENCHMARKS.md:16`). Strata reports 99.9% GPU hits at 255K with its calibrated profile.
 - Decode: a round of 8 tokens makes 2,560 routing selections (8 tokens x 8 experts x 40 layers), and hit rates are counted per selection. At 99.9% that is 2.6 cold selections, at 99.7% 7.7. A cold read is 1.7 MB over PCIe instead of from VRAM: 70 to 100 µs if the link gives 20 to 25 GB/s (not measured on this PC). So +0.2 to +0.8 ms per round, a little less when two tokens of a round share a cold expert.
 - Prefill: a chunk of 1,024 to 2,048 tokens routes to nearly every expert of every layer, so each chunk reads the whole cold share, 1 to 2 GiB, over PCIe: 40 to 100 ms per chunk. At 4,800 tok/s a 2,048-token chunk has 427 ms, so prefill is 10% to 25% slower in this configuration, and worse with smaller chunks. Larger chunks dilute it (the owner's Strata uses `--prefill 4096`); nothing removes it except having every expert resident (9.5).
-- The profile must be Heretic-v2's own: the reference path writes one on the owner's kind of prompts (R10). Whether Strata's calibrated 40x256 profile can be converted is for the builder to check.
+- The profile must be Heretic-v3's own: the reference path writes one on the owner's kind of prompts (R10). Whether Strata's calibrated 40x256 profile can be converted is for the builder to check.
 - Options weighed for making room at 512K:
 
 | Option | Frees | Weights unchanged | Depends on | Verdict |
@@ -514,7 +514,7 @@ So the mixed track needs **21.5 to 22.3 GiB at 512K with the coldest 25% to 42% 
 
 **[Call] It is the default for the 512K configuration** when two things hold: with a 3-bit share of at most 50% every expert is resident with the 1,024 MiB reserve intact (R4, R10), and the track passes Gate B. Otherwise the fallback of 9.3 applies.
 
-Why the coldest experts: with the repo's routing profile for the official model, the coldest 25% of experts receive 1.24% of routing selections (`docs/BENCHMARKS.md:16`). Heretic-v2's own profile is measured in R10.
+Why the coldest experts: with the repo's routing profile for the official model, the coldest 25% of experts receive 1.24% of routing selections (`docs/BENCHMARKS.md:16`). Heretic-v3's own profile is measured in R10.
 
 What it removes: cold experts on the host, and with them the decode miss cost, the prefill PCIe cost, mapped host memory as a condition for 512K, and any reliance on the engine's placement switch.
 
@@ -522,7 +522,7 @@ What it does not do: shorten a round much (7.5). The byte lever is D5.
 
 What it needs:
 
-1. A 3-bit quantiser for experts. None is in this repo; llama.cpp's is MIT. Quantising from the full-precision Heretic-v2 weights is better than re-quantising the 4-bit file; the owner would need to have or fetch them. A host tool, built in Phase 0.
+1. A 3-bit quantiser for experts. None is in this repo; llama.cpp's is MIT. Quantising from the full-precision Heretic-v3 weights is better than re-quantising the 4-bit file; the owner would need to have or fetch them. A host tool, built in Phase 0.
 2. A choice of granularity. By layer: whole layers' experts at 3-bit. The reference path already handles a different type per layer, so the on-card oracle stays intact; 25% to 42% is 10 to 17 of the 40 layers, chosen by routing share and measured sensitivity. By expert: targets the truly cold experts and should cost less quality, but the reference dispatches one type per layer, so it needs a reference change and a per-expert type table in the file. **[Call]** By layer first; by expert only if by layer fails Gate B.
 3. Gate B per 10.2 against the owner's file on this engine, on the reference path first, plus the needle test.
 4. Reporting per 10.4: the track is named, and a same-file result stands beside it.
@@ -546,13 +546,13 @@ Sampling: when a sampling path changes, the existing rule applies (greedy parity
 
 The numbers are proposals from expected FP32 rounding and are tightened or corrected after the first on-card comparison. A step outside them is a bug until shown otherwise. Gate B is run on the fast path itself (10.2).
 
-**Reference against outside engines, sanity only.** The AMD reference's greedy tokens against stock llama.cpp HIP on the same GGUF on the home PC. Early divergence on every prompt means a translation bug. **[Call]** (The 3090's saved ids are for the official model and do not apply to Heretic-v2.)
+**Reference against outside engines, sanity only.** The AMD reference's greedy tokens against stock llama.cpp HIP on the same GGUF on the home PC. Early divergence on every prompt means a translation bug. **[Call]** (The 3090's saved ids are for the official model and do not apply to Heretic-v3.)
 
 ### 10.2 Gate B
 
-**[Call]** The BF16 reference logits (`.q4lg`) are assumed unavailable, for the official model and certainly for Heretic-v2.
+**[Call]** The BF16 reference logits (`.q4lg`) are assumed unavailable, for the official model and certainly for Heretic-v3.
 
-There is no existing score for Heretic-v2. The on-card reference path sets the baseline: HumanEval-164 and GSM8K-200 through `tools/eval_accuracy.py`, at INT8 KV and at INT4 KV. For orientation only, the official 4-bit track scores 151/164 on HumanEval on the 3090 (`benchmarks/a2a_rtx3090_ud_iq4xs/gate_b_ud_iq4xs_humaneval164.json`; the README matrix row at line 147 still shows an older 95.1% and is not used). An abliterated model may sit elsewhere.
+There is no existing score for Heretic-v3. The on-card reference path sets the baseline: HumanEval-164 and GSM8K-200 through `tools/eval_accuracy.py`, at INT8 KV and at INT4 KV. For orientation only, the official 4-bit track scores 151/164 on HumanEval on the 3090 (`benchmarks/a2a_rtx3090_ud_iq4xs/gate_b_ud_iq4xs_humaneval164.json`; the README matrix row at line 147 still shows an older 95.1% and is not used). An abliterated model may sit elsewhere.
 
 The fast path must score within 2 problems of the reference on each suite, and INT4 KV within 2 problems of INT8.
 
@@ -575,7 +575,7 @@ For every hot kernel the compiled gfx1100 code object shows a private (scratch) 
 | Item | Setting |
 |---|---|
 | Engine | Strata 0.1.76, RDNA3 HIP build, Windows |
-| Model | `Qwen4-35B-A3B-Uncensored-Heretic-v2`, UD-IQ4_XS GGUF: 20.5 GB trunk plus the 11.5 GB Q4 PLE table |
+| Model | `Qwen4-35B-A3B-Uncensored-Heretic-v3`, UD-IQ4_XS GGUF: 20.5 GB trunk plus the 11.5 GB Q4 PLE table |
 | Drafter | the model's own MTP layer `blk.40`, IQ4_NL, 541 MiB of VRAM; `--spec 4`; `STRATA_SPEC_COST=1` |
 | Context | 512K; `--kv q4_0 --kv-grow` (KV grows by borrowing cold expert slots; 99.9% GPU expert hits at 255K) |
 | Tuning | calibrated 40x256 expert routing profile; `--prefill 4096`; hipBLASLt table on; `--vram-reserve-mib 1024`; `STRATA_ARENA_RAM_WAIT_S=0`; 2 GB page-locked expert complement |
@@ -586,11 +586,11 @@ For every hot kernel the compiled gfx1100 code object shows a private (scratch) 
 **Rules.**
 
 1. Strata runs with exactly these flags and environment variables, from the owner's own launch script, which is saved with the logs. The speculative drafter is whatever this configuration gives; no second Strata configuration is tried.
-2. **[Owner]** Strata always runs the owner's Heretic-v2 GGUF and PLE GGUF. This engine runs either the same trunk file or a track derived from it that has passed Gate B under 10.2; the PLE file is always the same. Every claim names the track ("same file", "mixed 3-bit, N layers", "mixed plus 4.5-bit dense"). SHA-256 of every file is recorded. **[Call]** A same-file result is always reported beside a lighter-track result, in the largest configuration the owner's file fits with every expert resident (256K).
+2. **[Owner]** Strata always runs the owner's Heretic-v3 GGUF and PLE GGUF. This engine runs either the same trunk file or a track derived from it that has passed Gate B under 10.2; the PLE file is always the same. Every claim names the track ("same file", "mixed 3-bit, N layers", "mixed plus 4.5-bit dense"). SHA-256 of every file is recorded. **[Call]** A same-file result is always reported beside a lighter-track result, in the largest configuration the owner's file fits with every expert resident (256K).
 3. qwen4_fast_amd runs in its 512K configuration for every judged run (9.2), 4-bit KV, on the approved track.
 4. Same boot, same driver, nothing else on the GPU. One warmup, then three measured passes each, engines alternated. Median and spread; VRAM and RAM for both; cold load time for both.
 5. The multiple is computed against Strata's same-session number for the same run. The absolute aim (420 and 4,800 at the low end) is reported beside it and stands even if Strata comes in under the owner's 171 to 224. If Strata comes in under 171 the session is first checked against the owner's setup before anything is claimed.
-6. Logs go to `benchmarks/a2a_rx7900xtx_heretic_v2_ud_iq4xs/` in the same file set as the 3090 directory, plus the Gate A log and driver and SDK versions.
+6. Logs go to `benchmarks/a2a_rx7900xtx_heretic_v3/` in the same file set as the 3090 directory, plus the Gate A log and driver and SDK versions.
 
 **Runs.**
 
@@ -643,8 +643,8 @@ One script, one log. R0 to R5 and R11 need no model. Order is by how much each c
 | R1 | Launch cost: 1,000 trivial kernels launched directly; one launch plus event wait; a 20 MB staged copy | numbers recorded | no failure; sets the cost of (b) and of each sync |
 | R1b | Persistent kernel on a synthetic task tape (no model) at decode-like stage counts with reused scratch addresses and a checksum per stage; grid sized from the queried capacity; display on the XTX; 30 minutes with desktop activity and video playing | zero aborts, zero device resets, zero checksum errors, no step over 50 ms, identical results at different workgroup counts | D1(b) is built instead; targets restated from R1 |
 | R3a | `hipHostMalloc` mapped, 1.5 GiB page-locked; GPU reads it through the device pointer; GB/s for 1.7 MB reads at random offsets | correct data; rate recorded | embedding by staged copy, codebooks in VRAM; the cold-expert fallback of 9.3 is unavailable |
-| R9 | **DFlash2 acceptance on Heretic-v2.** Reference path, hybrid mode, the suite's chat and code prompts plus one 128K prompt; tokens per round per category. Speed does not matter for this | chat at least 2.2 and code at least 3.0 tokens per round (the official model on the 3090 gives 2.5 and 3 to 4.6) | below those: D10 (MTP) moves into Phase 2; below 1.8 on chat: MTP becomes the primary drafter and the budget of 7.2 is redone with its acceptance |
-| R10 | **VRAM at 512K.** Reference path in the 256K configuration with the owner's file: write Heretic-v2's routing profile on the suite. From it and R4's free VRAM, fix the 3-bit share the mixed track needs. Then load the mixed track at 512K, INT4 KV; bandwidth at full load compared with 80% load | every expert resident; 1,024 MiB free; no bandwidth drop near full | a larger 3-bit share (with Gate B), or the fallback of 9.3 |
+| R9 | **DFlash2 acceptance on Heretic-v3.** Reference path, hybrid mode, the suite's chat and code prompts plus one 128K prompt; tokens per round per category. Speed does not matter for this | chat at least 2.2 and code at least 3.0 tokens per round (the official model on the 3090 gives 2.5 and 3 to 4.6) | below those: D10 (MTP) moves into Phase 2; below 1.8 on chat: MTP becomes the primary drafter and the budget of 7.2 is redone with its acceptance |
+| R10 | **VRAM at 512K.** Reference path in the 256K configuration with the owner's file: write Heretic-v3's routing profile on the suite. From it and R4's free VRAM, fix the 3-bit share the mixed track needs. Then load the mixed track at 512K, INT4 KV; bandwidth at full load compared with 80% load | every expert resident; 1,024 MiB free; no bandwidth drop near full | a larger 3-bit share (with Gate B), or the fallback of 9.3 |
 | R11 | **Indexer scan rate.** Synthetic keys for 65,536 and 131,072 groups x 10 layers; score 8 queries in one pass with `sudot4` and select the top 512 by the fast path's rule (L1); compare with a plain scalar implementation of the same rule | identical selections; at most 0.5 ms per round at 256K and 0.8 ms at 512K | the long-context rows of 7.5 are restated from the measured time |
 | R5 | Bandwidth and arithmetic: streaming sum over 8 GiB; `sudot4` GEMV on 4-bit data with 1, 2, 4 and 8 columns; WMMA FP16 and IU8 with 4, 8 and 16 live columns, on in-register operands and on streamed weights; GPU clock during bursts with 0.1 ms gaps | GB/s and TFLOPS recorded; integer results equal a scalar result bit for bit | if IU8 is wrong or slow, FP16 for prefill; restate the prefill target |
 | R4 | Allocate the planned VRAM for each band; R5's bandwidth test on the last slab | same bandwidth at 80% and at full plan; reserve intact | the retreats of 9.2 |
@@ -661,7 +661,7 @@ R1, R5, R6, R9, R10 and R11 refill the models of 7.2 and 7.5. Phase 3 does not s
 | Phase | Content | Exit |
 |---|---|---|
 | 0 | Compat header; reference path compiling for gfx1100 in CI with rocBLAS in place of cuBLAS, its own chunk setting, and the explicit defaults and placement switch of section 9; snapshot and trace format; selftest with the synthetic task tape and indexer test; host tests; tool changes of 10.6; the quantiser tool of 9.5; host-side checks of the owner's trunk GGUF and of the PLE GGUF's type. Compile-only. | green CI including nvcc; NVIDIA build unchanged |
-| 1 | Home PC: risk checks; the reference path passes Gate A and Gate B on Heretic-v2, at 64K and at long context. The mixed track is produced from R10's profile and put through Gate B on the reference path. Slow is expected. | logs for all checks, Gate A, Gate B, the refilled budget |
+| 1 | Home PC: risk checks; the reference path passes Gate A and Gate B on Heretic-v3, at 64K and at long context. The mixed track is produced from R10's profile and put through Gate B on the reference path. Slow is expected. | logs for all checks, Gate A, Gate B, the refilled budget |
 | 2 | Fast path stage by stage on the harness R1b selected, compared by snapshot replay; then speculation; then the 512K configuration on the mixed track. MTP (D10) here if R9 says so. | fast path passes 10.1 and 10.2; head-to-head run 1 |
 | 3 | Tuning against the floor: wide indexer (L1), window policy (D4), prefill kernels, elastic KV (L2) if the static split costs over 3%. | best same-weights result on every judged figure |
 | 4 | Further lighter-weight levers, each with its own Gate B: D5 (dense at about 4.5 bits), then a larger 3-bit share. | best measured result toward 2x to 3x at 246K |
@@ -672,7 +672,7 @@ The owner runs a script on the home PC and sends the logs back. Every run is one
 
 ## 13. Decided and open
 
-**Owner's decisions.** Hardware and home PC (9800X3D, 32 GB); native Windows HIP SDK, not WSL; installs the SDK and VS Build Tools at home if CI cannot build; compile-only until home testing; target +100% to +200% over the owner's exact Strata setup, with 420 to 630 and 4,800 to 7,200 as the absolute aim; the multiple holds at 256K and beyond and 512K works; the model is Heretic-v2, and Strata keeps the owner's GGUF; this engine may run lighter weights (mixed 3-bit track, dense at about 4.5 bits) that count toward the multiple when Gate B passes, the track named in every claim; workload is coding and chat; vision is out for now; 3-bit allowed if loss is small, with the threshold of 10.2; no speed traded for portability, compat header for plumbing only and native kernels for everything hot; reuse the host side and write the AMD GPU side fresh; Fable plans, Gemini reviews.
+**Owner's decisions.** Hardware and home PC (9800X3D, 32 GB); native Windows HIP SDK, not WSL; installs the SDK and VS Build Tools at home if CI cannot build; compile-only until home testing; target +100% to +200% over the owner's exact Strata setup, with 420 to 630 and 4,800 to 7,200 as the absolute aim; the multiple holds at 256K and beyond and 512K works; the model is Heretic-v3, and Strata keeps the owner's GGUF; this engine may run lighter weights (mixed 3-bit track, dense at about 4.5 bits) that count toward the multiple when Gate B passes, the track named in every claim; workload is coding and chat; vision is out for now; 3-bit allowed if loss is small, with the threshold of 10.2; no speed traded for portability, compat header for plumbing only and native kernels for everything hot; reuse the host side and write the AMD GPU side fresh; Fable plans, Gemini reviews.
 
 **Assistant's calls.**
 
@@ -697,7 +697,7 @@ The owner runs a script on the home PC and sends the logs back. Every run is one
 
 **Left to the builder.** File and function structure under `csrc/amd/`; how the four `mma` helpers are emulated; tape and stage layout, modules per tape, workgroup sizes and occupancy; how cross-workgroup hand-offs are made safe; tile and weight layouts; FP16 or IU8 per prefill product; which outside kernels to lift; snapshot and trace file format; scratch layout; the selftest's form; CI details; the compiler flags that satisfy rule 3.
 
-**Open, settled by measurement.** DFlash2 acceptance on Heretic-v2; U for this model; launch and sync cost on Windows; whether the persistent kernel survives R1b; whether mapped host memory works and at what rate; Heretic-v2's routing profile and the quality of the mixed track; indexer time at 256K and 512K; WMMA rate with streamed weights; how much display share the card loses.
+**Open, settled by measurement.** DFlash2 acceptance on Heretic-v3; U for this model; launch and sync cost on Windows; whether the persistent kernel survives R1b; whether mapped host memory works and at what rate; Heretic-v3's routing profile and the quality of the mixed track; indexer time at 256K and 512K; WMMA rate with streamed weights; how much display share the card loses.
 
 ## Sources
 

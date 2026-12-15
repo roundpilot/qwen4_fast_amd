@@ -1,6 +1,6 @@
 # Home runs on the RX 7900 XTX (Phase 1)
 
-Each command writes one folder under `benchmarks/a2a_rx7900xtx_heretic_v2_ud_iq4xs/`. Send that folder back after each step, zipped.
+Each command writes one folder under `benchmarks/a2a_rx7900xtx_heretic_v3/`. Send that folder back after each step, zipped.
 
 ## What you need
 
@@ -8,7 +8,7 @@ Each command writes one folder under `benchmarks/a2a_rx7900xtx_heretic_v2_ud_iq4
 - Microsoft Visual C++ 2015-2022 x64 redistributable.
 - A checkout of branch `amd/7900xtx-design` (the `tools/amd` scripts run from it).
 - Python 3 with `tokenizers` and `jinja2`; `numpy` too for step 7.
-- Your Heretic-v2 files: the UD-IQ4_XS trunk GGUF and the PLE GGUF.
+- Your Heretic-v3 files from https://huggingface.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF: the UD-IQ4_XS pair (trunk `...-00001-of-00002.gguf` and table `...-00002-of-00002.gguf`), and the GSQ-RCO-IQ3_XXS pair (15.5 GB trunk; its table is the same IQ4_NL file). Run `check-model` on each trunk.
 - The DFlash2 drafter `iq3_xxs/dflash2_q4.q4iq` and the `tokenizer-compat/` folder from the qwen4_fast weights (`python tools/download_weights.py --track ud_iq4_xs --resolve-only` shows where they go; the full download also fetches a large packed model you do not need).
 - Your Strata launch script, unchanged.
 - Step 7 only: a `llama-quantize` build that knows `--tensor-type`, the `COPY` type and the `qwen4exp` architecture.
@@ -30,10 +30,10 @@ Copy `tools/amd/home_config.example.json` to `home.json` and fill in your paths.
 1. `python -m tools.amd.run check-model --config home.json`. No GPU needed. Confirms both GGUFs load and reports the PLE table type.
 2. `python -m tools.amd.run risk --config home.json`. Risk checks R0 to R5 and R11, then the 30-minute persistent-kernel soak R1b. During R1b keep the display on the XTX, play a video and use the desktop normally. `--quick` runs R1b for 2 minutes.
 3. `python -m tools.amd.run ref-smoke --config home.json`. Reference engine: loads, determinism, expert counts per round, the routing profile, prefill at 64K to 246K.
-4. `python -m tools.amd.run r9 --config home.json`. Drafter acceptance on Heretic-v2 for chat, code and a 128K prompt.
+4. `python -m tools.amd.run r9 --config home.json`. Drafter acceptance on Heretic-v3 for chat, code and a 128K prompt.
 5. `python -m tools.amd.run h2h --config home.json --strata-only --sanity-llama`. Strata baseline with your launch script.
 6. `python -m tools.amd.run gate-a --config home.json`, then `python -m tools.amd.run gate-b --config home.json`. Exactness and quality on the reference. The first `gate-b` downloads HumanEval and GSM8K from GitHub.
-7. `python -m tools.amd.run mixed-plan --config home.json --share 0.42 --profile <step 3 folder>\heretic_v2.q4ep`, run the `llama-quantize` command it prints, then `python -m tools.amd.run mixed-plan --config home.json --verify --layers <that plan folder>\layers.json`, then `python -m tools.amd.run gate-b --config home.json --track mixed --baseline <the step 6 gate-b folder>`.
+7. 3-bit track: set `mixed_trunk_gguf` to the v3 GSQ-RCO-IQ3_XXS trunk and run `python -m tools.amd.run gate-b --config home.json --track mixed --baseline <the step 6 gate-b folder>`. Only if that fails the quality bar, build a mixed track instead: `python -m tools.amd.run mixed-plan --config home.json --share 0.42 --profile <step 3 folder>\heretic_v3.q4ep`, run the `llama-quantize` command it prints, then `python -m tools.amd.run mixed-plan --config home.json --verify --layers <that plan folder>\layers.json`, then `python -m tools.amd.run gate-b --config home.json --track mixed --baseline <the step 6 gate-b folder>`.
 
 ## Good to know
 
