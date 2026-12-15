@@ -10,9 +10,10 @@ if (-not $clang) { Write-Error 'HIP SDK not found.'; exit 1 }
 
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $out = Join-Path $root 'build\amd'
+if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 New-Item -ItemType Directory -Force $out | Out-Null
 
-$flags = '-x hip -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100'
+$flags = '-x hip -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100 -fhip-fp32-correctly-rounded-divide-sqrt'
 $hipArgs = ($flags -split ' ') + @('-std=c++17', "-I$root\csrc", "-I$hip\include", '-Werror=ignored-attributes')
 $libs = @('-x', 'none', "-L$hip\lib", '-lamdhip64')
 
@@ -30,20 +31,23 @@ foreach ($pat in 'amdhip64_7.dll', 'amd_comgr*.dll', 'rocblas.dll', 'libhipblasl
     if (-not $f) { Write-Error "Missing $pat in $hip\bin"; exit 1 }
     Copy-Item $f.FullName $out
 }
-# rocBLAS needs its Tensile library beside the DLL; keep gfx1100 and the shared files only
-$lib = "$hip\bin\rocblas\library"
-if (-not (Test-Path $lib)) { Write-Error "Missing $lib"; exit 1 }
-New-Item -ItemType Directory -Force "$out\rocblas\library" | Out-Null
-Get-ChildItem $lib -File | Where-Object { $_.Name -notmatch 'gfx' -or $_.Name -match 'gfx1100' } |
-    Copy-Item -Destination "$out\rocblas\library"
-$blt = "$hip\bin\hipblaslt\library"
-if (-not (Test-Path $blt)) { Write-Error "Missing $blt"; exit 1 }
-New-Item -ItemType Directory -Force "$out\hipblaslt\library" | Out-Null
-Get-ChildItem $blt -File | Where-Object { $_.Name -notmatch 'gfx' -or $_.Name -match 'gfx1100' } |
-    Copy-Item -Destination "$out\hipblaslt\library"
+# Tensile libraries sit beside the DLLs; keep gfx1100 and the shared files only
+foreach ($name in 'rocblas', 'hipblaslt') {
+    $src = "$hip\bin\$name\library"
+    if (-not (Test-Path $src)) { Write-Error "Missing $src"; exit 1 }
+    New-Item -ItemType Directory -Force "$out\$name\library" | Out-Null
+    Get-ChildItem $src -File | Where-Object { $_.Name -notmatch 'gfx' -or $_.Name -match 'gfx1100' } |
+        Copy-Item -Destination "$out\$name\library"
+    if (-not (Get-ChildItem "$out\$name\library" -File -Filter '*gfx1100*')) { Write-Error "No gfx1100 files in $name library"; exit 1 }
+}
 
-$commit = (git -C $root rev-parse HEAD 2>$null)
-"commit: $commit`nhip: $hip`nbuilt: $((Get-Date).ToUniversalTime().ToString('s'))Z" | Set-Content "$out\BUILD_INFO.txt"
-Get-ChildItem $out -File -Exclude SHA256SUMS.txt | Get-FileHash -Algorithm SHA256 |
-    ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content "$out\SHA256SUMS.txt"
+$commit = $null
+if (Get-Command git -ErrorAction SilentlyContinue) { $commit = git -C $root rev-parse HEAD 2>$null }
+if (-not $commit) { $commit = 'unknown' }
+"commit: $commit`
+hip: $hip`
+built: $((Get-Date).ToUniversalTime().ToString('s'))Z" | Set-Content "$out\BUILD_INFO.txt"
+$base = (Resolve-Path $out).Path.TrimEnd('\') + '\'
+Get-ChildItem $out -File -Recurse | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object FullName | Get-FileHash -Algorithm SHA256 |
+    ForEach-Object { "$($_.Hash.ToLower())  $($_.Path.Substring($base.Length).Replace('\', '/'))" } | Set-Content "$out\SHA256SUMS.txt"
 Write-Host "Built into $out"
