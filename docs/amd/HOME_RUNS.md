@@ -21,6 +21,8 @@ Each command writes one folder under `benchmarks/a2a_rx7900xtx_heretic_v3/`. Sen
 
 If no artifact is available, build at home with `scripts/amd/build_home.ps1 -HipPath <ROCm folder>` (needs the AMD HIP SDK and VS 2022 Build Tools).
 
+Steps 8 and 9 need an artifact built after the Phase 1b collectors addendum; an older build stops them at the `caps` step.
+
 ## Config
 
 Copy `tools/amd/home_config.example.json` to `home.json` and fill in your paths. Paths with spaces are fine. The `gate_b` numbers are the quality bar; the two agreement numbers are still a proposal.
@@ -34,6 +36,8 @@ Copy `tools/amd/home_config.example.json` to `home.json` and fill in your paths.
 5. `python -m tools.amd.run h2h --config home.json --strata-only --sanity-llama`. Strata baseline with your launch script.
 6. `python -m tools.amd.run gate-a --config home.json`, then `python -m tools.amd.run gate-b --config home.json`. Exactness and quality on the reference. The first `gate-b` downloads HumanEval and GSM8K from GitHub.
 7. 3-bit track: set `mixed_trunk_gguf` to the v3 GSQ-RCO-IQ3_XXS trunk and run `python -m tools.amd.run gate-b --config home.json --track mixed --baseline <the step 6 gate-b folder>`. Only if that fails the quality bar, build a mixed track instead: `python -m tools.amd.run mixed-plan --config home.json --share 0.42 --profile <step 3 folder>\heretic_v3.q4ep`, run the `llama-quantize` command it prints, then `python -m tools.amd.run mixed-plan --config home.json --verify --layers <that plan folder>\layers.json`, then `python -m tools.amd.run gate-b --config home.json --track mixed --baseline <the step 6 gate-b folder>`.
+8. `python -m tools.amd.run experiments --config home.json`. Checks first that the build has the new flags and checks. Then new risk checks, the prefill equality test and router recall, then a 30-minute mailbox soak. Use the desktop normally during the soak. `--quick` shortens it to 2 minutes.
+9. `python -m tools.amd.run tree-log --config home.json`. Logs every speculative tree on HumanEval and the chat prompts, then scores them offline.
 
 ## Good to know
 

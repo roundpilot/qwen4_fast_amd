@@ -731,7 +731,8 @@ class TreeLog(P1BBase):
     @classmethod
     def setUpClass(cls):
         cls.tmp, cls.fix = tempfile.TemporaryDirectory(), {}
-        for name, recs, raw in (("keep", prompt_recs(0, [1] * 25 + [0] * 475) + prompt_recs(1, [1] * 25 + [0] * 475), None),
+        keep = [1] * 25 + [0] * 475
+        for name, recs, raw in (("keep", prompt_recs(0, keep) + prompt_recs(1, keep), None),
                                 ("drop", prompt_recs(0, [0] * 500) + prompt_recs(1, [0] * 500), None),
                                 ("short", prompt_recs(0, [0] * 3), None), ("corrupt", None, "not json\n")):
             d = os.path.join(cls.tmp.name, name)
