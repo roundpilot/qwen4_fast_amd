@@ -762,6 +762,7 @@ struct Qwen4IQEngine {
     std::string amd_trace_dir, amd_snap_save;
     bool amd_trace_u = false, amd_trace_router = false, amd_debug = false, amd_layers_armed = false, amd_snap_done = false;
     bool amd_snap_df = true;  // a snapshot must hold a complete drafter window; main clears it for --mode nospec
+    bool amd_pf_elide = false, amd_elide_now = false;  // --pf-elide-last; only prefill sets amd_elide_now, around a chunk that is not the last
     int amd_layers_step = -1, amd_snap_at = -1, amd_step = 0, amd_snap_dcl = 0;
     uint32_t* d_u_hist = nullptr;              // [40, 256] expert hits of this round's verify
     float *d_rr_logits = nullptr, *d_rr_w = nullptr;  // --trace-router: [max_verify_T, 256] and [max_verify_T, 8] of the prediction
@@ -847,20 +848,20 @@ struct Qwen4IQEngine {
         }
     }
 
-    // One --trace record after a synced step; head adds the argmax ids and top-64 rows of its n tokens.
-    void amd_record(const char* kind, int pos, const int64_t* in, int n, bool head, int hash_rows, int accepted, double ms,
+    // One --trace record after a synced step; head_rows > 0 adds the argmax ids and top-64 rows of that many head outputs.
+    void amd_record(const char* kind, int pos, const int64_t* in, int n, int head_rows, int hash_rows, int accepted, double ms,
                     const std::function<void()>& extra = nullptr, bool idx_rows = true) {
         auto& tw = *amd_trace;
         tw.begin(kind, pos, n);
         tw.ids("in_ids", in, n);
-        if (head) {
-            std::vector<int64_t> out(n);
-            CUDA_CHECK(cudaMemcpyAsync(out.data(), d_out_ids, (size_t)n * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, (size_t)n * q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, (size_t)n * q4_sample::SAMPLE_TOPK * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        if (head_rows > 0) {
+            std::vector<int64_t> out(head_rows);
+            CUDA_CHECK(cudaMemcpyAsync(out.data(), d_out_ids, (size_t)head_rows * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, (size_t)head_rows * q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, (size_t)head_rows * q4_sample::SAMPLE_TOPK * sizeof(int), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            tw.ids("out_ids", out.data(), n);
-            tw.top64(h_topk_i_pin, h_topk_v_pin, n);
+            tw.ids("out_ids", out.data(), head_rows);
+            tw.top64(h_topk_i_pin, h_topk_v_pin, head_rows);
         }
         if (extra) extra();
         if (hash_rows > 0) {
@@ -2912,6 +2913,9 @@ struct Qwen4IQEngine {
                     k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(
                         d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
                 }
+#ifdef Q4_AMD_HIP
+                if (amd_elide_now && l == NUM_LAYERS - 1) break;  // --pf-elide-last: K, V and indexer keys are stored; the rest is dead
+#endif
 
                 // Native QSA Top-512 Groups Sparse Selection when use_sparse (else exact dense!)
                 const int* topk_arg = nullptr;
@@ -3783,7 +3787,13 @@ struct Qwen4IQEngine {
                     return err;
                 });
             }
+#ifdef Q4_AMD_HIP
+            amd_elide_now = amd_pf_elide && !is_last;
+#endif
             forward_target_body(B, false, sparse, nullptr, p, is_last, false, &single_ple);
+#ifdef Q4_AMD_HIP
+            amd_elide_now = false;
+#endif
             ple_stage_done();
             // Mirror k_ple_prev_commit_iq (non-verify: commits the chunk's last two tokens)
             if (B >= 2) { h_ple_prev_cpu[0] = ids[p + B - 2]; h_ple_prev_cpu[1] = ids[p + B - 1]; }
@@ -3801,7 +3811,7 @@ struct Qwen4IQEngine {
             if (amd_debug || amd_trace) CUDA_CHECK(cudaStreamSynchronize(stream));
             const double amd_ms = (now_sec() - amd_t0) * 1e3;
             if (amd_debug) printf("[pf-chunk] n=%d ms=%.3f\n", B, amd_ms);
-            if (amd_trace) amd_record("prefill", p, ids.data() + p, B, false, B, B, amd_ms);
+            if (amd_trace) amd_record("prefill", p, ids.data() + p, B, is_last ? 1 : 0, B, B, amd_ms);  // the last chunk's head is the first token's
             amd_after_step(is_last);  // earlier chunks may commit only [df_win_start, p + B) of the drafter window
 #endif
             if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
@@ -3886,7 +3896,7 @@ struct Qwen4IQEngine {
             cur_pos += 1;
 #ifdef Q4_AMD_HIP
             amd_hist.push_back(amd_in);
-            if (amd_trace) amd_record("nospec", cur_pos - 1, &amd_in, 1, true, 1, 1, (now_sec() - amd_t0) * 1e3);
+            if (amd_trace) amd_record("nospec", cur_pos - 1, &amd_in, 1, 1, 1, 1, (now_sec() - amd_t0) * 1e3);
             amd_after_step();
 #endif
             out.push_back(tok);
@@ -4289,12 +4299,12 @@ struct Qwen4IQEngine {
                     for (int k = 0; k < 16; ++k) z += std::exp(tv[s * 16 + k] - tv[s * 16]);
                     conf[s] = 1.0f / z;
                 }
-                amd_record("draft", cur_pos, &anchor, 1, false, 0, 0, 0.0, [&] {
+                amd_record("draft", cur_pos, &anchor, 1, 0, 0, 0, 0.0, [&] {
                     amd_trace->ids("out_ids", draft_blk + 1, 7);
                     amd_trace->floats("conf", conf, 7);
                 });
             }
-            if (amd_trace) amd_record("verify", cur_pos, draft_blk, T, true, T, n_acc, amd_vms, [&] {
+            if (amd_trace) amd_record("verify", cur_pos, draft_blk, T, T, T, n_acc, amd_vms, [&] {
                 if (!d_u_hist) return;
                 std::vector<uint32_t> hh((size_t)NUM_LAYERS * NUM_EXPERTS);
                 CUDA_CHECK(cudaMemcpy(hh.data(), d_u_hist, hh.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -4328,7 +4338,7 @@ struct Qwen4IQEngine {
                 amd_hist.insert(amd_hist.end(), cin, cin + n_acc);
                 if (amd_trace) {
                     CUDA_CHECK(cudaStreamSynchronize(stream));
-                    amd_record("commit", cur_pos, cin, n_acc, false, n_acc, n_acc, (now_sec() - amd_c0) * 1e3,
+                    amd_record("commit", cur_pos, cin, n_acc, 0, n_acc, n_acc, (now_sec() - amd_c0) * 1e3,
                                [&] { amd_trace->ids("out_ids", emitted, n_acc); });
                 }
             }
@@ -4604,7 +4614,7 @@ int main(int argc, char** argv) {
     vram_res = q4amd::VRAM_RESERVE_MIB;
     std::string trace_dir, tree_dir, snap_save, snap_load;
     int snap_at = -1, layers_step = -1;
-    bool trace_u = false, trace_router = false;
+    bool trace_u = false, trace_router = false, pf_elide = false;
 #endif
 
     for (int i = 1; i < argc; ++i) {
@@ -4707,11 +4717,12 @@ int main(int argc, char** argv) {
             else                   kv_mode = -1;
         }
 #ifdef Q4_AMD_HIP
-        else if (a == "--caps")      { printf("AMD_CAPS trace-tree trace-router\n"); return 0; }
+        else if (a == "--caps")      { printf("AMD_CAPS trace-tree trace-router pf-elide-last pf-head\n"); return 0; }
         else if (a == "--trace")     trace_dir = next();
         else if (a == "--trace-tree") tree_dir = next();
         else if (a == "--trace-u")   trace_u   = true;
         else if (a == "--trace-router") trace_router = true;
+        else if (a == "--pf-elide-last") pf_elide = true;
         else if (a == "--snap-save") snap_save = next();
         else if (a == "--snap-load") snap_load = next();
         else if (a == "--snap-at" || a == "--trace-layers-step") {
@@ -4742,6 +4753,14 @@ int main(int argc, char** argv) {
     if (trace_router && !trace_u) {  // --trace-u keeps the verify router on the path that fills d_topk_ids
         fprintf(stderr, "ERROR: --trace-router needs --trace-u\n");
         return 1;
+    }
+    if (pf_elide) {  // each of these flags needs the part of layer 39 that --pf-elide-last skips
+        const char* clash = !dump_prof.empty() ? "--dump-expert-profile" : !dump_logits.empty() ? "--dump-logits"
+                          : layers_step >= 0 ? "--trace-layers-step" : nullptr;
+        if (clash) {
+            fprintf(stderr, "ERROR: --pf-elide-last cannot be used with %s\n", clash);
+            return 1;
+        }
     }
     if (!tree_dir.empty() && allow_sampling) {  // verify_ids is filled on the greedy path only
         fprintf(stderr, "ERROR: --trace-tree needs greedy decoding\n");
@@ -4840,6 +4859,7 @@ int main(int argc, char** argv) {
     eng.amd_trace_dir = trace_dir;
     eng.amd_trace_u = trace_u;
     eng.amd_trace_router = trace_router;
+    eng.amd_pf_elide = pf_elide;
     eng.amd_layers_step = layers_step;
     eng.amd_snap_save = snap_save;
     eng.amd_snap_at = snap_at;
