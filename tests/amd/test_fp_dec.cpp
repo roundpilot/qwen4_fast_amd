@@ -1,0 +1,185 @@
+// Host test for csrc/amd/fast/fp_dec.hpp (Task 48): integer decode per GGML type, bit for bit against the built dequantisers.
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#include "amd/fast/fp_dec.hpp"
+#include "gguf_trunk.hpp"
+
+using namespace q4amd::fp;
+using namespace q4iq;
+
+static int g_fail = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); g_fail++; } } while (0)
+
+static const uint32_t kInt[] = {GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K,
+                                GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_0, GGML_TYPE_IQ3_XXS};
+constexpr int NB = 4;                  // blocks per test row, so sub indices cross blocks
+constexpr int ROWS = 4096 / NB;        // 4,096 blocks per type
+
+static uint32_t bits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+static void put_f16(uint8_t* p, uint32_t h) { p[0] = (uint8_t)h; p[1] = (uint8_t)(h >> 8); }
+
+// Any finite FP16: zero, subnormal or normal, either sign.
+static uint32_t rand_f16(std::mt19937& rng) {
+    const uint32_t h = rng() & 0xFFFFu;
+    return ((h >> 10) & 31u) == 31u ? h ^ 0x4000u : h;
+}
+
+// NB random blocks of type t with finite FP16 scales.
+static std::vector<uint8_t> rand_row(std::mt19937& rng, uint32_t t) {
+    const size_t bb = ggml_type_size(t);
+    std::vector<uint8_t> r(NB * bb);
+    for (auto& b : r) b = (uint8_t)rng();
+    for (int k = 0; k < NB; ++k) {
+        uint8_t* b = r.data() + k * bb;
+        put_f16(t == GGML_TYPE_Q6_K ? b + 208 : b, rand_f16(rng));
+        if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K) put_f16(b + 2, rand_f16(rng));
+    }
+    return r;
+}
+
+static void test_each_type_matches_dequant_block() {
+    std::mt19937 rng(48);
+    std::vector<float> x(256);
+    for (auto& v : x) v = (float)((int)(rng() % 20001u) - 10000) * 0.0137f;
+    for (uint32_t t : kInt) {
+        const int n = fp_sub_len(t), bw = (int)ggml_blck_size(t), bb = (int)ggml_type_size(t);
+        long bad = 0;
+        for (int it = 0; it < ROWS; ++it) {
+            const std::vector<uint8_t> row = rand_row(rng, t);
+            std::vector<float> w(NB * bw);
+            for (int s = 0; s < NB * bw / n; ++s) {
+                FpSub o;
+                if (fp_dec_sub(t, row.data(), s, &o) != 0) { ++bad; continue; }
+                for (int i = 0; i < n; ++i) {
+                    const float v = (float)o.q[i] * o.dw;  // two statements: no contraction on any host compiler
+                    w[s * n + i] = v - o.mw;
+                }
+            }
+            for (int k = 0; k < NB; ++k) {
+                const uint8_t* blk = row.data() + k * bb;
+                const float* wk = w.data() + k * bw;
+                if (t == GGML_TYPE_IQ3_XXS) {  // every product is exact in float64, so the ascending sums agree to the bit
+                    double acc = 0;
+                    for (int i = 0; i < 256; ++i) acc += (double)wk[i] * (double)x[i];
+                    bad += acc != q4amd::iq3_dot_f64(blk, x.data());
+                } else {
+                    float ref[256];
+                    gguf_trunk::dequant_block(ref, blk, t);
+                    for (int i = 0; i < bw; ++i) bad += bits(wk[i]) != bits(ref[i]);
+                }
+            }
+        }
+        if (bad) std::printf("type %u: %ld mismatches\n", t, bad);
+        CHECK(bad == 0);
+    }
+}
+
+static void test_iq3_codes_equal_iq3_unpack() {
+    std::mt19937 rng(4801);
+    long bad = 0;
+    for (int it = 0; it < ROWS; ++it) {
+        const std::vector<uint8_t> row = rand_row(rng, GGML_TYPE_IQ3_XXS);
+        for (int k = 0; k < NB; ++k) {
+            int8_t m[256]; uint8_t s2p1[8]; uint16_t db;
+            q4amd::iq3_unpack(row.data() + 98 * k, m, s2p1, &db);
+            const float d = q4amd::f16_to_f32(db);
+            for (int j = 0; j < 8; ++j) {
+                FpSub o;
+                bad += fp_dec_sub(GGML_TYPE_IQ3_XXS, row.data(), 8 * k + j, &o) != 0;
+                bad += std::memcmp(o.q, m + 32 * j, 32) != 0;
+                bad += bits(o.dw) != bits(d * (float)s2p1[j] / 4.0f);
+            }
+        }
+    }
+    CHECK(bad == 0);
+    // Every non-NaN d and every 4-bit scale: dw is d * (2s + 1) / 4 to the bit.
+    uint8_t blk[98] = {};
+    long bad_dw = 0;
+    for (uint32_t h = 0; h < 65536; ++h) {
+        if ((h & 0x7C00u) == 0x7C00u && (h & 0x3FFu)) continue;
+        put_f16(blk, h);
+        for (uint32_t s = 0; s < 16; ++s) {
+            blk[2 + 64 + 3] = (uint8_t)(s << 4);  // top nibble of sub-block 0's aux word
+            FpSub o;
+            fp_dec_sub(GGML_TYPE_IQ3_XXS, blk, 0, &o);
+            bad_dw += bits(o.dw) != bits(q4amd::f16_to_f32((uint16_t)h) * (float)(2 * s + 1) / 4.0f);
+        }
+    }
+    CHECK(bad_dw == 0);
+}
+
+static void test_integer_ranges() {
+    struct R { uint32_t t; int lo, hi; };
+    const R rs[] = {{GGML_TYPE_Q8_0, -128, 127}, {GGML_TYPE_Q6_K, -32, 31}, {GGML_TYPE_Q5_K, 0, 31}, {GGML_TYPE_Q4_K, 0, 15},
+                    {GGML_TYPE_IQ4_XS, -127, 113}, {GGML_TYPE_IQ4_NL, -127, 113}, {GGML_TYPE_Q4_0, -8, 7}, {GGML_TYPE_IQ3_XXS, -62, 62}};
+    std::mt19937 rng(4802);
+    for (const R& r : rs) {
+        const bool k_min = r.t == GGML_TYPE_Q4_K || r.t == GGML_TYPE_Q5_K;
+        const int n = fp_sub_len(r.t), subs = NB * (int)ggml_blck_size(r.t) / n;
+        int lo = 999, hi = -999;
+        long bad = 0;
+        for (int it = 0; it < ROWS; ++it) {
+            const std::vector<uint8_t> row = rand_row(rng, r.t);
+            for (int s = 0; s < subs; ++s) {
+                FpSub o;
+                bad += fp_dec_sub(r.t, row.data(), s, &o) != 0;
+                bad += o.n != n || o.q_unsigned != (k_min ? 1 : 0);
+                if (!k_min) bad += bits(o.mw) != 0;
+                for (int i = 0; i < 32; ++i) {
+                    if (i >= n) { bad += o.q[i] != 0; continue; }
+                    lo = o.q[i] < lo ? o.q[i] : lo;
+                    hi = o.q[i] > hi ? o.q[i] : hi;
+                    // Q8_0 stores q itself: |q| <= 127 for every byte GGML's quantiser writes
+                    if (r.t == GGML_TYPE_Q8_0) bad += o.q[i] != (int8_t)row[34 * s + 2 + i];
+                    else bad += o.q[i] < -127;
+                }
+            }
+        }
+        if (bad || lo != r.lo || hi != r.hi) std::printf("type %u: range [%d, %d], %ld bad\n", r.t, lo, hi, bad);
+        CHECK(bad == 0 && lo == r.lo && hi == r.hi);
+    }
+}
+
+static void test_unknown_type_is_refused() {
+    std::vector<uint8_t> row(1024, 0x5A);
+    FpSub o, keep;
+    std::memset(&keep, 0xA5, sizeof keep);
+    for (uint32_t t : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_M}) {
+        o = keep;
+        CHECK(fp_dec_sub(t, row.data(), 0, &o) == -1);
+        CHECK(std::memcmp(&o, &keep, sizeof o) == 0);
+        CHECK(!fp_type_known(t) && !fp_type_float(t) && fp_sub_len(t) == 0);
+    }
+    for (uint32_t t : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        o = keep;
+        CHECK(fp_dec_sub(t, row.data(), 0, &o) == -1);
+        CHECK(std::memcmp(&o, &keep, sizeof o) == 0);
+        CHECK(fp_type_known(t) && fp_type_float(t) && fp_sub_len(t) == 0);
+    }
+    // Every other id is unknown: the eight integer types and the two float types only.
+    for (uint32_t t = 0; t < 300; ++t) {
+        bool dec = false;
+        for (uint32_t k : kInt) dec = dec || k == t;
+        const bool flt = t == GGML_TYPE_F32 || t == GGML_TYPE_BF16;
+        CHECK(fp_type_known(t) == (dec || flt));
+        CHECK(fp_type_float(t) == flt);
+        CHECK((fp_sub_len(t) > 0) == dec);
+        if (!dec) { o = keep; CHECK(fp_dec_sub(t, row.data(), 0, &o) == -1); }
+    }
+    CHECK(fp_sub_len(GGML_TYPE_Q6_K) == 16 && fp_sub_len(GGML_TYPE_Q8_0) == 32 && fp_sub_len(GGML_TYPE_IQ3_XXS) == 32);
+    CHECK(!fp_type_known(0xFFFFFFFFu) && fp_dec_sub(0xFFFFFFFFu, row.data(), 0, &o) == -1);
+}
+
+int main() {
+    test_each_type_matches_dequant_block();
+    test_iq3_codes_equal_iq3_unpack();
+    test_integer_ranges();
+    test_unknown_type_is_refused();
+    if (g_fail) { std::printf("%d failures\n", g_fail); return 1; }
+    std::printf("fp_dec OK\n");
+    return 0;
+}
