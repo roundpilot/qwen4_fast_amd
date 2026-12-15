@@ -872,9 +872,9 @@ struct Qwen4IQEngine {
         amd_step++;
     }
 
-    // --snap-save: the first step that reaches --snap-at with the drafter context committed writes every section.
-    void amd_after_step() {
-        if (amd_snap_save.empty() || amd_snap_done || cur_pos < amd_snap_at || (has_dflash && df_ctx_len != cur_pos)) return;
+    // --snap-save: the first step at or past --snap-at with a complete drafter window (no prefill chunk but the last) writes every section.
+    void amd_after_step(bool df_window = true) {
+        if (amd_snap_save.empty() || amd_snap_done || cur_pos < amd_snap_at || (has_dflash && (!df_window || df_ctx_len != cur_pos))) return;
         amd_snap_done = true;
         std::vector<std::vector<uint8_t>> data;
         std::vector<q4amd::SnapSection> secs;
@@ -885,6 +885,7 @@ struct Qwen4IQEngine {
             fprintf(stderr, "ERROR: %s\n", err.c_str());
             std::exit(1);
         }
+        fprintf(stderr, "[snap-save] pos=%d snap_at=%d\n", cur_pos, amd_snap_at);
     }
 
     // --snap-load: read every section after init; main checked kv_mode and max_seq against the header.
@@ -3778,7 +3779,7 @@ struct Qwen4IQEngine {
             const double amd_ms = (now_sec() - amd_t0) * 1e3;
             if (amd_debug) printf("[pf-chunk] n=%d ms=%.3f\n", B, amd_ms);
             if (amd_trace) amd_record("prefill", p, ids.data() + p, B, false, B, B, amd_ms);
-            amd_after_step();
+            amd_after_step(is_last);  // earlier chunks may commit only [df_win_start, p + B) of the drafter window
 #endif
             if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
                 prefix_cache.save_checkpoint(

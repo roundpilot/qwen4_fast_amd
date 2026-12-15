@@ -43,6 +43,12 @@ class BuildScriptTest(unittest.TestCase):
         self.assertIn("Remove-Item $out -Recurse", text)
         self.assertIn("No gfx1100 files", text)
 
+    def test_git_fallback_leaves_exit_code_zero(self):
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertRegex(text, r"try \{[^\n]*git -C \$root rev-parse HEAD")  # PS 5.1 with Stop throws on git's stderr
+        self.assertIn("$global:LASTEXITCODE = 0", text)  # a non-checkout leaves 128
+        self.assertEqual(text.rstrip().splitlines()[-1], "exit 0")
+
     def test_parse_step_covers_both_scripts(self):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("'build_home.ps1', 'check_imports.ps1'", text)

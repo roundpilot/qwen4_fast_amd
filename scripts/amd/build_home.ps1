@@ -41,9 +41,11 @@ foreach ($name in 'rocblas', 'hipblaslt') {
     if (-not (Get-ChildItem "$out\$name\library" -File -Filter '*gfx1100*')) { Write-Error "No gfx1100 files in $name library"; exit 1 }
 }
 
-$commit = $null
-if (Get-Command git -ErrorAction SilentlyContinue) { $commit = git -C $root rev-parse HEAD 2>$null }
-if (-not $commit) { $commit = 'unknown' }
+$commit = 'unknown'
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    try { $c = git -C $root rev-parse HEAD 2>$null; if ($LASTEXITCODE -eq 0 -and $c) { $commit = "$c".Trim() } } catch {}
+    $global:LASTEXITCODE = 0  # a non-checkout leaves 128
+}
 "commit: $commit`
 hip: $hip`
 built: $((Get-Date).ToUniversalTime().ToString('s'))Z" | Set-Content "$out\BUILD_INFO.txt"
@@ -52,3 +54,4 @@ $base = (Resolve-Path $out).Path.TrimEnd('\') + '\'
 Get-ChildItem $out -File -Recurse | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object FullName | Get-FileHash -Algorithm SHA256 |
     ForEach-Object { "$($_.Hash.ToLower())  $($_.Path.Substring($base.Length).Replace('\', '/'))" } | Set-Content "$out\SHA256SUMS.txt"
 Write-Host "Built into $out"
+exit 0
