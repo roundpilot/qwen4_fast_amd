@@ -145,9 +145,9 @@ jobs:
           awk '
             prev ~ /buffer_gl1_inv/ && /buffer_gl0_inv/ { inv = 1 }
             /s_waitcnt_vscnt null, 0x0/ { vs = 1 }
-            /global_atomic_add_u32/ && !/ glc/ { pub = 1; if (!vs) early = 1 }
-            /global_load_b32/ { split($0, a, /[ ,]+/); ld = a[3]; ldglc = / glc/ }
-            /ds_store_b32/ { split($0, b, /[ ,]+/); if (b[4] == ld) { stage = 1; if (!ldglc) plain = 1 } }
+            /global_atomic_add_u32/ && !/[ \t]glc/ { pub = 1; if (!vs) early = 1 }
+            /global_load_b32/ { split($0, a, /[ \t,]+/); ld = a[3]; ldglc = /[ \t]glc/ }
+            /ds_store_b32/ { split($0, b, /[ \t,]+/); if (b[4] == ld) { stage = 1; if (!ldglc) plain = 1 } }
             { prev = $0 }
             END {
               if (!inv) print "k_amd_tape_step: buffer_gl1_inv is not right before buffer_gl0_inv"
