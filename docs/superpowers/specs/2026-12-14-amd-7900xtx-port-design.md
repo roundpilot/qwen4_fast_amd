@@ -421,6 +421,8 @@ Exact lm_head shortlists; early exit inside a verify pass; activations below 8 b
 
 ## 9. Memory plan
 
+**[Call, 2026-12-15; owner may override]** KV precision is chosen per run from the requested context, never fixed by the build. Default profile: 512K context with INT8 KV (about 5.5 GiB with indexer keys; better long-range quality than the owner's current Strata q4_0 at the same speed, since attention reads only the selected 2,048 keys per layer, about 24 MB per step at INT8 against 2.6 GB of weights). Opt-in profile: 1M with INT4 KV (about 5.95 GiB), which is the 4090 floor's setting and is measured for the floor. Contexts that fit at INT8 use INT8; only longer ones drop to INT4. The head-to-head against Strata at long context also runs INT4, to match its q4_0.
+
 ### 9.1 Sizes from the code
 
 Per token of context, all 10 QSA layers (`engine_iq.cu:1802-1822`):
