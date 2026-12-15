@@ -1,7 +1,9 @@
 // Host test: every byte of q4iq::h_iq3xxs_grid is a magnitude the N6 weight map covers.
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 
+constexpr int NGRID_IQ1S = 2048;  // the header expects the engine to define it
 #include "ggml_iq_tables_host.hpp"
 
 static int g_fail = 0;
