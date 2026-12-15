@@ -1,4 +1,5 @@
 // Host test for csrc/amd/fast/fp_dec.hpp (Task 48): integer decode per GGML type, bit for bit against the built dequantisers.
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>  // gguf_trunk.hpp uses std::atoi
@@ -21,6 +22,9 @@ constexpr int NB = 4;                  // blocks per test row, so sub indices cr
 constexpr int ROWS = 4096 / NB;        // 4,096 blocks per type
 
 static uint32_t bits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+static bool same(const FpSub& a, const FpSub& b) {  // members only: padding is unspecified
+    return std::memcmp(a.q, b.q, 32) == 0 && bits(a.dw) == bits(b.dw) && bits(a.mw) == bits(b.mw) && a.n == b.n && a.q_unsigned == b.q_unsigned;
+}
 static void put_f16(uint8_t* p, uint32_t h) { p[0] = (uint8_t)h; p[1] = (uint8_t)(h >> 8); }
 
 // Any finite FP16: zero, subnormal or normal, either sign.
@@ -55,6 +59,13 @@ static void test_each_type_matches_dequant_block() {
             for (int s = 0; s < NB * bw / n; ++s) {
                 FpSub o{};
                 if (fp_dec_sub(t, row.data(), s, &o) != 0) { ++bad; continue; }
+                // a block anywhere, as a repacked layout would place it: fp_dec_blk gives the same bytes
+                const int per = bw / n;
+                uint8_t lone[1 + 256];
+                std::memcpy(lone + 1, row.data() + (s / per) * bb, bb);
+                FpSub ob{};
+                bad += fp_dec_blk(t, lone + 1, s % per, &ob) != 0;
+                bad += !same(o, ob);
                 for (int i = 0; i < n; ++i) {
                     const float v = (float)o.q[i] * o.dw;  // two statements: no contraction on any host compiler
                     w[s * n + i] = v - o.mw;
@@ -134,7 +145,7 @@ static void test_integer_ranges() {
                     if (i >= n) { bad += o.q[i] != 0; continue; }
                     lo = o.q[i] < lo ? o.q[i] : lo;
                     hi = o.q[i] > hi ? o.q[i] : hi;
-                    // Q8_0 stores q itself: |q| <= 127 for every byte GGML's quantiser writes
+                    // Q8_0's q is the stored int8, -128 included
                     if (r.t == GGML_TYPE_Q8_0) bad += o.q[i] != (int8_t)row[34 * s + 2 + i];
                     else bad += o.q[i] < -127;
                 }
@@ -142,6 +153,43 @@ static void test_integer_ranges() {
         }
         if (bad || lo != r.lo || hi != r.hi) std::printf("type %u: range [%d, %d], %ld bad\n", r.t, lo, hi, bad);
         CHECK(bad == 0 && lo == r.lo && hi == r.hi);
+    }
+}
+
+// Contract: mw is GGML's dmin * m, kept positive; the chain subtracts it: fmaf(sum, dw * xs, acc), then fmaf(xsum, -(mw * xs), acc).
+static void test_min_term_is_subtracted() {
+    std::mt19937 rng(4803);
+    for (uint32_t t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+        const int bb = (int)ggml_type_size(t);
+        long bad = 0, wrong_ok = 0, subs = 0;
+        for (int it = 0; it < ROWS; ++it) {
+            const std::vector<uint8_t> row = rand_row(rng, t);
+            for (int s = 0; s < NB * 8; ++s, ++subs) {
+                FpSub o{};
+                bad += fp_dec_sub(t, row.data(), s, &o) != 0;
+                float deq[256];
+                gguf_trunk::dequant_block(deq, row.data() + (s >> 3) * bb, t);
+                const float xs = (float)(1 + rng() % 1000) * 0.001f;
+                int sum = 0, xsum = 0;
+                double ref = 0, mag = 0;
+                for (int i = 0; i < 32; ++i) {
+                    const int xq = (int)(rng() % 255u) - 127;
+                    sum += o.q[i] * xq;
+                    xsum += xq;
+                    const double p = (double)deq[32 * (s & 7) + i] * xq * xs;
+                    ref += p;
+                    mag += std::fabs(p);
+                }
+                const float acc = std::fma((float)sum, o.dw * xs, 0.0f);
+                const float right = std::fma((float)xsum, -(o.mw * xs), acc), wrong = std::fma((float)xsum, o.mw * xs, acc);
+                const double tol = 1e-6 * (std::fabs((double)o.dw * xs * sum) + std::fabs((double)o.mw * xs * xsum) + mag);
+                bad += !(std::fabs(right - ref) <= tol);
+                wrong_ok += std::fabs(wrong - ref) <= tol;
+            }
+        }
+        if (bad) std::printf("type %u: %ld chains off the dequant\n", t, bad);
+        CHECK(bad == 0);
+        CHECK(wrong_ok < subs / 2);  // the sign is observable on this data
     }
 }
 
@@ -154,6 +202,7 @@ static void test_unknown_type_is_refused() {
         CHECK(fp_dec_sub(t, row.data(), 0, &o) == -1);
         CHECK(std::memcmp(&o, &keep, sizeof o) == 0);
         CHECK(!fp_type_known(t) && !fp_type_float(t) && fp_sub_len(t) == 0);
+        CHECK(fp_dec_blk(t, row.data(), 0, &o) == -1 && std::memcmp(&o, &keep, sizeof o) == 0);
     }
     for (uint32_t t : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
         std::memcpy(&o, &keep, sizeof o);
@@ -169,6 +218,8 @@ static void test_unknown_type_is_refused() {
         CHECK(fp_type_known(t) == (dec || flt));
         CHECK(fp_type_float(t) == flt);
         CHECK((fp_sub_len(t) > 0) == dec);
+        CHECK((fp_blk_bytes(t) > 0) == dec && (fp_blk_subs(t) > 0) == dec);
+        if (dec) CHECK(fp_blk_bytes(t) == (int)ggml_type_size(t) && fp_blk_subs(t) * fp_sub_len(t) == (int)ggml_blck_size(t));
         if (!dec) { std::memcpy(&o, &keep, sizeof o); CHECK(fp_dec_sub(t, row.data(), 0, &o) == -1); }
     }
     CHECK(fp_sub_len(GGML_TYPE_Q6_K) == 16 && fp_sub_len(GGML_TYPE_Q8_0) == 32 && fp_sub_len(GGML_TYPE_IQ3_XXS) == 32);
@@ -179,6 +230,7 @@ int main() {
     test_each_type_matches_dequant_block();
     test_iq3_codes_equal_iq3_unpack();
     test_integer_ranges();
+    test_min_term_is_subtracted();
     test_unknown_type_is_refused();
     if (g_fail) { std::printf("%d failures\n", g_fail); return 1; }
     std::printf("fp_dec OK\n");
