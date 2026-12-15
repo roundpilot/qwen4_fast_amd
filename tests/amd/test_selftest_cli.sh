@@ -18,10 +18,11 @@ bad() {
 n=$((n + 1))
 out=$("$exe" --list); rc=$?
 [ "$rc" -eq 0 ] || fail "--list exited $rc"
-[ "$out" = "r0 r1 r1b r1m r2 r3a r3b r4 r5 r5n r11 r11c r12 dot2 cgemm coissue handoff ntload phase iu4ord hwid paging" ] ||
+[ "$out" = "r0 r1 r1b r1m r2 r3a r3b r4 r5 r5n r11 r11c r12 dot2 cgemm primeq handoff ntload phase iu4ord hwid paging" ] ||
   fail "--list printed: $out"
 
 bad unknown_check "unknown check" --check r99
+bad coissue_gone  "unknown check" --check coissue
 
 n=$((n + 1))
 out=$("$exe" --check r0 2>/dev/null); rc=$?
@@ -70,7 +71,7 @@ stubs=(
 
   cgemm
 
-  coissue
+  primeq
 
   handoff
 
@@ -84,7 +85,7 @@ stubs=(
 
   paging
 )
-for name in r1m r12 dot2 cgemm coissue handoff ntload phase iu4ord hwid paging; do
+for name in r1m r12 dot2 cgemm primeq handoff ntload phase iu4ord hwid paging; do
   case " ${stubs[*]} " in *" $name "*) want="not built" ;; *) want="refused" ;; esac
   n=$((n + 1))
   out=$("$exe" --check "r0,$name" --allow-overcommit 2>/dev/null); rc=$?
@@ -110,11 +111,13 @@ assert len(d) == 1 and d[0]["check"] == "paging" and d[0]["pass"] is False, d
 assert d[0]["note"] == "needs --allow-overcommit" and d[0]["metrics"] == {}, d
 ' || fail "--check paging lines: $out"
 
-# the new options accept their bounds
-n=$((n + 1))
-out=$("$exe" --check r0,r1m --table-mib 64 --table some.gguf --paging-from-mib 1024 --paging-to-mib 1025 --allow-overcommit 2>&1); rc=$?
-[ "$rc" -eq 1 ] || fail "new options at their bounds exited $rc: $out"
-[ "$(printf '%s\n' "$out" | wc -l)" -eq 2 ] || fail "new options at their bounds printed: $out"
+# the new options accept their bounds; --table and --table-mib are alternatives
+for opts in "--table-mib 64 --hold-mib 0" "--table some.gguf --hold-mib 65536"; do
+  n=$((n + 1))
+  out=$("$exe" --check r0,r1m $opts --paging-from-mib 1024 --paging-to-mib 1025 --allow-overcommit 2>&1); rc=$?
+  [ "$rc" -eq 1 ] || fail "new options at their bounds ($opts) exited $rc: $out"
+  [ "$(printf '%s\n' "$out" | wc -l)" -eq 2 ] || fail "new options at their bounds ($opts) printed: $out"
+done
 
 for v in '' abc 0 1 63 4294967297 ' 64' +64 64m; do
   bad "--table-mib '$v'" "--table-mib expects an integer of at least 64" --check r1m --table-mib "$v"
@@ -128,6 +131,11 @@ bad paging_from_eq_to  "--paging-from-mib must be below --paging-to-mib" --check
 bad paging_from_gt_to  "--paging-from-mib must be below --paging-to-mib" --check paging --paging-from-mib 30000
 bad paging_to_eq_from  "--paging-from-mib must be below --paging-to-mib" --check paging --paging-to-mib 19456
 bad table_empty        "--table expects a file path" --check r1m --table ''
+bad table_and_mib      "use --table or --table-mib, not both" --check r1m --table a --table-mib 64
+bad table_mib_and_file "use --table or --table-mib, not both" --check r1m --table-mib 64 --table a
+for v in '' abc -1 65537 4294967297 ' 5' +5 5m; do
+  bad "--hold-mib '$v'" "--hold-mib expects an integer from 0 to 65536" --check r1m --hold-mib "$v"
+done
 
 for v in '' abc 0 1441 4294967297 ' 5' +5 5m; do
   bad "--minutes '$v'" "--minutes expects an integer from 1 to 1440" --check r1b --minutes "$v"
@@ -140,6 +148,7 @@ bad workgroups_no_value "usage:" --check r1b --workgroups
 bad check_no_value      "usage:" --check
 bad table_no_value      "usage:" --check r1m --table
 bad table_mib_no_value  "usage:" --check r1m --table-mib
+bad hold_mib_no_value   "usage:" --check r1m --hold-mib
 bad paging_from_no_value "usage:" --check paging --paging-from-mib
 bad paging_to_no_value  "usage:" --check paging --paging-to-mib
 
