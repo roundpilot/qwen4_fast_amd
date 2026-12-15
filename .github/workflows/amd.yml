@@ -223,7 +223,6 @@ jobs:
 
   hip-windows:
     runs-on: windows-2022
-    continue-on-error: true
     env:
       # TheRock ROCm 7.10.0 gfx110X dgpu tarball from AMD, hash recorded 2026-12-14
       ROCM_URL: https://repo.amd.com/rocm/tarball/therock-dist-windows-gfx110X-dgpu-7.10.0.tar.gz
@@ -274,14 +273,12 @@ jobs:
           Get-ChildItem $out -File -Exclude SHA256SUMS.txt | Get-FileHash -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content "$out\SHA256SUMS.txt"
 
-      - name: Argument errors exit cleanly
-        continue-on-error: true
+      # No GPU driver on the runner, so the exes can't start; check imports instead
+      - name: Imports resolve in the artifact or System32
         shell: cmd
         run: |
-          build\amd\qwen4_fast_amd.exe --model nonexistent.gguf 2> err.txt
-          echo exit status %errorlevel%
-          type err.txt
-          dir build\amd
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          powershell -NoProfile -Command "$bad = 0; foreach ($f in Get-ChildItem build\amd -File | Where-Object { $_.Extension -in '.exe','.dll' }) { foreach ($d in (dumpbin /dependents $f.FullName | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() })) { if ($d -match '^(api-ms-|ext-ms-)') { continue }; if (-not (Test-Path (Join-Path 'build\amd' $d)) -and -not (Test-Path (Join-Path $env:SystemRoot\System32 $d))) { Write-Host ('missing ' + $f.Name + ' -> ' + $d); $bad = 1 } } }; exit $bad"
 
       - name: Upload executables
         uses: actions/upload-artifact@v4
