@@ -65,7 +65,6 @@ for x in d[1:]:
 stubs=(
 
 
-  dot2
 
   cgemm
 

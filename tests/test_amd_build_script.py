@@ -29,12 +29,25 @@ class BuildScriptTest(unittest.TestCase):
     def test_windows_job_uses_script(self):
         job = WORKFLOW.read_text(encoding="utf-8").split("\n  hip-windows:")[1]
         self.assertIn("scripts\\amd\\build_home.ps1 -HipPath", job)
-        self.assertNotIn("clang++", job)
+        # the build goes through the script; the one clang call is the device-only object for probes.json, with the same flags
+        steps = job.split("\n      - ")
+        self.assertEqual([st.splitlines()[0] for st in steps if "clang++" in st], ["name: Probe report from the Windows build"])
+        cc = [l for l in job.splitlines() if "--cuda-device-only" in l]
+        self.assertEqual(len(cc), 1)
+        core = set(FLAGS.split()) | {"-std=c++17", "-Werror=ignored-attributes"}
+        self.assertTrue(core <= set(cc[0].split()), core - set(cc[0].split()))
         self.assertIn("test_gguf_trunk.exe", job)
         self.assertIn("-BuildNote", job)
         self.assertIn("pwsh -NoProfile -File scripts\\amd\\check_imports.ps1", job)
         self.assertNotIn("powershell -", job)
         self.assertEqual(job.count("LASTEXITCODE"), 4)
+
+    def test_probes_copied_before_hashing(self):
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertLess(text.index('"$out\\probes.json"'), text.index("SHA256SUMS.txt"))
+        job = WORKFLOW.read_text(encoding="utf-8").split("\n  hip-windows:")[1]
+        self.assertIn("-Probes probes\\probes.json", job)
+        self.assertLess(job.index("name: Probe report from the Windows build"), job.index("name: Build executables"))
 
     def test_hashes_recursive_and_script_hardened(self):
         text = SCRIPT.read_text(encoding="utf-8")

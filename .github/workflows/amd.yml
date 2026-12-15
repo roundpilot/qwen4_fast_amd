@@ -166,6 +166,21 @@ jobs:
               exit !(inv && pub && !early && stage && !plain)
             }' tape_step.s
 
+      - name: Probe report from the whole selftest disassembly
+        run: |
+          set -euo pipefail
+          export PATH="/opt/rocm/bin:/opt/rocm/llvm/bin:${PATH}"
+          llvm-objdump -d -C --no-show-raw-insn --mcpu=gfx1100 selftest_amd.co > selftest_amd.s
+          python3 -m tools.amd.probe_report selftest_amd.s --source linux --out probes.json
+          cat probes.json
+
+      - name: Upload probe report
+        uses: actions/upload-artifact@v4
+        with:
+          name: probes
+          path: probes.json
+          if-no-files-found: error
+
       - name: Upload spill report
         if: always()
         uses: actions/upload-artifact@v4
@@ -249,6 +264,7 @@ jobs:
           path: spills.md
 
   hip-windows:
+    needs: hip-selftest
     runs-on: windows-2022
     env:
       # TheRock ROCm 7.10.0 gfx110X dgpu tarball from AMD, hash recorded 2026-12-14
@@ -271,11 +287,30 @@ jobs:
           Remove-Item rocm.tar.gz
           Get-ChildItem $env:HIP_PATH | Select-Object -ExpandProperty Name
 
+      - name: Get the Linux probe report
+        uses: actions/download-artifact@v4
+        with:
+          name: probes
+          path: probes
+
+      # Overwrites it with the Windows compiler's own facts when the SDK ships llvm-objdump beside its clang
+      - name: Probe report from the Windows build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set "CLDIR="
+          if exist "%HIP_PATH%\lib\llvm\bin\clang++.exe" (set "CLDIR=%HIP_PATH%\lib\llvm\bin") else if exist "%HIP_PATH%\bin\clang++.exe" (set "CLDIR=%HIP_PATH%\bin")
+          if not exist "%CLDIR%\llvm-objdump.exe" (echo No llvm-objdump.exe beside the SDK clang: probes.json stays the Linux one & exit /b 0)
+          "%CLDIR%\clang++.exe" -x hip -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100 -fhip-fp32-correctly-rounded-divide-sqrt -std=c++17 -Icsrc "-I%HIP_PATH%\include" -Werror=ignored-attributes --cuda-device-only --no-gpu-bundle-output -c csrc\amd\selftest_amd.cpp -o selftest_amd.co || exit /b 1
+          "%CLDIR%\llvm-objdump.exe" -d -C --no-show-raw-insn --mcpu=gfx1100 selftest_amd.co > selftest_amd.s || exit /b 1
+          python -m tools.amd.probe_report selftest_amd.s --source windows --out probes\probes.json || exit /b 1
+          type probes\probes.json
+
       - name: Build executables
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          pwsh -NoProfile -Command "& scripts\amd\build_home.ps1 -HipPath $env:HIP_PATH -BuildNote ('rocm: therock 7.10.0 gfx110X dgpu, ' + (Split-Path $env:ROCM_URL -Leaf) + ', sha256 ' + $env:ROCM_SHA256); exit $LASTEXITCODE"
+          pwsh -NoProfile -Command "& scripts\amd\build_home.ps1 -HipPath $env:HIP_PATH -BuildNote ('rocm: therock 7.10.0 gfx110X dgpu, ' + (Split-Path $env:ROCM_URL -Leaf) + ', sha256 ' + $env:ROCM_SHA256) -Probes probes\probes.json; exit $LASTEXITCODE"
 
       - name: Run test_gguf_trunk self-test
         shell: pwsh

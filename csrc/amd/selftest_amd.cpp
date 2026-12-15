@@ -33,6 +33,7 @@
 #include <unistd.h>
 #endif
 
+#define Q4AMD_WITH_IQ3_TABLES
 #include "amd/arith_host.hpp"
 #include "amd/compat_int.hpp"
 #include "amd/defaults_amd.hpp"
