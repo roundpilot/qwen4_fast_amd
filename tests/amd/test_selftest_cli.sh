@@ -73,7 +73,6 @@ stubs=(
 
   primeq
 
-  handoff
 
   ntload
 
