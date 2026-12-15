@@ -759,6 +759,7 @@ struct Qwen4IQEngine {
     q4amd::TraceWriter* amd_trace = nullptr;
     std::string amd_trace_dir, amd_snap_save;
     bool amd_trace_u = false, amd_debug = false, amd_layers_armed = false, amd_snap_done = false;
+    bool amd_snap_df = true;  // a snapshot must hold a complete drafter window; main clears it for --mode nospec
     int amd_layers_step = -1, amd_snap_at = -1, amd_step = 0, amd_snap_dcl = 0;
     uint32_t* d_u_hist = nullptr;              // [40, 256] expert hits of this round's verify
     std::vector<uint16_t> amd_layers_h;        // [41, B, 8192] BF16 d_hyper copies of the armed step
@@ -872,9 +873,9 @@ struct Qwen4IQEngine {
         amd_step++;
     }
 
-    // --snap-save: the first step at or past --snap-at with a complete drafter window (no prefill chunk but the last) writes every section.
+    // --snap-save: the first step at or past --snap-at writes every section; with amd_snap_df its drafter window must be complete (no prefill chunk but the last).
     void amd_after_step(bool df_window = true) {
-        if (amd_snap_save.empty() || amd_snap_done || cur_pos < amd_snap_at || (has_dflash && (!df_window || df_ctx_len != cur_pos))) return;
+        if (amd_snap_save.empty() || amd_snap_done || cur_pos < amd_snap_at || (has_dflash && amd_snap_df && (!df_window || df_ctx_len != cur_pos))) return;
         amd_snap_done = true;
         std::vector<std::vector<uint8_t>> data;
         std::vector<q4amd::SnapSection> secs;
@@ -4702,6 +4703,7 @@ int main(int argc, char** argv) {
     }
     q4amd::TraceWriter trace;
     std::string amd_err;
+    const bool snap_df = !dflash_path.empty() && mode != "nospec";  // only DFlash2 modes resume the drafter, so save and load hold its window then
     if (!snap_load.empty()) {
         q4amd::SnapHeader hdr;
         std::vector<q4amd::SnapEntry> ents;
@@ -4714,9 +4716,8 @@ int main(int argc, char** argv) {
                     hdr.kv_mode, (unsigned long long)hdr.max_seq, kv_mode, max_seq);
             return 1;
         }
-        // DFlash2 modes resume the drafter, so its context must reach cur_pos
         const auto dce = std::find_if(ents.begin(), ents.end(), [](const q4amd::SnapEntry& e) { return std::strcmp(e.name, "df_ctx_len") == 0 && e.nbytes == 4; });
-        if (!dflash_path.empty() && mode != "nospec" && dce != ents.end()) {
+        if (snap_df && dce != ents.end()) {
             FILE* f = std::fopen(snap_load.c_str(), "rb");
             int32_t dcl = -1;
             const bool got = f && q4amd::snapshot_read_section(f, *dce, &dcl, amd_err);
@@ -4782,6 +4783,7 @@ int main(int argc, char** argv) {
     eng.amd_layers_step = layers_step;
     eng.amd_snap_save = snap_save;
     eng.amd_snap_at = snap_at;
+    eng.amd_snap_df = snap_df;
     eng.amd_debug = debug;
 #endif
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io, ple_cache_rows, ple_prefetch);
