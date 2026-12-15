@@ -76,7 +76,7 @@ jobs:
           python3 - <<'PY'
           import json, math
           last = [json.loads(l) for l in open("out/steps.jsonl")][-1]
-          c = last["conf"]
+          c = last["dbg"]
           assert math.isnan(c[0]) and c[1] == math.inf and c[2] == -math.inf, c
           PY
 

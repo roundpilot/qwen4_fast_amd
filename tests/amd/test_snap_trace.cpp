@@ -43,8 +43,9 @@ static void write_trace(const std::string& dir, std::string& err) {
     t.str("u_path", "non_fused");
     t.end(2, 2.0);
     const float nf[3] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
-    t.begin("draft", 26, 3);
-    t.floats("conf", nf, 3);
+    t.begin("nospec", 26, 0);
+    t.ids("in_ids", nullptr, 0);
+    t.floats("dbg", nf, 3);
     t.end(0, 1.0);
 }
 
@@ -101,7 +102,7 @@ int main(int argc, char** argv) {
         exp += "]], \"hash\": {\"gdn_state\": \"0123456789abcdef\", \"kv_rows\": \"0000000000000001\"}, \"accepted\": 1, \"ms\": 5.31}\n";
         exp += "{\"step\": 1, \"kind\": \"draft\", \"pos\": 25, \"n\": 2, \"in_ids\": [5, 6], \"conf\": [0.5, 0.25], \"hash\": {}, \"accepted\": 0, \"ms\": 1.5}\n";
         exp += "{\"step\": 2, \"kind\": \"verify\", \"pos\": 25, \"n\": 0, \"in_ids\": [], \"u\": [7, 8, 9], \"u_path\": \"non_fused\", \"hash\": {}, \"accepted\": 2, \"ms\": 2}\n";
-        exp += "{\"step\": 3, \"kind\": \"draft\", \"pos\": 26, \"n\": 3, \"conf\": [NaN, Infinity, -Infinity], \"hash\": {}, \"accepted\": 0, \"ms\": 1}\n";
+        exp += "{\"step\": 3, \"kind\": \"nospec\", \"pos\": 26, \"n\": 0, \"in_ids\": [], \"dbg\": [NaN, Infinity, -Infinity], \"hash\": {}, \"accepted\": 0, \"ms\": 1}\n";
         CHECK(slurp(dir + "/steps.jsonl") == exp, "trace text exact");
     }
     {
