@@ -56,6 +56,13 @@ check ple_no_value    line 'ERROR: --ple-gguf needs a path' --model "$tmp/m" --p
 check trace_u_alone   line 'ERROR: --trace-u and --trace-layers-step need --trace' --trace-u
 check layers_alone    line 'ERROR: --trace-u and --trace-layers-step need --trace' --trace-layers-step 0
 check router_needs_u  line 'ERROR: --trace-router needs --trace-u' --trace "$tmp" --trace-router
+check tree_ex_no_u    line 'ERROR: --trace-tree-experts needs --trace-tree, --trace and --trace-u' \
+  --trace-tree "$tmp" --trace "$tmp" --trace-tree-experts
+check tree_ex_no_tree line 'ERROR: --trace-tree-experts needs --trace-tree, --trace and --trace-u' \
+  --trace "$tmp" --trace-u --trace-tree-experts
+check idx_elide       line 'ERROR: --dump-idx cannot be used with --pf-elide-last' --pf-elide-last --dump-idx "$tmp"
+check idx_at_text     line 'ERROR: --dump-idx-at expects comma-separated non-negative integers' --dump-idx-at 65536,x
+check idx_at_trailing line 'ERROR: --dump-idx-at expects comma-separated non-negative integers' --dump-idx-at 65536,
 check elide_profile   line 'ERROR: --pf-elide-last cannot be used with --dump-expert-profile' --pf-elide-last --dump-expert-profile "$tmp/p"
 check elide_logits    line 'ERROR: --pf-elide-last cannot be used with --dump-logits' --pf-elide-last --dump-logits "$tmp/l"
 check elide_layers    line 'ERROR: --pf-elide-last cannot be used with --trace-layers-step' --pf-elide-last --trace "$tmp" --trace-layers-step 0
@@ -88,10 +95,17 @@ echo keep > "$tmp/tt/tree.jsonl"
 check tree_kept       line 'ERROR: file not found: /nonexistent' --trace-tree "$tmp/tt" --model /nonexistent
 [ "$(cat "$tmp/tt/tree.jsonl")" = keep ] || { echo "FAIL tree_kept: tree.jsonl was truncated"; fail=1; }
 
+# the dump directory is checked after the model files and before steps.jsonl is opened
+mkdir "$tmp/ti"
+echo keep > "$tmp/ti/steps.jsonl"
+check idx_dir         line 'ERROR: not a directory: /proc/nonexistent/x' \
+  --dump-idx /proc/nonexistent/x --trace "$tmp/ti" --model "$tmp/m" --ple-gguf "$tmp/m"
+[ "$(cat "$tmp/ti/steps.jsonl")" = keep ] || { echo "FAIL idx_dir: steps.jsonl was truncated"; fail=1; }
+
 # --caps exits 0, so it is checked outside check()
 "$exe" --caps > "$tmp/caps" 2> "$err"
 rc=$?
-if [ "$rc" -ne 0 ] || ! printf 'AMD_CAPS trace-tree trace-router pf-elide-last pf-head\n' | cmp -s - "$tmp/caps"; then
+if [ "$rc" -ne 0 ] || ! printf 'AMD_CAPS trace-tree trace-router pf-elide-last pf-head tree-experts dump-idx\n' | cmp -s - "$tmp/caps"; then
   echo "FAIL caps: exit status $rc, stdout:"; cat "$tmp/caps" "$err"; fail=1
 else
   echo "ok   caps"
