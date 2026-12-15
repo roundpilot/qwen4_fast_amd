@@ -160,7 +160,13 @@ static_assert(offsetof(HybridMoEDoorbell, out_f32) % 16 == 0, "out_f32 16B align
 static inline bool cpu_supports_avx2_fma() {
 #if defined(__x86_64__) || defined(_M_X64)
 #if defined(__GNUC__) || defined(__clang__)
+#ifdef Q4_AMD_HIP
+#ifndef __HIP_DEVICE_COMPILE__
+    __builtin_cpu_init();  // host pass only: the gfx1100 device pass rejects this builtin
+#endif
+#else
     __builtin_cpu_init();
+#endif
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #elif defined(_MSC_VER)
     int info[4] = {0, 0, 0, 0};

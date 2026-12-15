@@ -26,6 +26,23 @@ jobs:
       - name: Compile-check Python tools
         run: python -m py_compile tools/*.py tools/amd/*.py
 
+      - name: Syntax-check build_home.ps1
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "scripts/amd/build_home.ps1").Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            foreach ($e in $errors) {
+              Write-Error "build_home.ps1 parse error at line $($e.Extent.StartLineNumber): $($e.Message)"
+            }
+            exit 1
+          }
+
       - name: Python unit tests
         run: python -m unittest discover -s tests -v
 
@@ -85,6 +102,59 @@ jobs:
           path: test_gguf_trunk.exe
           if-no-files-found: error
 
+  hip-selftest:
+    runs-on: ubuntu-24.04
+    container:
+      # rocm/dev-ubuntu-24.04:7.1.1, digest recorded 2026-12-14
+      image: rocm/dev-ubuntu-24.04:7.1.1@sha256:383859242afc0ab21b8823265eeba8b148a9b8d09a4274b39d81e715f4816666
+    defaults:
+      run:
+        shell: bash
+    env:
+      HIPFLAGS: -x hip -std=c++17 -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100 -Icsrc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build selftest_amd
+        run: |
+          set -euo pipefail
+          export PATH="/opt/rocm/bin:/opt/rocm/llvm/bin:${PATH}"
+          hipcc --version
+          hipcc ${HIPFLAGS} csrc/amd/selftest_amd.cpp -o selftest_amd
+
+      - name: Spill report for the selftest kernels
+        run: |
+          set -euo pipefail
+          export PATH="/opt/rocm/bin:/opt/rocm/llvm/bin:${PATH}"
+          command -v python3 >/dev/null || { apt-get update && apt-get install -y --no-install-recommends python3; }
+          hipcc ${HIPFLAGS} --cuda-device-only --no-gpu-bundle-output -c csrc/amd/selftest_amd.cpp -o selftest_amd.co
+          llvm-readelf --notes selftest_amd.co > notes.txt
+          python3 -m tools.amd.spill_check notes.txt --report spills_selftest.md
+
+      - name: Disassemble k_amd_tape_step and check its hand-off instructions
+        run: |
+          set -euo pipefail
+          export PATH="/opt/rocm/bin:/opt/rocm/llvm/bin:${PATH}"
+          llvm-objdump -d -C --no-show-raw-insn --mcpu=gfx1100 selftest_amd.co | awk '/<k_amd_tape_step/,/^$/' > tape_step.s
+          cat tape_step.s
+          # glc poll and stage loads, L1 then L0 invalidate on acquire, store-count wait before publish
+          for p in 'global_load_b32 .* glc' buffer_gl1_inv buffer_gl0_inv 's_waitcnt_vscnt null, 0x0' global_atomic_add_u32; do
+            grep -Eq "$p" tape_step.s || { echo "missing in k_amd_tape_step: $p"; exit 1; }
+          done
+
+      - name: Upload spill report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spills-selftest
+          path: |
+            spills_selftest.md
+            tape_step.s
+          if-no-files-found: ignore
+
+      - name: Selftest CLI test (no GPU)
+        run: bash tests/amd/test_selftest_cli.sh ./selftest_amd
+
   nvcc:
     runs-on: ubuntu-24.04
     container:
@@ -102,3 +172,122 @@ jobs:
             -gencode arch=compute_90,code=sm_90 \
             -gencode arch=compute_120,code=sm_120 \
             csrc/engine_iq.cu -lcublas -o /dev/null
+
+  hip-linux:
+    runs-on: ubuntu-24.04
+    container:
+      # rocm/dev-ubuntu-24.04:7.1.1, pinned by digest
+      image: rocm/dev-ubuntu-24.04:7.1.1@sha256:383859242afc0ab21b8823265eeba8b148a9b8d09a4274b39d81e715f4816666
+    env:
+      HIP_FLAGS: -x hip -std=c++17 -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100 -Icsrc -Werror=ignored-attributes
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add ROCm to PATH
+        run: |
+          echo /opt/rocm/bin >> "$GITHUB_PATH"
+          echo /opt/rocm/lib/llvm/bin >> "$GITHUB_PATH"
+
+      - name: Compile reference kernels for gfx1100
+        run: hipcc $HIP_FLAGS -c csrc/amd/ref_kernels_tu.cu -o ref_kernels_tu.o
+
+      - name: Install rocBLAS
+        run: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends rocblas-dev
+
+      - name: Build qwen4_fast_amd for gfx1100
+        run: hipcc $HIP_FLAGS csrc/engine_iq.cu -x none -lrocblas -o qwen4_fast_amd
+
+      - name: Argument errors exit cleanly
+        shell: bash
+        run: |
+          set +e
+          ./qwen4_fast_amd --model /nonexistent.gguf 2> err.txt
+          rc=$?
+          set -e
+          cat err.txt
+          [ "$rc" -eq 1 ] || { echo "exit status $rc, want 1"; exit 1; }
+          grep -qxF 'ERROR: file not found: /nonexistent.gguf' err.txt
+
+      - name: Spill report
+        run: |
+          hipcc $HIP_FLAGS --cuda-device-only --no-gpu-bundle-output -c csrc/engine_iq.cu -o engine_iq.co
+          llvm-readelf --notes engine_iq.co > notes.txt
+          python3 -m tools.amd.spill_check notes.txt --report spills.md
+
+      - name: Upload spill report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spills-gfx1100
+          path: spills.md
+
+  hip-windows:
+    runs-on: windows-2022
+    env:
+      # TheRock ROCm 7.10.0 gfx110X dgpu tarball from AMD, hash recorded 2026-12-14
+      ROCM_URL: https://repo.amd.com/rocm/tarball/therock-dist-windows-gfx110X-dgpu-7.10.0.tar.gz
+      ROCM_SHA256: 018068a3c00e21c05836cb88f7befec7fa90f2677eec70eca9b6988911e27160
+      HIP_PATH: C:\opt\rocm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ROCm
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 3 -o rocm.tar.gz $env:ROCM_URL
+          $h = (Get-FileHash rocm.tar.gz -Algorithm SHA256).Hash.ToLower()
+          if ($h -ne $env:ROCM_SHA256) { Write-Error "ROCm tarball hash $h"; exit 1 }
+          New-Item -ItemType Directory -Force $env:HIP_PATH | Out-Null
+          tar -xzf rocm.tar.gz -C $env:HIP_PATH
+          Remove-Item rocm.tar.gz
+          Get-ChildItem $env:HIP_PATH | Select-Object -ExpandProperty Name
+
+      - name: Build executables
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          set "CLANG=%HIP_PATH%\lib\llvm\bin\clang++.exe"
+          if not exist "%CLANG%" set "CLANG=%HIP_PATH%\bin\clang++.exe"
+          mkdir build\amd
+          set "HIPF=-x hip -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100 -std=c++17 -Icsrc -I%HIP_PATH%\include -Werror=ignored-attributes"
+          set "LIBS=-x none -L%HIP_PATH%\lib -lamdhip64"
+          "%CLANG%" %HIPF% csrc\engine_iq.cu %LIBS% -lrocblas -o build\amd\qwen4_fast_amd.exe || exit /b 1
+          "%CLANG%" %HIPF% csrc\amd\selftest_amd.cpp %LIBS% -o build\amd\selftest_amd.exe || exit /b 1
+          "%CLANG%" -std=c++17 -O2 -Icsrc tests\test_gguf_trunk.cpp -o build\amd\test_gguf_trunk.exe || exit /b 1
+
+      - name: Collect DLLs, hashes and build info
+        shell: pwsh
+        run: |
+          $out = 'build\amd'
+          foreach ($pat in 'amdhip64_7.dll', 'amd_comgr*.dll', 'rocblas.dll', 'libhipblaslt.dll') {
+            $f = Get-ChildItem "$env:HIP_PATH\bin" -Filter $pat | Select-Object -First 1
+            if (-not $f) { Write-Error "Missing $pat"; exit 1 }
+            Copy-Item $f.FullName $out
+          }
+          $lib = "$env:HIP_PATH\bin\rocblas\library"
+          if (-not (Test-Path $lib)) { Write-Error "Missing $lib"; exit 1 }
+          New-Item -ItemType Directory -Force "$out\rocblas\library" | Out-Null
+          Get-ChildItem $lib -File | Where-Object { $_.Name -notmatch 'gfx' -or $_.Name -match 'gfx1100' } |
+            Copy-Item -Destination "$out\rocblas\library"
+          $blt = "$env:HIP_PATH\bin\hipblaslt\library"
+          if (-not (Test-Path $blt)) { Write-Error "Missing $blt"; exit 1 }
+          New-Item -ItemType Directory -Force "$out\hipblaslt\library" | Out-Null
+          Get-ChildItem $blt -File | Where-Object { $_.Name -notmatch 'gfx' -or $_.Name -match 'gfx1100' } |
+            Copy-Item -Destination "$out\hipblaslt\library"
+          "commit: $env:GITHUB_SHA`nrocm: therock 7.10.0 gfx110X dgpu, sha256 $env:ROCM_SHA256" | Set-Content "$out\BUILD_INFO.txt"
+          Get-ChildItem $out -File -Exclude SHA256SUMS.txt | Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content "$out\SHA256SUMS.txt"
+
+      # No GPU driver on the runner, so the exes can't start; check imports instead
+      - name: Imports resolve in the artifact or System32
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          powershell -NoProfile -File scripts\amd\check_imports.ps1 build\amd
+
+      - name: Upload executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwen4-fast-amd-windows-x64
+          path: build/amd
+          if-no-files-found: error

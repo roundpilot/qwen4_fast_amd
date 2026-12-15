@@ -10,8 +10,13 @@
 
 namespace q4amd {
 
+#if Q4AMD_DEV  // std::memcpy may name only the host memcpy in device code
+Q4AMD_FN uint32_t f32_bits_(float f) { return __builtin_bit_cast(uint32_t, f); }
+Q4AMD_FN float bits_f32_(uint32_t u) { return __builtin_bit_cast(float, u); }
+#else
 Q4AMD_FN uint32_t f32_bits_(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 Q4AMD_FN float bits_f32_(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
+#endif
 
 Q4AMD_FN float bf16_to_f32(uint16_t h) { return bits_f32_((uint32_t)h << 16); }
 
@@ -69,8 +74,16 @@ Q4AMD_FN void mma_s8_emul_(L* lanes) {
 Q4AMD_FN void mma_m16n8k32_s8_emul(MmaK32Lane lanes[32]) { mma_s8_emul_<8>(lanes); }
 Q4AMD_FN void mma_m16n8k16_s8_emul(MmaK16Lane lanes[32]) { mma_s8_emul_<4>(lanes); }
 
-// One rounded multiply, then one rounded add; the volatile product stops FMA contraction on every compiler.
-Q4AMD_FN float mul_then_add_(float acc, float a, float b) { volatile float p = a * b; return acc + p; }
+// One rounded multiply, then one rounded add; the volatile product (host) or empty asm (device) stops FMA contraction.
+Q4AMD_FN float mul_then_add_(float acc, float a, float b) {
+#if Q4AMD_DEV
+    float p = a * b;
+    __asm__("" : "+v"(p));
+#else
+    volatile float p = a * b;
+#endif
+    return acc + p;
+}
 
 // Same D map; A half (r,k) lane 4*(r&7)+((k>>1)&3) reg (r>>3)+2*(k>>3), B half (k,c) lane 4*c+((k>>1)&3) reg k>>3, odd k high.
 template <bool BF, class L>
@@ -91,6 +104,26 @@ Q4AMD_FN void mma_k16_f32_emul_(L* lanes) {
 
 Q4AMD_FN void mma_m16n8k16_f16_emul(MmaK16F16Lane lanes[32]) { mma_k16_f32_emul_<false>(lanes); }
 Q4AMD_FN void mma_m16n8k16_bf16_emul(MmaK16Bf16Lane lanes[32]) { mma_k16_f32_emul_<true>(lanes); }
+
+// One k-word of the tile: s8 is one dp4a; f16/bf16 is the low half (even k), then the high half.
+template <bool BF> Q4AMD_FN int mma_step_(int acc, uint32_t a, uint32_t b) { return dp4a_ss((int)a, (int)b, acc); }
+template <bool BF> Q4AMD_FN float mma_step_(float acc, uint32_t a, uint32_t b) {
+    for (int sh = 0; sh < 32; sh += 16) {
+        const uint16_t ha = (uint16_t)(a >> sh), hb = (uint16_t)(b >> sh);
+        acc = mul_then_add_(acc, BF ? bf16_to_f32(ha) : f16_to_f32(ha), BF ? bf16_to_f32(hb) : f16_to_f32(hb));
+    }
+    return acc;
+}
+
+// Lane l of the emul above (device mma); fa(reg, lane), fb(reg, lane) read another lane's fragment register (a shuffle on device).
+template <int KW, bool BF, class T, class FA, class FB>
+Q4AMD_FN void mma_lane_(int l, T* d, FA fa, FB fb) {
+    for (int w = 0; w < KW; ++w) {
+        const int la = (l & ~3) | (w & 3), lb = 8 * (l & 3) + (w & 3);  // rows l/4 and l/4+8; columns 2*(l&3) and +1
+        const uint32_t a[2] = {fa(2 * (w >> 2), la), fa(1 + 2 * (w >> 2), la)}, b[2] = {fb(w >> 2, lb), fb(w >> 2, lb + 4)};
+        for (int i = 0; i < 4; ++i) d[i] = mma_step_<BF>(d[i], a[i >> 1], b[i & 1]);
+    }
+}
 
 Q4AMD_FN uint32_t ld_s8x4_(const int8_t* p) {
     return (uint32_t)(uint8_t)p[0] | ((uint32_t)(uint8_t)p[1] << 8) | ((uint32_t)(uint8_t)p[2] << 16) | ((uint32_t)(uint8_t)p[3] << 24);

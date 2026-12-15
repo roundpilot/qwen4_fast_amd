@@ -1,7 +1,11 @@
 #pragma once
 
+#ifdef Q4_AMD_HIP
+#include "amd/compat_hip.hpp"
+#else
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <charconv>

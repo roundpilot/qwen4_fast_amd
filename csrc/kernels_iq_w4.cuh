@@ -10,9 +10,13 @@
 //  5. GQA-8 FP16-TC Attention (BF16/INT8/INT4 KV -> 3.2x faster prefill QSA!) + 32-query QSA Indexer
 //  6. Zero-stack arbitrary-length GDN conv1d commit (acc_len = 1..64 for dynamic T=16/32/64 Hybrid!)
 
+#ifdef Q4_AMD_HIP
+#include "amd/compat_hip.hpp"
+#else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#endif
 #include <cstdint>
 #include <cmath>
 
@@ -1996,8 +2000,13 @@ __device__ __forceinline__ void qsa_i8x4_to_half2(uint32_t codes, half2& lo, hal
     const uint32_t p0 = __byte_perm(biased, 0x64646464u, 0x4140);
     const uint32_t p1 = __byte_perm(biased, 0x64646464u, 0x4342);
     const half2 bias = __float2half2_rn(1152.0f);
+#ifdef Q4_AMD_HIP
+    lo = __hsub2(__halves2half2(__ushort_as_half((uint16_t)p0), __ushort_as_half((uint16_t)(p0 >> 16))), bias);
+    hi = __hsub2(__halves2half2(__ushort_as_half((uint16_t)p1), __ushort_as_half((uint16_t)(p1 >> 16))), bias);
+#else
     lo = __hsub2(__half2_raw{(uint16_t)p0, (uint16_t)(p0 >> 16)}, bias);
     hi = __hsub2(__half2_raw{(uint16_t)p1, (uint16_t)(p1 >> 16)}, bias);
+#endif
 }
 
 template<int KV_MODE, bool PACKED_I8 = false>
@@ -2325,12 +2334,17 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
 ) {
+#ifdef Q4_AMD_HIP
+    const uint32_t a[4] = {a0, a1, a2, a3}, b[2] = {b0, b1};
+    q4amd::mma_dev_<8, true>(d0, d1, d2, d3, a, b);
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
+#endif
 }
 
 // High-occupancy 1-row-per-block BF16 MMV for small N (gdn.ba [64, 2048] -> 64 blocks on 82 SMs!)
@@ -3656,7 +3670,11 @@ __global__ void __launch_bounds__(128) k_pf_gdn_wy_prep_iq(
     float* __restrict__ G_last,               // [32, n_chunks]
     int C, int C_pad, int n_chunks
 ) {
+#ifdef Q4_AMD_HIP
+    __shared__ union {
+#else
     union {
+#endif
         struct { alignas(16) __nv_bfloat16 s_q[64][132]; alignas(16) __nv_bfloat16 s_k[64][132]; } qk;
         struct { alignas(16) float         s_A[64][66];  alignas(16) __nv_bfloat16 s_k2[64][132]; } ak;
         struct { alignas(16) float         s_A2[64][66]; alignas(16) float         s_T[64][66]; } inv;
@@ -3669,7 +3687,11 @@ __global__ void __launch_bounds__(128) k_pf_gdn_wy_prep_iq(
             alignas(16) float         s_T_keep[64][66];
         } schur;
         struct { alignas(16) __nv_bfloat16 s_x[64][132]; alignas(16) __nv_bfloat16 s_Tbf[64][68]; } mm;
+#ifdef Q4_AMD_HIP
+    } sm;
+#else
     } __shared__ sm;
+#endif
     __shared__ float s_beta[64];
     __shared__ float s_G[64];
 
@@ -3980,9 +4002,15 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
     __nv_bfloat16* __restrict__ core_out,
     int C, int C_pad, int n_chunks
 ) {
+#ifdef Q4_AMD_HIP
+    alignas(16) __shared__ __nv_bfloat16 s_S[2][16][132];
+    alignas(16) __shared__ __nv_bfloat16 s_Ut[2][16][66];
+    alignas(16) __shared__ __nv_bfloat16 s_Kt[128][66];
+#else
     __shared__ alignas(16) __nv_bfloat16 s_S[2][16][132];
     __shared__ alignas(16) __nv_bfloat16 s_Ut[2][16][66];
     __shared__ alignas(16) __nv_bfloat16 s_Kt[128][66];
+#endif
 
     const int vh = blockIdx.x, tid = threadIdx.x, wid = tid >> 5;
     const int vh_loc = wid >> 2, wid4 = wid & 3, lane = tid & 31, grp = lane >> 2, t4 = lane & 3;
