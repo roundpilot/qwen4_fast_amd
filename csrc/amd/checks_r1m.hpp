@@ -2,6 +2,7 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
 #include <thread>
 
 #ifdef _WIN32
@@ -206,12 +207,17 @@ static Res r1m(Ctx& x) {
     HIPCK(hipMemset(st, 0, sizeof(TapeState)));
     HIPCK(hipMemcpy(st + offsetof(TapeState, stage_total), total.data(), R1B_STAGES * 4, hipMemcpyHostToDevice));
     HIPCK(hipMemcpy(dtasks.p, tasks.data(), dtasks.n, hipMemcpyHostToDevice));
-    // The mapped flag gives fine-grained host memory, which the device reaches over PCIe at system scope.
-    HMem hmb(sizeof(Mailbox), hipHostMallocMapped);
-    Mailbox* const mb = static_cast<Mailbox*>(hmb.p);
+    // Coherent asked for explicitly: the running kernel polls host-written words, and a plain mapped allocation's coherence follows HIP_HOST_COHERENT.
+    std::optional<HMem> hmb;
+    try {
+        hmb.emplace(sizeof(Mailbox), hipHostMallocMapped | hipHostMallocCoherent);
+    } catch (const Fail&) {
+        throw Fail{"couldn't allocate coherent host memory"};
+    }
+    Mailbox* const mb = static_cast<Mailbox*>(hmb->p);
     std::memset(mb, 0, sizeof(Mailbox));
     void* dmb = nullptr;
-    HIPCK(hipHostGetDevicePointer(&dmb, hmb.p, 0));
+    HIPCK(hipHostGetDevicePointer(&dmb, hmb->p, 0));
 
     std::vector<double> gather_us;
     gather_us.reserve(1u << 20);  // no reallocation in the server loop for the first million requests
@@ -300,7 +306,7 @@ static Res r1m(Ctx& x) {
     r1m_tail(r.m, "late_us", late_us, true);
     r1m_tail(r.m, "gather_us", gather_us, false);
     r.m.i("page_faults", (long long)faults).i("launches", launches).str("table_kind", file.p ? "file" : "anon").f("table_mib", (double)tbytes / MIB)
-        .i("hold_mib", x.hold_mib).f("prefetch_s", prefetch_s);
+        .i("hold_mib", x.hold_mib).f("prefetch_s", prefetch_s).str("host_flags", "hipHostMallocMapped|hipHostMallocCoherent");
     if (!late_us.empty()) r.m.b("meets_100us", pct(late_us, 0.99) <= 100 && pct(late_us, 0.999) <= 120);
     r.m.i("occ", x.occ).i("workgroups", full).raw("workgroups_tested", "[" + tested + "]").b("identical_across_workgroups", same);
     r.pass = steps > 0 && aborts == 0 && resets == 0 && errors == 0 && same && mbox_bad == 0 && copy_bad == 0 && mx <= 250;
