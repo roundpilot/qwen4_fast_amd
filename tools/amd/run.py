@@ -626,9 +626,12 @@ def cmd_experiments(run, cfg, args):
         # about 10K tokens, gate-a's first long prompt
         text = bench._build_codebase_context(46) + "\n\n" + bench._LONG_QUESTIONS["code"]
         ids, _ = _tokenize(run, cfg, "n5_tok", [text])
+        with open(ids, encoding="utf-8") as f:
+            n = len(f.readline().strip().split(","))
+        # snapshot at the prompt length: after the last prefill chunk, so it holds the whole prompt's state
         for k, x in (("n5_ref", []), ("n5_elide", ["--pf-elide-last"])):
             traced(k, ["--mode", "nospec", "--max-new", "8", "--pf-chunk", "2048", "--ids-file", ids,
-                       "--snap-save", os.path.join(run.dir, k, "snapshot.q4snap"), "--snap-at", "1", *x])
+                       "--snap-save", os.path.join(run.dir, k, "snapshot.q4snap"), "--snap-at", str(n), *x])
         return run.call("n5_compare", lambda: _n5_compare(run.dir))
 
     def router():

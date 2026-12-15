@@ -663,6 +663,10 @@ if trace:
     with open(os.path.join(trace, "steps.jsonl"), "w") as f:
         f.writelines(json.dumps(s) + "\\n" for s in steps)
     if arg("--snap-save"):
+        prompt = open(arg("--ids-file")).readline().strip().split(",")
+        if int(arg("--snap-at")) != len(prompt):
+            print("snap-at %s is not the prompt length %d" % (arg("--snap-at"), len(prompt)))
+            sys.exit(4)
         with open(arg("--snap-save"), "wb") as f:
             f.write((b"Q4SNAP01" + struct.pack("<IIQQI", 1, 0, 2051, 65536, 1)).ljust(64, b"\\0"))
             f.write(struct.pack("<24sQQQ", b"kv", 112, 0, o.get("snap", 1)))
@@ -839,7 +843,7 @@ class Experiments(P1BBase):
         self.assertEqual(self.names(s)[:4], ["caps_engine", "caps_selftest", "caps", "selftest"])
         self.assertEqual(self.names(s)[-1], "selftest_r1m")
         ref, elide, router = (self.argv(d, k) for k in ("n5_ref", "n5_elide", "router"))
-        for sub in (["--mode", "nospec"], ["--max-new", "8"], ["--pf-chunk", "2048"], ["--snap-at", "1"],
+        for sub in (["--mode", "nospec"], ["--max-new", "8"], ["--pf-chunk", "2048"], ["--snap-at", "3"],
                     ["--max-seq", "65536"]):
             self.assertTrue(has_run(ref, sub) and has_run(elide, sub), sub)
         self.assertEqual(("--pf-elide-last" in ref, "--pf-elide-last" in elide), (False, True))
