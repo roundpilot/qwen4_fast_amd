@@ -1,6 +1,6 @@
 # SoloSpec (NVIDIA, 2026-12-14): what applies to the RX 7900 XTX port
 
-Source: https://nvlabs.github.io/SoloSpec/downloads/SoloSpec.pdf, read 2026-12-15 by text extraction. Published one day before these notes, so it is prior art, not one of our novel techniques. Code: https://github.com/NVlabs/SoloSpec. Its licence is not checked yet, so take ideas only, no code, until it is.
+Source: https://nvlabs.github.io/SoloSpec/downloads/SoloSpec.pdf, read 2026-12-15 by text extraction. Published one day before these notes, so it is prior art, not one of our novel techniques. Code: https://github.com/NVlabs/SoloSpec, **MIT licence** (checked 2026-12-15; third-party pieces listed under `LICENSES/`). Code can be adapted with the notice kept. Relevant files: `pytorch/solospec/litetree_head.py` (the scorer: top-20 children per position and predecessor slot, using the drafter's hidden state and the target's input embeddings), `litetree_kernels.py`, `litetree_replay.py` (records greedy tree runs for offline evaluation). The scorer's training code lives in NVIDIA Model Optimizer PR #3714 (https://github.com/NVIDIA/Model-Optimizer/pull/3714; its licence is not checked yet). No AMD/ROCm support and no Qwen4 adapter in the repo.
 
 ## What it is
 
