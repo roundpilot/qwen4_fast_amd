@@ -83,7 +83,6 @@ stubs=(
 
   hwid
 
-  paging
 )
 for name in r1m r12 dot2 cgemm primeq handoff ntload phase iu4ord hwid paging; do
   case " ${stubs[*]} " in *" $name "*) want="not built" ;; *) want="refused" ;; esac
