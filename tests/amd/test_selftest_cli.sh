@@ -18,7 +18,7 @@ bad() {
 n=$((n + 1))
 out=$("$exe" --list); rc=$?
 [ "$rc" -eq 0 ] || fail "--list exited $rc"
-[ "$out" = "r0 r1 r1b r1m r2 r3a r3b r4 r5 r5n r11 r11c r12 dot2 cgemm primeq handoff ntload phase iu4ord hwid paging" ] ||
+[ "$out" = "r0 r1 r1b r1m r2 r3a r3b r4 r5 r5n r11 r11c r12 dot2 cgemm primeq handoff ntload phase iu4ord hwid paging fpk frames" ] ||
   fail "--list printed: $out"
 
 bad unknown_check "unknown check" --check r99
@@ -73,8 +73,10 @@ stubs=(
 
 
 
+frames
+
 )
-for name in r1m r12 dot2 cgemm primeq handoff ntload phase iu4ord hwid paging; do
+for name in r1m r12 dot2 cgemm primeq handoff ntload phase iu4ord hwid paging fpk frames; do
   case " ${stubs[*]} " in *" $name "*) want="not built" ;; *) want="refused" ;; esac
   n=$((n + 1))
   out=$("$exe" --check "r0,$name" --allow-overcommit 2>/dev/null); rc=$?

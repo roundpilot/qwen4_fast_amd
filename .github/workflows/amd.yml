@@ -140,6 +140,7 @@ jobs:
           llvm-readelf --notes selftest_amd.co > notes.txt
           python3 -m tools.amd.spill_check notes.txt --report spills_selftest.md
           grep -F k_amd_tape_load spills_selftest.md
+          grep -F k_amd_fp_ spills_selftest.md
 
       - name: Disassemble k_amd_tape_step and check its hand-off instructions
         run: |
