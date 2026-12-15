@@ -1,6 +1,7 @@
 // Task tape for the one-launch step (spec D1 points 1, 3, 5): claim, bounded acquire wait, release publish.
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <thread>
 #include <vector>
@@ -29,6 +30,7 @@ struct HostAtomics {
     // Acquire once a relaxed poll has seen the count: an acquire re-read, since ThreadSanitizer ignores fences.
     static void acquire(uint32_t* p) { (void)at(p)->load(std::memory_order_acquire); }
     static void pause() { std::this_thread::yield(); }
+    static uint64_t now() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 };
 static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t) && alignof(std::atomic<uint32_t>) == alignof(uint32_t),
               "std::atomic<uint32_t> must overlay uint32_t");
@@ -47,6 +49,8 @@ struct DeviceAtomics {
     // Acquire fence after the relaxed poll that saw the count: buffer_gl1_inv then buffer_gl0_inv.
     __device__ static void acquire(uint32_t*) { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); }
     __device__ static void pause() { __builtin_amdgcn_s_sleep(1); }
+    // Constant-rate device clock (100 MHz on gfx11); the host scales limits by hipDeviceAttributeWallClockRate.
+    __device__ static uint64_t now() { return (uint64_t)wall_clock64(); }
 };
 #endif
 
@@ -57,20 +61,32 @@ Q4AMD_FN int tape_claim(TapeState* s, uint32_t n_tasks) {
     return i < n_tasks ? (int)i : -1;
 }
 
-// True once every task of dep_stage is published; false at once on abort, on a stage >= MAX_STAGES, or after max_polls polls; each failure sets abort.
+// True once every task of dep_stage is published; false at once on abort or a stage >= MAX_STAGES, or once next_task (claimed again by each worker right after it publishes) stays still for stall_ticks of A::now() polling; each failure sets abort.
 template <class A>
-Q4AMD_FN bool tape_wait(TapeState* s, uint32_t dep_stage, uint32_t max_polls) {
+Q4AMD_FN bool tape_wait(TapeState* s, uint32_t dep_stage, uint64_t stall_ticks) {
     if (A::load_relaxed(&s->abort)) return false;
     if (dep_stage == TAPE_NO_DEP) return true;
     if (dep_stage >= MAX_STAGES) { A::store_relaxed(&s->abort, 1u); return false; }
-    for (uint32_t i = 0;; ++i) {
+    const uint64_t gap = stall_ticks / 1024 + 1;  // a longer gap between two polls (a preempted queue) counts as this much
+    uint32_t seen = A::load_relaxed(&s->next_task);
+    uint64_t prev = A::now(), stalled = 0;
+    for (;;) {
         // The full count is written by the last publish RMW, which continues every earlier publish's release sequence.
         if (A::load_relaxed(&s->stage_done[dep_stage]) >= s->stage_total[dep_stage]) {
             A::acquire(&s->stage_done[dep_stage]);
             return true;
         }
         if (A::load_relaxed(&s->abort)) return false;
-        if (i >= max_polls) { A::store_relaxed(&s->abort, 1u); return false; }
+        const uint32_t claims = A::load_relaxed(&s->next_task);
+        const uint64_t t = A::now(), dt = t - prev;
+        prev = t;
+        if (claims != seen) {
+            seen = claims;
+            stalled = 0;
+        } else if ((stalled += dt < gap ? dt : gap) >= stall_ticks) {
+            A::store_relaxed(&s->abort, 1u);
+            return false;
+        }
         A::pause();
     }
 }

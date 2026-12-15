@@ -356,7 +356,7 @@ __global__ __launch_bounds__(1024) void k_amd_idx_top512(const float* scores, in
 
 // One whole R1b tape per launch: thread 0 claims and waits, the workgroup loads the dep stage and writes one task.
 __global__ __launch_bounds__(q4amd::R1B_WORDS) void k_amd_tape_step(q4amd::TapeState* st, const q4amd::TapeTask* tasks, uint32_t n_tasks,
-                                                                     uint32_t* scratch, uint64_t* cks, uint32_t max_polls) {
+                                                                     uint32_t* scratch, uint64_t* cks, uint64_t stall_ticks) {
     using namespace q4amd;
     using A = DeviceAtomics;
     constexpr uint32_t SPREAD = R1B_WORDS / R1B_ITEMS;  // one item per 16 threads, so every wave stores
@@ -366,7 +366,7 @@ __global__ __launch_bounds__(q4amd::R1B_WORDS) void k_amd_tape_step(q4amd::TapeS
     for (;;) {
         if (t == 0) {
             const int i = tape_claim<A>(st, n_tasks);
-            claim = (i >= 0 && tape_wait<A>(st, tasks[i].dep_stage, max_polls)) ? i : -1;
+            claim = (i >= 0 && tape_wait<A>(st, tasks[i].dep_stage, stall_ticks)) ? i : -1;
         }
         __syncthreads();
         const int i = claim;
@@ -1082,7 +1082,7 @@ static Res r11(Ctx& x) {
     return r;
 }
 
-constexpr uint32_t R1B_MAX_POLLS = 20000;  // bounded wait, about 20 ms at about 1 us per poll
+constexpr uint64_t R1B_STALL_MS = 20;  // a wait aborts after 20 ms of polling in which no task finished anywhere
 constexpr float R1B_STEP_MS = 50;
 
 static Res r1b(Ctx& x, int minutes, std::vector<int> wgs) {
@@ -1093,6 +1093,10 @@ static Res r1b(Ctx& x, int minutes, std::vector<int> wgs) {
     if (occ < 1) throw Fail{"k_amd_tape_step: no occupancy"};
     const int full = occ * x.cus;
     if (wgs.empty()) wgs = {full, std::max(1, full / 2), std::max(1, full / 4)};
+    int clock_khz = 0;
+    HIPCK(hipDeviceGetAttribute(&clock_khz, hipDeviceAttributeWallClockRate, x.dev));
+    if (clock_khz <= 0) throw Fail{"no wall clock rate"};
+    const uint64_t stall = (uint64_t)clock_khz * R1B_STALL_MS;
 
     std::vector<TapeTask> tasks;
     for (uint32_t s = 0; s < R1B_STAGES; ++s)
@@ -1116,7 +1120,7 @@ static Res r1b(Ctx& x, int minutes, std::vector<int> wgs) {
         HIPCK(hipMemsetAsync(dcks.p, 0, dcks.n, nullptr));
         ms.push_back(timed(x, [&] {
             k_amd_tape_step<<<wg, R1B_WORDS>>>(dst.as<TapeState>(), dtasks.as<TapeTask>(), (uint32_t)tasks.size(), dscr.as<uint32_t>(),
-                                               dcks.as<uint64_t>(), R1B_MAX_POLLS);
+                                               dcks.as<uint64_t>(), stall);
         }));
         ++steps;
         uint32_t ab = 0;
@@ -1146,7 +1150,7 @@ static Res r1b(Ctx& x, int minutes, std::vector<int> wgs) {
     std::string tested;
     for (int w : wgs) tested += (tested.empty() ? "" : ", ") + std::to_string(w);
     const double mx = ms.empty() ? 0.0 : *std::max_element(ms.begin(), ms.end());
-    r.m.i("minutes", minutes).i("steps", steps).i("aborts", aborts).i("resets", resets).i("checksum_errors", errors);
+    r.m.i("minutes", minutes).i("wall_clock_khz", clock_khz).i("steps", steps).i("aborts", aborts).i("resets", resets).i("checksum_errors", errors);
     if (!ms.empty()) r.m.obj("step_ms", J().f("median", pct(ms, 0.5)).f("p99", pct(ms, 0.99)).f("max", mx));
     r.m.raw("workgroups_tested", "[" + tested + "]").b("identical_across_workgroups", same);
     r.pass = steps > 0 && aborts == 0 && resets == 0 && errors == 0 && mx <= R1B_STEP_MS && same;
