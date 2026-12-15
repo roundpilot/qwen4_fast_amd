@@ -25,7 +25,7 @@ class BuildScriptTest(unittest.TestCase):
         self.assertIn("-BuildNote", job)
         self.assertIn("pwsh -NoProfile -File scripts\\amd\\check_imports.ps1", job)
         self.assertNotIn("powershell -", job)
-        self.assertEqual(job.count("LASTEXITCODE"), 3)
+        self.assertEqual(job.count("LASTEXITCODE"), 4)
 
     def test_hashes_recursive_and_script_hardened(self):
         text = SCRIPT.read_text(encoding="utf-8")
