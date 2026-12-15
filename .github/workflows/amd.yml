@@ -138,6 +138,9 @@ jobs:
           [ "$rc" -eq 1 ] || { echo "exit status $rc, want 1"; exit 1; }
           grep -qxF 'ERROR: file not found: /nonexistent.gguf' err.txt
 
+      - name: Engine flag checks
+        run: bash tests/amd/test_engine_flags.sh ./qwen4_fast_amd
+
       - name: Spill report
         run: |
           hipcc $HIP_FLAGS --cuda-device-only --no-gpu-bundle-output -c csrc/engine_iq.cu -o engine_iq.co
