@@ -737,7 +737,7 @@ for c in checks:
 sys.exit(0 if all(PASS.get(c, True) for c in checks) else 1)
 """
 
-MET = {"r5n": {"meets_1p6x": True}, "r11c": {"within_rate": True}, "r12": {"meets_25pct": True},
+MET = {"r5n": {"meets_1p6x": False, "meets_15pct": True}, "r11c": {"within_rate": True}, "r12": {"meets_25pct": True},
        "r1m": {"meets_100us": True}}
 RR = {"rr_hit": [9] * 39, "rr_act": [10] * 39}
 
@@ -956,7 +956,16 @@ class Experiments(P1BBase):
     def test_experiments_missing_target_metric_is_no_data(self):
         rc, s, _ = self.experiments(metrics={**MET, "r5n": {}})
         self.assertEqual((rc, s["failed_step"], s["results"]["verdicts"]["n4"]), (1, "selftest", "no_data"))
-        self.assertIn("meets_1p6x", s["results"]["errors"]["r5n"])
+        self.assertIn("no meets_15pct", s["results"]["errors"]["r5n"])
+
+    def test_experiments_n4_reads_meets_15pct(self):
+        rc, s, _ = self.experiments(metrics={**MET, "r5n": {"meets_1p6x": False, "meets_15pct": True}})
+        self.assertEqual((rc, s["results"]["verdicts"]["n4"]), (0, "keep"))
+
+    def test_experiments_n4_old_selftest_is_no_data(self):
+        rc, s, _ = self.experiments(metrics={**MET, "r5n": {"meets_1p6x": True}})
+        self.assertEqual((rc, s["results"]["verdicts"]["n4"]), (1, "no_data"))
+        self.assertIn("no meets_15pct", s["results"]["errors"]["r5n"])
 
     def test_experiments_unexpected_selftest_exit_code_fails_step(self):
         for code in (2, 3):

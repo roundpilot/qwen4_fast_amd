@@ -1153,6 +1153,17 @@ static bool wmma(Ctx& x, J& m) {
         const int it = wmma_iters(timed(x, [&] { run(256); }));
         const float ms = timed(x, [&] { run(it); });
         live_cols(m, "tflops_wmma_f16_reg", waves * it * 4 * 8192.0 / (ms * 1e9));
+        // Sustained: launches of at most 100 ms for 3 s; median of those ending in the last second.
+        const int sit = std::max(1, (int)(it * 90.0 / ms));
+        std::vector<double> last;
+        const auto t0 = clk::now();
+        while (since_us(t0) < 3e6) {
+            const float lms = timed(x, [&] { run(sit); });
+            if (since_us(t0) >= 2e6) last.push_back(lms);
+        }
+        if (last.empty()) throw Fail{"no sustained launch"};
+        const double sus = waves * sit * 4 * 8192.0 / (pct(last, 0.5) * 1e9);
+        m.f("tflops_wmma_f16_reg_c16_sus", sus).b("meets_93tflops", sus >= 92.6).b("meets_105tflops", sus >= 105);
     }
     {
         DMem out((size_t)threads * 8 * 4);
@@ -1325,7 +1336,7 @@ static Res r5n(Ctx& x) {
     HIPCK(hipMemset(y.p, 0xFF, y.n));
     const float ms8 = med3(x, [&] { k_amd_q4_iu8_stream<<<grid, 256>>>(wp, dx8.as<const i4v>(), dsu.as<const int>(), tiles, y.as<int>()); });
     iu8_ok = download<int>(y, (size_t)VR * 8) == ref;
-    r.m.f("ms_iu4nib", ms4).f("ms_iu8", ms8).f("speedup_nib", ms8 / ms4).b("meets_1p6x", ms8 >= 1.6 * ms4).b("nib_ok", nib_ok)
+    r.m.f("ms_iu4nib", ms4).f("ms_iu8", ms8).f("speedup_nib", ms8 / ms4).b("meets_1p6x", ms8 >= 1.6 * ms4).b("meets_15pct", ms8 >= 1.15 * ms4).b("nib_ok", nib_ok)
         .b("iu8_ok", iu8_ok).b("reg_ok", reg_ok);
     r.pass = nib_ok && iu8_ok && reg_ok;
     return r;

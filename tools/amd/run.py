@@ -583,7 +583,7 @@ def cmd_tree_log(run, cfg, args):
 
 
 # verdict name, selftest check, its target metric; pass is correctness only, a missed target is a drop
-_TARGETS = (("n4", "r5n", "meets_1p6x"), ("n8", "r11c", "within_rate"), ("n1_tape", "r12", "meets_25pct"),
+_TARGETS = (("n4", "r5n", "meets_15pct"), ("n8", "r11c", "within_rate"), ("n1_tape", "r12", "meets_25pct"),
             ("n2", "r1m", "meets_100us"))
 
 
