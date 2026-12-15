@@ -268,6 +268,44 @@ Q4AMD_FN float iq3_dot_folded(const uint8_t* blk98, const float* xh256) {
     return acc * (f16_to_f32(db) * 0.25f);
 }
 
+// K = 2048 int8 chain: one fmaf per sub-block, blocks and sub-blocks ascending, acc starts at 0.
+Q4AMD_FN float iq3_row_int8(const uint8_t* blks, int nblk, const int8_t* xq, const float* xs) {
+    float acc = 0.0f;
+    for (int k = 0; k < nblk; ++k) {
+        int8_t m[256]; uint8_t s2p1[8]; uint16_t db;
+        iq3_unpack(blks + 98 * k, m, s2p1, &db);
+        const float d = f16_to_f32(db);
+        for (int j = 0; j < 8; ++j) {
+            int sum = 0;
+            for (int i = 32 * j; i < 32 * j + 32; ++i) sum += (int)m[i] * (int)xq[256 * k + i];
+            const float dw = d * (0.5f + (float)((s2p1[j] - 1) >> 1)) * 0.5f;
+            acc = fmaf((float)sum, dw * xs[8 * k + j], acc);
+        }
+    }
+    return acc;
+}
+
+// K = 2048 folded chain: per-block FP32 column-order sum S, then one fmaf with d * 0.25.
+Q4AMD_FN float iq3_row_folded(const uint8_t* blks, int nblk, const float* xh) {
+    float acc = 0.0f;
+    for (int k = 0; k < nblk; ++k) {
+        int8_t m[256]; uint8_t s2p1[8]; uint16_t db;
+        iq3_unpack(blks + 98 * k, m, s2p1, &db);
+        float S = 0.0f;
+        for (int i = 0; i < 256; ++i) S = mul_then_add_(S, (float)((int)s2p1[i >> 5] * (int)m[i]), xh[256 * k + i]);
+        acc = fmaf(S, f16_to_f32(db) * 0.25f, acc);
+    }
+    return acc;
+}
+
+// One entry of the 16 KiB pre-signed table: grid magnitudes with weight l negated by bit l of sign4.
+Q4AMD_FN void iq3_presigned(uint8_t grid_index, uint8_t sign4, int8_t out[4]) {
+    for (int l = 0; l < 4; ++l) {
+        const int g = (int)((q4iq::h_iq3xxs_grid[grid_index] >> (8 * l)) & 0xFFu);
+        out[l] = (int8_t)((sign4 >> l) & 1 ? -g : g);
+    }
+}
+
 // The form rule K1 forbids: each weight pre-scaled and rounded to FP16.
 Q4AMD_FN float iq3_dot_scaled_f16(const uint8_t* blk98, const float* xh256) {
     int8_t m[256]; uint8_t s2p1[8]; uint16_t db;
