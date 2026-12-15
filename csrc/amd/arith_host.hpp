@@ -150,6 +150,9 @@ Q4AMD_FN int q4_dot_ref(const uint8_t* q, const int8_t* x, int k) {
     return acc;
 }
 
+// q4_dot_nib's correction: plane dots qh and ql, row sum sq of q, activation sum su = 16 * suh + sul.
+Q4AMD_FN int q4_nib_combine(int qh, int ql, int sq, int su, int k) { return 16 * qh + ql - 8 * su - 128 * sq + 1024 * k; }
+
 // Same value from unsigned planes: u = x + 128, uh = u >> 4, ul = u & 15; both planes stay unsigned for one WMMA operand type.
 Q4AMD_FN int q4_dot_nib(const uint8_t* q, const int8_t* x, int k) {
     int qh = 0, ql = 0, sq = 0, suh = 0, sul = 0;
@@ -157,7 +160,7 @@ Q4AMD_FN int q4_dot_nib(const uint8_t* q, const int8_t* x, int k) {
         const int u = (int)x[i] + 128, uh = u >> 4, ul = u & 15, qi = (int)q[i];
         qh += qi * uh; ql += qi * ul; sq += qi; suh += uh; sul += ul;
     }
-    return 16 * qh + ql - 8 * (16 * suh + sul) - 128 * sq + 1024 * k;
+    return q4_nib_combine(qh, ql, sq, 16 * suh + sul, k);
 }
 
 // Exact top 512 by score (NaN last, ties to the lower index), ascending by index; tail 0xFFFFFFFF when n < 512.
