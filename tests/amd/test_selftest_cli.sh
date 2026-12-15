@@ -70,9 +70,7 @@ stubs=(
   primeq
 
 
-  ntload
 
-  phase
 
   iu4ord
 
