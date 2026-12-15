@@ -1,6 +1,8 @@
 // Check paging (Task 40): WDDM paging threshold sweep, past the VRAM reserve by design; runs only with --allow-overcommit.
 #pragma once
 
+#include "amd/paging_rule.hpp"
+
 // host pass only: the device pass never sees DXGI or its library pragma
 #if defined(_WIN32) && !defined(__HIP_DEVICE_COMPILE__)
 #include <dxgi1_4.h>
@@ -60,7 +62,7 @@ static Res paging(Ctx& x) {
     const size_t from = (size_t)x.paging_from_mib * MIB, to = (size_t)x.paging_to_mib * MIB;
     const long long reserve = q4amd::VRAM_RESERVE_MIB;
     std::vector<DMem> slabs;
-    std::vector<double> first;  // each slab's GB/s at its first step
+    q4amd::PagingRule rule;  // drop under half of a slab's first rate or of the first step's median
     std::string tot, gmin, slow, bud, use;
     auto add = [](std::string& s, const std::string& v) { s += (s.empty() ? "" : ", ") + v; };
     bool sum_ok = true;
@@ -85,14 +87,11 @@ static Res paging(Ctx& x) {
         std::vector<float> best(slabs.size(), INFINITY);
         for (int k = 0; k < 3; ++k)
             for (size_t s = 0; s < slabs.size(); ++s) best[s] = std::min(best[s], stream_sum(x, slabs[s].p, SLAB, sum_ok));
-        bool drop = false;
-        for (size_t s = 0; s < slabs.size(); ++s) {
-            const double g = (double)SLAB / (best[s] * 1e6);
-            if (s == first.size()) first.push_back(g);
-            drop = drop || g < first[s] / 2;
-        }
-        const size_t lo = (size_t)(std::max_element(best.begin(), best.end()) - best.begin());
-        const double rate = (double)SLAB / (best[lo] * 1e6);
+        std::vector<double> rates(slabs.size());
+        for (size_t s = 0; s < slabs.size(); ++s) rates[s] = (double)SLAB / (best[s] * 1e6);
+        const bool drop = rule.step(rates);
+        const size_t lo = (size_t)(std::min_element(rates.begin(), rates.end()) - rates.begin());
+        const double rate = rates[lo];
         char g[32];
         std::snprintf(g, sizeof g, "%.6g", rate);
         uint64_t b = 0, u = 0;
@@ -118,7 +117,7 @@ static Res paging(Ctx& x) {
     const bool has_dx = std::strcmp(dx.match, "none") != 0;
     r.m.raw("threshold_mib", thr >= 0 ? std::to_string(thr) : "null").raw("usable_mib", thr >= 0 ? std::to_string(thr - reserve) : "null")
         .str("stop_reason", stop).i("steps", steps).raw("total_mib", "[" + tot + "]").raw("gbps_min", "[" + gmin + "]")
-        .raw("slow_slab", "[" + slow + "]").raw("dxgi_budget_mib", has_dx ? "[" + bud + "]" : "null")
+        .f("gbps_ref", rule.ref).raw("slow_slab", "[" + slow + "]").raw("dxgi_budget_mib", has_dx ? "[" + bud + "]" : "null")
         .raw("dxgi_usage_mib", has_dx ? "[" + use + "]" : "null").str("dxgi_match", dx.match)
         .raw("meets_512k", meets(21811)).raw("meets_1m", meets(22221));  // 21.3 and 21.7 GiB: section 5's high figures
     r.pass = sum_ok && x.longest <= 250;
