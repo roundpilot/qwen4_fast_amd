@@ -10,6 +10,7 @@ from unittest import mock
 
 from tests.test_amd_gguf_inspect import make_gguf
 from tests.test_amd_run import make_exe
+from tests.test_amd_tree_oracle import prompt_recs, write
 from tools.amd import run as R
 
 SAME_FILE = R.SAME
@@ -632,6 +633,318 @@ class Replay(Base):
         rc, s, _ = self.run_cmd("replay", self.trace_dir("a"), self.trace_dir("b", out=6))
         self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "compare"))
         self.assertFalse(s["results"]["pass"])
+
+
+CAPS = ["trace-tree", "trace-router", "pf-elide-last", "pf-head"]
+
+P1B_ENGINE = """\
+import shutil, struct
+if "--caps" in argv:
+    if CAPS is None:
+        print("ERROR: cannot open model")
+        sys.exit(1)
+    print("AMD_CAPS " + " ".join(CAPS))
+    sys.exit(0)
+print("ARGV " + json.dumps(argv))
+mode, tree, trace = arg("--mode"), arg("--trace-tree"), arg("--trace")
+if tree and TREE:
+    shutil.copy(TREE, os.path.join(tree, "tree.jsonl"))
+if trace:
+    o = N5.get(os.path.basename(trace), {})
+    if "--trace-router" in argv:
+        steps = [{"step": i, "kind": "verify", "pos": 3, "n": 2, "in_ids": [1, 5], "hash": {}, **RR} for i in range(3)]
+    else:
+        last = {"step": 1, "kind": "prefill", "pos": 2048, "n": 3, "in_ids": [1, 2, 3], "hash": {"kv": "bb"}}
+        if o.get("head", True):
+            last.update(out_ids=[5], top64_ids=[[5, 9]], top64_logits=o.get("logits", [[2.0, 1.0]]))
+        steps = [{"step": 0, "kind": "prefill", "pos": 0, "n": 2048, "in_ids": [1], "hash": {"kv": "aa"}}, last,
+                 {"step": 2, "kind": "nospec", "pos": 2051, "n": 1, "in_ids": [5], "out_ids": [o.get("out", 5)],
+                  "hash": {}}]
+    with open(os.path.join(trace, "steps.jsonl"), "w") as f:
+        f.writelines(json.dumps(s) + "\\n" for s in steps)
+    if arg("--snap-save"):
+        with open(arg("--snap-save"), "wb") as f:
+            f.write((b"Q4SNAP01" + struct.pack("<IIQQI", 1, 0, 2051, 65536, 1)).ljust(64, b"\\0"))
+            f.write(struct.pack("<24sQQQ", b"kv", 112, 0, o.get("snap", 1)))
+n = sum(1 for l in open(arg("--ids-file")) if l.strip()) if arg("--ids-file") else 1
+for i in range(n):
+    if mode == "both" and i < PARITY:
+        print("[PARITY]  4/4 exact match (%s)" % ("DIFF" if DIFF else "0-DIFF PASS"))
+if CRASH in argv:
+    sys.exit(3)
+"""
+
+TREE_ACC = """\
+import shutil
+print("ARGV " + json.dumps(argv))
+eng, it = [], iter(argv)
+for x in it:
+    if x.startswith("--engine-arg="):
+        eng.append(x.split("=", 1)[1])
+    elif x == "--engine-arg":
+        eng.append(next(it))
+if TREE:
+    shutil.copy(TREE, os.path.join(eng[eng.index("--trace-tree") + 1], "tree.jsonl"))
+print("  => CUSTOM: pass@1 = %d/%s | exact_vs_ref = 1/1 | avg_tps = 1.0 tok/s" % (SOLVED, arg("--he-limit", "164")))
+"""
+
+SELFTEST_P1B = """\
+if "--list" in argv:
+    print(" ".join(c for c in "r0 r1 r1b r1m r2 r3a r3b r4 r5 r5n r11 r11c r12".split() if c not in OMIT))
+    sys.exit(0)
+checks = arg("--check").split(",")
+for c in checks:
+    if c in NO_LINE:
+        continue
+    m = {"longest_kernel_ms": 1.0, **METRICS.get(c, {})}
+    if c == "r1m":
+        m["minutes"] = int(arg("--minutes"))
+    print(json.dumps({"check": "R" + c[1:], "pass": PASS.get(c, True), "metrics": m, "note": ""}))
+sys.exit(0 if all(PASS.get(c, True) for c in checks) else 1)
+"""
+
+MET = {"r5n": {"meets_1p6x": True}, "r11c": {"within_rate": True}, "r12": {"meets_25pct": True},
+       "r1m": {"meets_100us": True}}
+RR = {"rr_hit": [9] * 39, "rr_act": [10] * 39}
+
+
+def has_run(seq, sub):
+    return any(seq[i:i + len(sub)] == sub for i in range(len(seq)))
+
+
+class P1BBase(EngineBase):
+    def p1b_engine(self, caps=CAPS, tree=None, parity=4, diff=False, n5=None, rr=RR, crash="-"):
+        return self.double("p1b_engine", P1B_ENGINE, CAPS=caps, TREE=tree, PARITY=parity, DIFF=diff, N5=n5 or {},
+                           RR=rr, CRASH=crash)
+
+    @staticmethod
+    def argv(run_dir, step):
+        (ln,) = R._grep(os.path.join(run_dir, step + ".log"), "ARGV ")
+        return json.loads(ln[5:])
+
+    @staticmethod
+    def names(s):
+        return [x["name"] for x in s["steps"]]
+
+
+class TreeLog(P1BBase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp, cls.fix = tempfile.TemporaryDirectory(), {}
+        for name, recs, raw in (("keep", prompt_recs(0, [1] * 25 + [0] * 475) + prompt_recs(1, [1] * 25 + [0] * 475), None),
+                                ("drop", prompt_recs(0, [0] * 500) + prompt_recs(1, [0] * 500), None),
+                                ("short", prompt_recs(0, [0] * 3), None), ("corrupt", None, "not json\n")):
+            d = os.path.join(cls.tmp.name, name)
+            os.makedirs(d)
+            write(d, recs, raw)
+            cls.fix[name] = os.path.join(d, "tree.jsonl")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def tree_log(self, *argv, code="keep", chat="short", **eng):
+        R.TOOLS["eval_accuracy"] = self.double("acc_tree", TREE_ACC, TREE=self.fix.get(code), SOLVED=17)
+        return self.run_cmd("tree-log", *argv, engine_exe=self.p1b_engine(tree=self.fix.get(chat), **eng))
+
+    def test_tree_log_reports_both_sets(self):
+        rc, s, d = self.tree_log()
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        res = s["results"]
+        self.assertEqual((res["code"]["verdict"], res["verdict"]), ("keep", "keep"))
+        self.assertEqual(res["code"]["source"], "tree_code/tree.jsonl")
+        self.assertEqual(res["chat"]["source"], "tree_chat/tree.jsonl")
+        self.assertEqual(res["humaneval_solved"], {"solved": 17, "total": 164, "source": "code.log"})
+        self.assertEqual((res["parity"]["expected"], len(res["parity"]["lines"]), res["parity"]["pass"]), (4, 4, True))
+        self.assertEqual(self.names(s), ["caps_engine", "caps", "code", "chat", "oracle_code", "oracle_chat"])
+        chat = self.argv(d, "chat")
+        for sub in (["--max-new", "1024"], ["--mode", "both"], ["--max-seq", "65536"], ["--stop-ids", "0"],
+                    ["--trace-tree", os.path.join(d, "tree_chat")]):
+            self.assertTrue(has_run(chat, sub), sub)
+        code = self.argv(d, "code")
+        for sub in (["--suite", "humaneval"], ["--mode", "dflash2"], ["--engine-arg=--trace-tree"]):
+            self.assertTrue(has_run(code, sub), sub)
+        self.assertNotIn("--he-limit", code)
+
+    def test_tree_log_drop_is_not_a_failure(self):
+        rc, s, _ = self.tree_log(code="drop")
+        self.assertEqual((rc, s["status"], s["results"]["verdict"]), (0, "ok", "drop"))
+
+    def test_tree_log_no_data_is_not_a_failure(self):
+        rc, s, _ = self.tree_log(chat="short")
+        self.assertEqual((rc, s["status"], s["results"]["chat"]["verdict"]), (0, "ok", "no_data"))
+        self.assertEqual(s["results"]["chat"]["rounds"], 3)
+
+    def test_tree_log_old_engine_fails_at_caps(self):
+        for caps in (None, ["trace-router"]):
+            rc, s, _ = self.tree_log(caps=caps)
+            self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "caps"))
+            self.assertIn("engine_exe", s["error"])
+            self.assertIn("trace-tree", s["error"])
+            self.assertNotIn("code", self.names(s))
+
+    def test_tree_log_missing_tree_file_fails_at_code(self):
+        rc, s, _ = self.tree_log(code=None)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "code"))
+        self.assertNotIn("chat", self.names(s))
+
+    def test_tree_log_replay_error_fails_oracle(self):
+        rc, s, _ = self.tree_log(code="corrupt")
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "oracle_code"))
+        self.assertIn("line 1", s["error"])
+
+    def test_tree_log_chat_parity_diff_fails(self):
+        rc, s, _ = self.tree_log(diff=True)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "chat"))
+        self.assertFalse(s["results"]["parity"]["pass"])
+
+    def test_tree_log_three_parity_lines_fail(self):
+        rc, s, _ = self.tree_log(parity=3)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "chat"))
+        self.assertEqual(len(s["results"]["parity"]["lines"]), 3)
+
+    def test_tree_log_quick_limits_humaneval(self):
+        rc, s, d = self.tree_log("--quick")
+        self.assertEqual(rc, 0)
+        self.assertTrue(has_run(self.argv(d, "code"), ["--he-limit", "20"]))
+        self.assertEqual(s["results"]["humaneval_solved"]["total"], 20)
+
+    def test_tree_log_eval_output_stays_in_run_dir(self):
+        rc, s, d = self.tree_log()
+        code = self.argv(d, "code")
+        out = code[code.index("--out-prefix") + 1]
+        self.assertEqual(os.path.dirname(os.path.abspath(out)), os.path.abspath(d))
+
+
+class Experiments(P1BBase):
+    def experiments(self, *argv, omit=(), no_line=(), passes=None, metrics=None, **eng):
+        st = self.double("selftest_p1b", SELFTEST_P1B, OMIT=list(omit), NO_LINE=list(no_line), PASS=passes or {},
+                         METRICS=metrics or MET)
+        return self.run_cmd("experiments", *argv, engine_exe=self.p1b_engine(**eng), selftest_exe=st)
+
+    def test_experiments_records_checks_and_verdicts(self):
+        rc, s, d = self.experiments()
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        res = s["results"]
+        self.assertEqual(res["verdicts"], {k: "keep" for k in ("n5", "n1_expert", "n1_tape", "n2", "n4", "n8")})
+        self.assertEqual(res["errors"], {})
+        self.assertEqual(sorted(res["checks"]), ["r0", "r11c", "r12", "r1m", "r5n"])
+        self.assertEqual(res["checks"]["r1m"]["source"], "selftest_r1m.log")
+        self.assertEqual(res["checks"]["r1m"]["metrics"]["minutes"], 30)
+        n5 = {k: res["n5"][k] for k in ("equal", "first_diff", "snapshot_equal", "first_token_equal")}
+        self.assertEqual(n5, {"equal": True, "first_diff": None, "snapshot_equal": True, "first_token_equal": True})
+        self.assertEqual((res["router"]["recall"], res["router"]["rounds"]), (0.9, 3))
+        self.assertEqual(res["router"]["per_layer"], [0.9] * 39)
+        self.assertEqual(self.names(s)[:4], ["caps_engine", "caps_selftest", "caps", "selftest"])
+        self.assertEqual(self.names(s)[-1], "selftest_r1m")
+        ref, elide, router = (self.argv(d, k) for k in ("n5_ref", "n5_elide", "router"))
+        for sub in (["--mode", "nospec"], ["--max-new", "8"], ["--pf-chunk", "2048"], ["--snap-at", "1"],
+                    ["--max-seq", "65536"]):
+            self.assertTrue(has_run(ref, sub) and has_run(elide, sub), sub)
+        self.assertEqual(("--pf-elide-last" in ref, "--pf-elide-last" in elide), (False, True))
+        for sub in (["--mode", "dflash2"], ["--max-new", "128"], ["--trace-u", "--trace-router"]):
+            self.assertTrue(has_run(router, sub), sub)
+
+    def test_experiments_old_selftest_fails_at_caps(self):
+        rc, s, _ = self.experiments(omit=("r12", "r1m"))
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "caps"))
+        for word in ("selftest_exe", "r12", "r1m"):
+            self.assertIn(word, s["error"])
+        self.assertNotIn("engine_exe", s["error"])
+        self.assertNotIn("selftest", self.names(s))
+
+    def test_experiments_old_engine_fails_at_caps(self):
+        rc, s, _ = self.experiments(caps=CAPS[:3])
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "caps"))
+        self.assertIn("pf-head", s["error"])
+        self.assertNotIn("pf-elide-last", s["error"])
+        self.assertNotIn("n5_ref", self.names(s))
+
+    def test_experiments_both_old_binaries_named(self):
+        rc, s, _ = self.experiments(caps=None, omit=("r1m",))
+        self.assertEqual(s["failed_step"], "caps")
+        for word in ("engine_exe", "trace-router", "pf-head", "selftest_exe", "r1m"):
+            self.assertIn(word, s["error"])
+
+    def test_experiments_stops_without_r0(self):
+        rc, s, _ = self.experiments(no_line=("r0",))
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "r0"))
+        self.assertNotIn("n5_ref", self.names(s))
+
+    def test_experiments_r0_false_stops(self):
+        rc, s, _ = self.experiments(passes={"r0": False})
+        self.assertEqual((rc, s["failed_step"]), (1, "r0"))
+        self.assertEqual(self.names(s)[-1], "selftest")
+
+    def test_experiments_n5_mismatch_is_a_drop(self):
+        rc, s, _ = self.experiments(n5={"n5_elide": {"out": 7}})
+        self.assertEqual((rc, s["status"], s["results"]["verdicts"]["n5"]), (0, "ok", "drop"))
+        n5 = s["results"]["n5"]
+        self.assertEqual((n5["equal"], n5["first_diff"], n5["snapshot_equal"]),
+                         (False, {"step": 2, "field": "out_ids"}, True))
+        rc, s, _ = self.experiments(n5={"n5_elide": {"snap": 2}})
+        self.assertEqual((rc, s["status"], s["results"]["verdicts"]["n5"]), (0, "ok", "drop"))
+        self.assertEqual((s["results"]["n5"]["equal"], s["results"]["n5"]["snapshot_equal"]), (True, False))
+
+    def test_experiments_n5_first_token_diff_is_a_drop(self):
+        rc, s, _ = self.experiments(n5={"n5_elide": {"logits": [[2.0, 0.5]]}})
+        n5 = s["results"]["n5"]
+        self.assertEqual((n5["snapshot_equal"], n5["first_token_equal"]), (True, False))
+        self.assertEqual((rc, s["status"], s["results"]["verdicts"]["n5"]), (0, "ok", "drop"))
+
+    def test_experiments_n5_without_head_rows_is_an_error(self):
+        rc, s, _ = self.experiments(n5={"n5_elide": {"head": False}})
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "n5_compare"))
+        self.assertIn("no first-token rows in n5_elide/steps.jsonl", s["results"]["errors"]["n5"])
+        self.assertEqual(s["results"]["verdicts"]["n5"], "no_data")
+        self.assertEqual(s["results"]["verdicts"]["n1_expert"], "keep")
+
+    def test_experiments_router_below_80_is_a_drop(self):
+        rc, s, _ = self.experiments(rr={"rr_hit": [7] * 39, "rr_act": [10] * 39})
+        self.assertEqual((rc, s["status"], s["results"]["verdicts"]["n1_expert"]), (0, "ok", "drop"))
+        self.assertEqual(s["results"]["router"]["recall"], 0.7)
+
+    def test_experiments_router_fields_missing_is_no_data(self):
+        rc, s, _ = self.experiments(rr={})
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "router"))
+        self.assertIn("rr_hit", s["results"]["errors"]["router"])
+        self.assertEqual(s["results"]["verdicts"]["n1_expert"], "no_data")
+
+    def test_experiments_missed_targets_are_drops(self):
+        met = {c: {k: False for k in m} for c, m in MET.items()}
+        rc, s, _ = self.experiments(metrics=met)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        v = s["results"]["verdicts"]
+        self.assertEqual([v[k] for k in ("n1_tape", "n2", "n4", "n8")], ["drop"] * 4)
+        self.assertEqual((v["n5"], v["n1_expert"]), ("keep", "keep"))
+
+    def test_experiments_missing_target_metric_is_no_data(self):
+        rc, s, _ = self.experiments(metrics={**MET, "r5n": {}})
+        self.assertEqual((rc, s["failed_step"], s["results"]["verdicts"]["n4"]), (1, "selftest", "no_data"))
+        self.assertIn("meets_1p6x", s["results"]["errors"]["r5n"])
+
+    def test_experiments_continues_after_one_crash(self):
+        rc, s, _ = self.experiments(crash="--trace-router")
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "router"))
+        self.assertIn("rc 3", s["results"]["errors"]["router"])
+        self.assertIn("selftest_r1m", self.names(s))
+        v = s["results"]["verdicts"]
+        self.assertEqual((v["n1_expert"], v["n5"], v["n2"]), ("no_data", "keep", "keep"))
+
+    def test_experiments_quick_runs_r1m_two_minutes(self):
+        rc, s, d = self.experiments("--quick")
+        self.assertEqual(rc, 0)
+        self.assertEqual(s["results"]["checks"]["r1m"]["metrics"]["minutes"], 2)
+
+    def test_experiments_check_false_fails(self):
+        rc, s, _ = self.experiments(passes={"r12": False})
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "selftest"))
+        v = s["results"]["verdicts"]
+        self.assertEqual((v["n1_tape"], v["n5"], v["n2"]), ("no_data", "keep", "keep"))
+
+    def test_experiments_r1m_missing_fails_at_its_step(self):
+        rc, s, _ = self.experiments(no_line=("r1m",))
+        self.assertEqual((rc, s["failed_step"], s["results"]["verdicts"]["n2"]), (1, "selftest_r1m", "no_data"))
 
 
 class Preflight(Base):
