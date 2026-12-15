@@ -121,7 +121,7 @@ def read_gguf(path):
     for t in tensors:
         if data_start + t["offset"] + _nbytes(t["type"], t["dims"]) > fsize:
             raise GgufError(f"tensor past end of file: {t['name']}")
-    return {"version": version, "alignment": alignment, "kv": kv, "tensors": tensors}
+    return {"version": version, "alignment": alignment, "kv": kv, "tensors": tensors, "data_start": data_start}
 
 
 def check_ple(info):
