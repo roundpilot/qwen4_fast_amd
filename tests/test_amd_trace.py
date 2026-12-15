@@ -191,6 +191,21 @@ class Stats(unittest.TestCase):
         self.assertEqual(r["conf_hist"][0], 1)
         self.assertEqual(r["conf_hist"][9], 2)
 
+    def test_router_recall(self):
+        tr = [{"kind": "verify", "rr_hit": [8] * 39, "rr_act": [10] * 39},
+              {"kind": "verify", "rr_hit": [4] * 39, "rr_act": [10] * 39},
+              {"kind": "commit", "accepted": 2}]
+        r = t.round_stats(tr)
+        self.assertAlmostEqual(r["router_recall"], 0.6)
+        self.assertEqual(len(r["router_recall_per_layer"]), 39)
+        for v in r["router_recall_per_layer"]:
+            self.assertAlmostEqual(v, 0.6)
+
+    def test_router_recall_absent(self):
+        r = t.round_stats([{"kind": "verify", "u": [2] * 40}, {"kind": "commit", "accepted": 1}])
+        self.assertIsNone(r["router_recall"])
+        self.assertEqual(r["router_recall_per_layer"], [])
+
     def test_round_stats_nonfinite_conf(self):
         r = t.round_stats([{"kind": "draft", "conf": [float("nan"), float("inf"), float("-inf"), 0.5]}])
         self.assertEqual(r["conf_nonfinite"], 3)

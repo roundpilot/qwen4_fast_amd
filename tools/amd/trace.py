@@ -172,9 +172,14 @@ def round_stats(tr):
                     hist[min(9, max(0, int(v * 10)))] += 1
                 else:
                     nonfinite += 1
+    rr = [s for s in tr if s.get("kind") == "verify" and "rr_hit" in s and "rr_act" in s]
+    hit = [sum(col) for col in zip(*(s["rr_hit"] for s in rr))]
+    act = [sum(col) for col in zip(*(s["rr_act"] for s in rr))]
     return {"tokens_per_round": statistics.mean(acc) if acc else None,
             "u_mean": [statistics.mean(col) for col in zip(*us)],
-            "conf_hist": hist, "conf_nonfinite": nonfinite}
+            "conf_hist": hist, "conf_nonfinite": nonfinite,
+            "router_recall": sum(hit) / sum(act) if sum(act) else None,
+            "router_recall_per_layer": [h / a if a else None for h, a in zip(hit, act)]}
 
 
 def main(argv=None):

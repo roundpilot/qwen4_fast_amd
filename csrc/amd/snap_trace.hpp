@@ -1,5 +1,6 @@
 // Host-only step-trace and snapshot writers; formats are in the AMD plan's "Shared formats".
 #pragma once
+#include <bitset>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -124,6 +125,14 @@ inline void tree_record(TraceWriter& t, const char* kind, int pos, int prompt, i
     }
     t.ids("out_ids", out_ids, accepted);
     t.end(accepted, 0);
+}
+
+// One layer's rr_act (distinct ids in act[0..n)) and rr_hit (those also in pred[0..n)); ids are experts 0..255, others throw.
+inline void router_recall(const int* act, const int* pred, int n, int& hit, int& act_n) {
+    std::bitset<256> a, p;
+    for (int i = 0; i < n; ++i) { a.set((size_t)act[i]); p.set((size_t)pred[i]); }
+    act_n = (int)a.count();
+    hit = (int)(a & p).count();
 }
 
 struct SnapSection { std::string name; const void* data; uint64_t nbytes; };

@@ -186,6 +186,18 @@ int main(int argc, char** argv) {
         CHECK(ok, "tree, n 16: tree below 8, chain from 8");
     }
     {
+        // two tokens: actual union {0..11}, predicted union {0..3, 8, 9, 20..23, 30..35}
+        const int act[16] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 8, 9, 10, 11};
+        const int pred[16] = {0, 1, 2, 3, 20, 21, 22, 23, 8, 9, 30, 31, 32, 33, 34, 35};
+        int hit = -1, n = -1;
+        router_recall(act, pred, 16, hit, n);
+        CHECK(n == 12 && hit == 6, "router recall: unions over two tokens");
+        router_recall(act, pred, 8, hit, n);
+        CHECK(n == 8 && hit == 4, "router recall: first token only");
+        router_recall(act, act, 16, hit, n);
+        CHECK(n == 12 && hit == 12, "router recall: exact prediction");
+    }
+    {
         TraceWriter t; std::string err;
         const std::string bad = dir + "/nope/sub";
         CHECK(!t.open(bad, err), "open missing dir fails");

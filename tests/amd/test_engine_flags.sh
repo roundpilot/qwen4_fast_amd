@@ -55,6 +55,7 @@ check ple_no_value    line 'ERROR: --ple-gguf needs a path' --model "$tmp/m" --p
 
 check trace_u_alone   line 'ERROR: --trace-u and --trace-layers-step need --trace' --trace-u
 check layers_alone    line 'ERROR: --trace-u and --trace-layers-step need --trace' --trace-layers-step 0
+check router_needs_u  line 'ERROR: --trace-router needs --trace-u' --trace "$tmp" --trace-router
 check snap_save_alone line 'ERROR: --snap-save and --snap-at go together' --snap-save "$tmp/s.q4snap"
 check snap_at_alone   line 'ERROR: --snap-save and --snap-at go together' --snap-at 4
 check snap_at_neg     line 'ERROR: --snap-at expects a non-negative integer' --snap-at -1
@@ -86,7 +87,7 @@ check tree_kept       line 'ERROR: file not found: /nonexistent' --trace-tree "$
 # --caps exits 0, so it is checked outside check()
 "$exe" --caps > "$tmp/caps" 2> "$err"
 rc=$?
-if [ "$rc" -ne 0 ] || ! printf 'AMD_CAPS trace-tree\n' | cmp -s - "$tmp/caps"; then
+if [ "$rc" -ne 0 ] || ! printf 'AMD_CAPS trace-tree trace-router\n' | cmp -s - "$tmp/caps"; then
   echo "FAIL caps: exit status $rc, stdout:"; cat "$tmp/caps" "$err"; fail=1
 else
   echo "ok   caps"

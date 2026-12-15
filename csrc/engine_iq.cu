@@ -760,10 +760,13 @@ struct Qwen4IQEngine {
     q4amd::TraceWriter* amd_tree = nullptr;  // --trace-tree: one tree.jsonl record per generate_spec round
     int amd_tree_prompt = -1;                // index of the generate_spec call being logged
     std::string amd_trace_dir, amd_snap_save;
-    bool amd_trace_u = false, amd_debug = false, amd_layers_armed = false, amd_snap_done = false;
+    bool amd_trace_u = false, amd_trace_router = false, amd_debug = false, amd_layers_armed = false, amd_snap_done = false;
     bool amd_snap_df = true;  // a snapshot must hold a complete drafter window; main clears it for --mode nospec
     int amd_layers_step = -1, amd_snap_at = -1, amd_step = 0, amd_snap_dcl = 0;
     uint32_t* d_u_hist = nullptr;              // [40, 256] expert hits of this round's verify
+    float *d_rr_logits = nullptr, *d_rr_w = nullptr;  // --trace-router: [max_verify_T, 256] and [max_verify_T, 8] of the prediction
+    int* d_rr_ids = nullptr;                   // [max_verify_T, 8] next layer's ids predicted at this layer
+    std::vector<int> amd_rr_act, amd_rr_pred;  // [39, max_verify_T, 8] each; slot j is layer j + 1
     std::vector<uint16_t> amd_layers_h;        // [41, B, 8192] BF16 d_hyper copies of the armed step
     std::vector<int64_t> amd_hist;             // tokens already in the state
     std::vector<int64_t> amd_snap_ids;         // history of the loaded snapshot
@@ -821,6 +824,15 @@ struct Qwen4IQEngine {
         if (slot == 0) amd_layers_h.resize((size_t)(NUM_LAYERS + 1) * B * HC_DIM);
         CUDA_CHECK(cudaMemcpyAsync(amd_layers_h.data() + (size_t)slot * B * HC_DIM, d_hyper,
                                    (size_t)B * HC_DIM * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+    }
+    // --trace-router on a verify layer l: layer l's actual ids to slot l - 1; layer l + 1's router on layer l's input to slot l.
+    void amd_router_copy(int l, int B) {
+        const size_t n = (size_t)B * TOP_K, slot = (size_t)max_verify_T * TOP_K;
+        if (l > 0) CUDA_CHECK(cudaMemcpyAsync(amd_rr_act.data() + (l - 1) * slot, d_topk_ids, n * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        if (l + 1 == NUM_LAYERS) return;
+        matmul_iq(layers[l + 1].moe_router, d_mixed, d_q8_2048, d_rr_logits, B, true, false, true);
+        k_router_topk8_1bar_iq<<<(B + 7) / 8, 256, 0, stream>>>(d_rr_logits, d_rr_ids, d_rr_w, B);
+        CUDA_CHECK(cudaMemcpyAsync(amd_rr_pred.data() + l * slot, d_rr_ids, n * sizeof(int), cudaMemcpyDeviceToHost, stream));
     }
     void amd_write_layers() {
         amd_layers_armed = false;
@@ -2349,6 +2361,13 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMalloc(&d_amd_X_f32, amd_xy_cap * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_amd_Y_f32, amd_xy_cap * sizeof(float)));
         if (amd_trace_u) CUDA_CHECK(cudaMalloc(&d_u_hist, NUM_LAYERS * NUM_EXPERTS * sizeof(uint32_t)));
+        if (amd_trace_router) {
+            CUDA_CHECK(cudaMalloc(&d_rr_logits, (size_t)max_verify_T * NUM_EXPERTS * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_rr_w, (size_t)max_verify_T * TOP_K * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_rr_ids, (size_t)max_verify_T * TOP_K * sizeof(int)));
+            amd_rr_act.assign((size_t)(NUM_LAYERS - 1) * max_verify_T * TOP_K, 0);
+            amd_rr_pred.assign(amd_rr_act.size(), 0);
+        }
 #endif
 
         if (has_dflash) {
@@ -3033,6 +3052,7 @@ struct Qwen4IQEngine {
                 }
 #ifdef Q4_AMD_HIP
                 if (d_u_hist != nullptr && is_verify) launch_u_hist(l, B);
+                if (d_rr_ids != nullptr && is_verify) amd_router_copy(l, B);
 #endif
             }
 
@@ -4283,6 +4303,13 @@ struct Qwen4IQEngine {
                     u[l] = (int)std::count_if(hh.begin() + l * NUM_EXPERTS, hh.begin() + (l + 1) * NUM_EXPERTS, [](uint32_t c) { return c != 0; });
                 amd_trace->ints("u", u, NUM_LAYERS);
                 amd_trace->str("u_path", "non_fused");
+                if (!d_rr_ids) return;
+                int hit[NUM_LAYERS - 1], act[NUM_LAYERS - 1];
+                const size_t slot = (size_t)max_verify_T * TOP_K;
+                for (int j = 0; j < NUM_LAYERS - 1; ++j)
+                    q4amd::router_recall(amd_rr_act.data() + j * slot, amd_rr_pred.data() + j * slot, T * TOP_K, hit[j], act[j]);
+                amd_trace->ints("rr_hit", hit, NUM_LAYERS - 1);
+                amd_trace->ints("rr_act", act, NUM_LAYERS - 1);
             }, !is_tree_step);
             const double amd_c0 = now_sec();
 #endif
@@ -4577,7 +4604,7 @@ int main(int argc, char** argv) {
     vram_res = q4amd::VRAM_RESERVE_MIB;
     std::string trace_dir, tree_dir, snap_save, snap_load;
     int snap_at = -1, layers_step = -1;
-    bool trace_u = false;
+    bool trace_u = false, trace_router = false;
 #endif
 
     for (int i = 1; i < argc; ++i) {
@@ -4680,10 +4707,11 @@ int main(int argc, char** argv) {
             else                   kv_mode = -1;
         }
 #ifdef Q4_AMD_HIP
-        else if (a == "--caps")      { printf("AMD_CAPS trace-tree\n"); return 0; }
+        else if (a == "--caps")      { printf("AMD_CAPS trace-tree trace-router\n"); return 0; }
         else if (a == "--trace")     trace_dir = next();
         else if (a == "--trace-tree") tree_dir = next();
         else if (a == "--trace-u")   trace_u   = true;
+        else if (a == "--trace-router") trace_router = true;
         else if (a == "--snap-save") snap_save = next();
         else if (a == "--snap-load") snap_load = next();
         else if (a == "--snap-at" || a == "--trace-layers-step") {
@@ -4709,6 +4737,10 @@ int main(int argc, char** argv) {
     if (kv_mode < 0) kv_mode = q4amd::kv_mode_default(max_seq);
     if ((trace_u || layers_step >= 0) && trace_dir.empty()) {
         fprintf(stderr, "ERROR: --trace-u and --trace-layers-step need --trace\n");
+        return 1;
+    }
+    if (trace_router && !trace_u) {  // --trace-u keeps the verify router on the path that fills d_topk_ids
+        fprintf(stderr, "ERROR: --trace-router needs --trace-u\n");
         return 1;
     }
     if (!tree_dir.empty() && allow_sampling) {  // verify_ids is filled on the greedy path only
@@ -4807,6 +4839,7 @@ int main(int argc, char** argv) {
     eng.amd_tree = tree_dir.empty() ? nullptr : &tree;
     eng.amd_trace_dir = trace_dir;
     eng.amd_trace_u = trace_u;
+    eng.amd_trace_router = trace_router;
     eng.amd_layers_step = layers_step;
     eng.amd_snap_save = snap_save;
     eng.amd_snap_at = snap_at;
