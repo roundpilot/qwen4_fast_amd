@@ -9,11 +9,11 @@ typedef _Float16 h2v __attribute__((ext_vector_type(2)));
 constexpr int FC_K = 2048, FC_ROW = 784, FC_ROWS = (int)(SLAB / FC_ROW);  // depth; 8 blocks of 98 B per row; rows in one slab
 constexpr int FC_VR = 2048;                                                // rows held to the host
 
-// Byte o of a block pair held as 49 words; o is a constant once the callers' loops unroll.
-__device__ inline uint32_t fc_byte(const uint32_t* q, int o) { return (q[o >> 2] >> 8 * (o & 3)) & 0xFFu; }
+// The 32 bits starting s bits into lo, continuing into hi (s is 0 or 16).
+__device__ inline uint32_t fc_shr(uint32_t hi, uint32_t lo, int s) { return (uint32_t)((((uint64_t)hi << 32) | lo) >> s); }
 
-// The four bytes at even offset o.
-__device__ inline uint32_t fc_word(const uint32_t* q, int o) { return (o & 3) ? (q[o >> 2] >> 16) | (q[(o >> 2) + 1] << 16) : q[o >> 2]; }
+// Block k's FP16 scale: row bytes 98k and 98k + 1, in the high half of their word when k is odd.
+__device__ inline float fc_scale(const uint32_t* rp, int k) { return q4amd::f16_to_f32((uint16_t)(rp[(98 * k) >> 2] >> 16 * (k & 1))); }
 
 // Grid word g with byte l negated where bit l of s4 is set; grid bytes are 4..62, so no carry crosses a byte.
 __device__ inline uint32_t fc_sign(uint32_t g, uint32_t s4) {
@@ -21,14 +21,15 @@ __device__ inline uint32_t fc_sign(uint32_t g, uint32_t s4) {
     return (g ^ m) + (m & 0x01010101u);
 }
 
-// Sub-block j of the block at pair byte B as 8 words of four signed int8 weights; returns dw = d * (0.5 + s) * 0.5, as iq3_row_int8.
+// Sub-block j of block k of the row at rp as 8 words of four signed int8 weights, read with 5 word loads; returns dw as iq3_row_int8.
 template <bool LUT>
-__device__ inline float fc_decode(const uint32_t* q, int B, int j, const uint32_t* tab, uint32_t* w) {
-    const uint32_t aux = fc_word(q, B + 66 + 4 * j);
+__device__ inline float fc_decode(const uint32_t* rp, int k, int j, float d, const uint32_t* tab, uint32_t* w) {
+    const int o = 98 * k + 2 + 8 * j, s = 8 * (o & 3), i = o >> 2, ia = (o + 64 - 4 * j) >> 2, e = s != 0;  // indices at o, aux at o + 64 - 4j
+    const uint32_t lo = fc_shr(rp[i + 1], rp[i], s), hi = fc_shr(rp[i + 1 + e], rp[i + 1], s), aux = fc_shr(rp[ia + e], rp[ia], s);
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint32_t s7 = (aux >> 7 * l) & 127u, s8 = s7 | ((uint32_t)__builtin_popcount(s7) & 1u) << 7;  // ksigns_iq2xs[s7]
-        const uint32_t g0 = fc_byte(q, B + 2 + 8 * j + 2 * l), g1 = fc_byte(q, B + 3 + 8 * j + 2 * l);
+        const uint32_t iw = l < 2 ? lo : hi, g0 = (iw >> 16 * (l & 1)) & 0xFFu, g1 = (iw >> (16 * (l & 1) + 8)) & 0xFFu;
         if constexpr (LUT) {
             w[2 * l] = tab[g0 * 16 + (s8 & 15u)];
             w[2 * l + 1] = tab[g1 * 16 + (s8 >> 4)];
@@ -37,7 +38,7 @@ __device__ inline float fc_decode(const uint32_t* q, int B, int j, const uint32_
             w[2 * l + 1] = fc_sign(tab[g1], s8 >> 4);
         }
     }
-    return q4amd::f16_to_f32((uint16_t)fc_word(q, B)) * (0.5f + (float)(aux >> 28)) * 0.5f;
+    return d * (0.5f + (float)(aux >> 28)) * 0.5f;
 }
 
 // The two int8 bytes sel picks as exact halves: high byte 0x64 makes 1024 + (v + 128), less 1152.
@@ -120,16 +121,15 @@ __device__ inline void fc_rows(const uint8_t* slab, int rows, const i4v* xl, con
         float acc[C];
 #pragma unroll
         for (int c = 0; c < C; ++c) acc[c] = 0.0f;
+        // one sub-block per loop trip, nothing unrolled across them, so no lane holds more than one sub-block's state
 #pragma unroll 1
-        for (int p = 0; p < 4; ++p) {  // block pairs of 196 B, word-aligned
-            uint32_t q[49];
-#pragma unroll
-            for (int i = 0; i < 49; ++i) q[i] = rp[49 * p + i];
-#pragma unroll
-            for (int s = 0; s < 16; ++s) {
+        for (int k = 0; k < 8; ++k) {
+            const float d = fc_scale(rp, k);
+#pragma unroll 1
+            for (int j = 0; j < 8; ++j) {
                 uint32_t w[8];
-                const float dw = fc_decode<KIND == 1>(q, 98 * (s / 8), s % 8, tab, w);
-                fc_cols<C, KIND>(w, xl, sl, 16 * p + s, dw, acc);
+                const float dw = fc_decode<KIND == 1>(rp, k, j, d, tab, w);
+                fc_cols<C, KIND>(w, xl, sl, 8 * k + j, dw, acc);
             }
         }
 #pragma unroll
@@ -193,15 +193,13 @@ __global__ __launch_bounds__(256) void k_amd_fc_iu8(const uint8_t* slab, int row
 #pragma unroll
         for (int i = 0; i < C / 2; ++i) acc[i] = 0.0f;
 #pragma unroll 1
-        for (int p = 0; p < 4; ++p) {
-            uint32_t q[49];
-#pragma unroll
-            for (int i = 0; i < 49; ++i) q[i] = rp[49 * p + i];
-#pragma unroll
-            for (int s = 0; s < 16; ++s) {
-                const int g = 16 * p + s;
+        for (int k = 0; k < 8; ++k) {
+            const float dk = fc_scale(rp, k);
+#pragma unroll 1
+            for (int j = 0; j < 8; ++j) {
+                const int g = 8 * k + j;
                 uint32_t w[8];
-                const float dw = fc_decode<false>(q, 98 * (s / 8), s % 8, tab, w);
+                const float dw = fc_decode<false>(rp, k, j, dk, tab, w);
                 const i4v a0 = l < C ? xl[xc * 128 + 2 * g] : z, a1 = l < C ? xl[xc * 128 + 2 * g + 1] : z;
                 const i4v b0 = {(int)w[0], (int)w[1], (int)w[2], (int)w[3]}, b1 = {(int)w[4], (int)w[5], (int)w[6], (int)w[7]};
                 i8v d = {};
