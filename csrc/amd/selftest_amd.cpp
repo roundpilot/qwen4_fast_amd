@@ -1,4 +1,4 @@
-// Risk-check selftest for gfx1100 (R0 to R5, R1b, R5n, R11, R11c): one JSON line per check, as in the plan's "Shared formats".
+// Risk-check selftest for gfx1100 (the CHECKS table, near main): one JSON line per check, as in the plan's "Shared formats".
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -674,6 +675,14 @@ struct Ctx {
     float longest = 0;
     hipEvent_t e0{}, e1{};
     uint32_t* sum = nullptr;
+    // command-line options, parsed and range-checked by main before any check runs
+    int minutes = 30;              // --minutes: soak length of r1b and r1m
+    std::vector<int> wgs;          // --workgroups: workgroup counts to soak; empty means the check's own set
+    bool allow_overcommit = false; // --allow-overcommit: lets a needs_flag check (paging) run
+    std::string table;             // --table: r1m's host table file; empty means anonymous memory
+    int table_mib = 1024;          // --table-mib: size of r1m's anonymous table, at least 64
+    int paging_from_mib = 19456;   // --paging-from-mib: card usage where the paging sweep starts, at least 1024
+    int paging_to_mib = 24064;     // --paging-to-mib: card usage where it ends, above paging_from_mib
 };
 
 // Times one launch on the null stream with events; feeds the check's longest kernel.
@@ -1504,9 +1513,11 @@ static Res r11c(Ctx& x) {
 constexpr uint64_t R1B_STALL_MS = 20;  // a wait aborts after 20 ms of polling in which no task finished anywhere
 constexpr float R1B_STEP_MS = 50;
 
-static Res r1b(Ctx& x, int minutes, std::vector<int> wgs) {
+static Res r1b(Ctx& x) {
     using namespace q4amd;
     Res r;
+    const int minutes = x.minutes;
+    std::vector<int> wgs = x.wgs;
     int occ = 0;
     HIPCK(hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_amd_tape_step, (int)R1B_WORDS, 0));
     if (occ < 1) throw Fail{"k_amd_tape_step: no occupancy"};
@@ -1576,26 +1587,46 @@ static Res r1b(Ctx& x, int minutes, std::vector<int> wgs) {
     return r;
 }
 
+// ---------------------------------------------------------------- checks in their own headers, each defining static Res <name>(Ctx&)
+
+// What a header's check is until built: "static constexpr auto <name> = not_built;". It makes no device call.
+static Res not_built(Ctx&) { return Res{false, J(), "not built"}; }
+
+#include "amd/checks_r1m.hpp"
+#include "amd/checks_r12.hpp"
+#include "amd/checks_dot2.hpp"
+#include "amd/checks_cgemm.hpp"
+#include "amd/checks_coissue.hpp"
+#include "amd/checks_handoff.hpp"
+#include "amd/checks_stream.hpp"
+#include "amd/checks_probe.hpp"
+#include "amd/checks_paging.hpp"
+
 // ---------------------------------------------------------------- main
 
-static const char* const NAMES[] = {"r0", "r1", "r1b", "r2", "r3a", "r3b", "r4", "r5", "r5n", "r11", "r11c"};
+struct Check {
+    const char* name;  // --list and --check name; the JSON "check" is "R" + the rest for an r name, else the name itself
+    Res (*run)(Ctx&);  // the check, or not_built for a stub; null for r0, which main runs before the others
+    bool needs_flag;   // refused with "needs --allow-overcommit" unless that flag is given
+};
+
+// Every check, in --list order; a header that builds its check replaces its stub line and keeps its row here.
+static const Check CHECKS[] = {
+    {"r0", nullptr, false},  {"r1", r1, false},         {"r1b", r1b, false},       {"r1m", r1m, false},
+    {"r2", r2, false},       {"r3a", r3a, false},       {"r3b", r3b, false},       {"r4", r4, false},
+    {"r5", r5, false},       {"r5n", r5n, false},       {"r11", r11, false},       {"r11c", r11c, false},
+    {"r12", r12, false},     {"dot2", dot2, false},     {"cgemm", cgemm, false},   {"coissue", coissue, false},
+    {"handoff", handoff, false}, {"ntload", ntload, false}, {"phase", phase, false}, {"iu4ord", iu4ord, false},
+    {"hwid", hwid, false},   {"paging", paging, true},
+};
 
 static bool record_only(const std::string& c) { return c == "r1" || c == "r2" || c == "r3b" || c == "r4"; }
 
-static Res run_check(const std::string& c, Ctx& x, int minutes, const std::vector<int>& wgs) {
+static Res run_check(const Check& k, Ctx& x) {
     x.longest = 0;
     Res r;
     try {
-        if (c == "r1") r = r1(x);
-        else if (c == "r1b") r = r1b(x, minutes, wgs);
-        else if (c == "r2") r = r2(x);
-        else if (c == "r3a") r = r3a(x);
-        else if (c == "r3b") r = r3b(x);
-        else if (c == "r4") r = r4(x);
-        else if (c == "r5") r = r5(x);
-        else if (c == "r5n") r = r5n(x);
-        else if (c == "r11") r = r11(x);
-        else if (c == "r11c") r = r11c(x);
+        r = k.run(x);
     } catch (const Fail& f) {
         r = Res{};
         r.note = f.what;
@@ -1612,13 +1643,14 @@ static Res run_check(const std::string& c, Ctx& x, int minutes, const std::vecto
 }
 
 static void emit(const std::string& c, const Res& r) {
-    std::printf("{\"check\": %s, \"pass\": %s, \"metrics\": {%s}, \"note\": %s}\n", jstr("R" + c.substr(1)).c_str(),
+    std::printf("{\"check\": %s, \"pass\": %s, \"metrics\": {%s}, \"note\": %s}\n", jstr(c[0] == 'r' ? "R" + c.substr(1) : c).c_str(),
                 r.pass ? "true" : "false", r.m.s.c_str(), jstr(r.note).c_str());
     std::fflush(stdout);
 }
 
 static int usage() {
-    std::fprintf(stderr, "usage: selftest_amd --check <r0,r1,...> [--minutes N] [--workgroups a,b,...] | --list\n");
+    std::fprintf(stderr, "usage: selftest_amd --check <r0,r1,...> [--minutes N] [--workgroups a,b,...] [--table FILE | --table-mib M]"
+                         " [--allow-overcommit] [--paging-from-mib M] [--paging-to-mib M] | --list\n");
     return 2;
 }
 
@@ -1640,9 +1672,8 @@ static std::vector<std::string> split_commas(const std::string& v) {
 
 int main(int argc, char** argv) {
     std::vector<std::string> want;
-    std::vector<int> wgs;
     bool list = false;
-    int minutes = 30;
+    Ctx x;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--list") {
@@ -1650,7 +1681,7 @@ int main(int argc, char** argv) {
         } else if (a == "--check" && i + 1 < argc) {
             for (const std::string& c : split_commas(argv[++i])) want.push_back(c);
         } else if (a == "--minutes" && i + 1 < argc) {
-            if (!parse_int(argv[++i], 1, 1440, minutes)) {
+            if (!parse_int(argv[++i], 1, 1440, x.minutes)) {
                 std::fprintf(stderr, "--minutes expects an integer from 1 to 1440\n");
                 return 2;
             }
@@ -1661,31 +1692,60 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "--workgroups expects integers from 1 to 1000000\n");
                     return 2;
                 }
-                wgs.push_back(n);
+                x.wgs.push_back(n);
+            }
+        } else if (a == "--allow-overcommit") {
+            x.allow_overcommit = true;
+        } else if (a == "--table" && i + 1 < argc) {
+            x.table = argv[++i];
+            if (x.table.empty()) {
+                std::fprintf(stderr, "--table expects a file path\n");
+                return 2;
+            }
+        } else if (a == "--table-mib" && i + 1 < argc) {
+            if (!parse_int(argv[++i], 64, INT_MAX, x.table_mib)) {
+                std::fprintf(stderr, "--table-mib expects an integer of at least 64\n");
+                return 2;
+            }
+        } else if ((a == "--paging-from-mib" || a == "--paging-to-mib") && i + 1 < argc) {
+            if (!parse_int(argv[++i], 1024, INT_MAX, a == "--paging-from-mib" ? x.paging_from_mib : x.paging_to_mib)) {
+                std::fprintf(stderr, "%s expects an integer of at least 1024\n", a.c_str());
+                return 2;
             }
         } else {
             return usage();
         }
     }
+    if (x.paging_from_mib >= x.paging_to_mib) {
+        std::fprintf(stderr, "--paging-from-mib must be below --paging-to-mib\n");
+        return 2;
+    }
     if (list) {
-        for (size_t i = 0; i < std::size(NAMES); ++i) std::printf("%s%s", i ? " " : "", NAMES[i]);
+        for (size_t i = 0; i < std::size(CHECKS); ++i) std::printf("%s%s", i ? " " : "", CHECKS[i].name);
         std::printf("\n");
         return 0;
     }
     if (want.empty()) return usage();
-    for (const std::string& c : want)
-        if (std::find(std::begin(NAMES), std::end(NAMES), c) == std::end(NAMES)) {
+    std::vector<const Check*> picked;
+    for (const std::string& c : want) {
+        const Check* k = std::find_if(std::begin(CHECKS), std::end(CHECKS), [&](const Check& e) { return c == e.name; });
+        if (k == std::end(CHECKS)) {
             std::fprintf(stderr, "unknown check: %s\n", c.c_str());
             return 2;
         }
-    Ctx x;
+        picked.push_back(k);
+    }
     const Res r0 = probe(x);
     bool ok = true;
-    for (const std::string& c : want) {
+    for (const Check* k : picked) {
+        const std::string c = k->name;
         Res r;
+        // precedence: r0's own line; needs_flag without the flag; a stub's "not built", device or not; r0's refusal; the check
         if (c == "r0") r = r0;
+        else if (k->needs_flag && !x.allow_overcommit) r.note = "needs --allow-overcommit";
+        else if (k->run == not_built) r = not_built(x);
         else if (x.dev < 0) r.note = "refused: " + r0.note;
-        else r = run_check(c, x, minutes, wgs);
+        else r = run_check(*k, x);
         emit(c, r);
         ok = ok && (r.pass || (record_only(c) && x.dev >= 0));
     }
