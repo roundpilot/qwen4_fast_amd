@@ -1,4 +1,4 @@
-// Risk-check selftest for gfx1100 (R0 to R5, R1b, R11): one JSON line per check, as in the plan's "Shared formats".
+// Risk-check selftest for gfx1100 (R0 to R5, R1b, R5n, R11, R11c): one JSON line per check, as in the plan's "Shared formats".
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -39,6 +39,7 @@
 
 typedef _Float16 h16v __attribute__((ext_vector_type(16)));
 typedef float f8v __attribute__((ext_vector_type(8)));
+typedef int i2v __attribute__((ext_vector_type(2)));
 typedef int i4v __attribute__((ext_vector_type(4)));
 typedef int i8v __attribute__((ext_vector_type(8)));
 typedef unsigned u8v __attribute__((ext_vector_type(8)));
@@ -47,6 +48,8 @@ using clk = std::chrono::steady_clock;
 constexpr size_t MIB = 1ull << 20;
 constexpr size_t SLAB = 256 * MIB;
 constexpr int GEMV_K = 4096, MM_KS = 256;  // GEMV depth; WMMA depth in 16-wide steps (K = 4096)
+constexpr int Q4_CH = GEMV_K / 32, Q4_ROWS = (int)(SLAB / (GEMV_K / 2));  // R5n: 32-weight Q4_0 chunks per row; rows in one slab
+constexpr int CAND_CAP = 4096;  // R11c candidate list length per row
 constexpr uint32_t SEED_A = 501, SEED_B = 502, SEED_W = 503, SEED_X = 504;
 
 // ---------------------------------------------------------------- device code
@@ -247,6 +250,97 @@ __global__ __launch_bounds__(256) void k_amd_wmma_iu8_stream(const i4v* w, const
     for (int i = 0; i < 8; ++i) y[((size_t)tile * 16 + 2 * i + (lane >> 4)) * 16 + l] = c[i];
 }
 
+// IU4 twin of k_amd_wmma_iu8_reg with unsigned nibbles: lane l holds A row l%16 and B column l%16 (8 bytes each).
+__global__ __launch_bounds__(256) void k_amd_wmma_iu4_reg(int iters, unsigned* out) {
+    const int lane = threadIdx.x & 31, l = lane & 15;
+    i2v a, b;
+#pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        a[w] = (int)pat(l * 2 + w, SEED_A);
+        b[w] = (int)pat(l * 2 + w, SEED_B);
+    }
+    i8v c0, c1, c2, c3;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        c0[i] = (int)pat(lane * 8 + i, 10);
+        c1[i] = (int)pat(lane * 8 + i, 11);
+        c2[i] = (int)pat(lane * 8 + i, 12);
+        c3[i] = (int)pat(lane * 8 + i, 13);
+    }
+    for (int it = 0; it < iters; ++it) {
+        c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a, false, b, c0, false);
+        c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a, false, b, c1, false);
+        c2 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a, false, b, c2, false);
+        c3 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a, false, b, c3, false);
+    }
+    const u8v s = (u8v)c0 + (u8v)c1 + (u8v)c2 + (u8v)c3;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) out[(blockIdx.x * 256 + threadIdx.x) * 8 + i] = s[i];
+}
+
+// R5n slab: Q4_0 nibbles tile-major [16-row tile][32-weight chunk][16 rows] x 16 bytes; byte j holds weight j (low) and j + 16 (high).
+__global__ __launch_bounds__(256) void k_amd_q4_rowsum(const i4v* w, int rows, int* sq) {
+    const int r = blockIdx.x * 256 + threadIdx.x;
+    if (r >= rows) return;
+    const i4v* p = w + (size_t)(r / 16) * Q4_CH * 16 + (r & 15);
+    unsigned acc = 0;
+    for (int t = 0; t < Q4_CH; ++t) {
+        const i4v v = p[t * 16];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc = q4amd::dp4a_uu((unsigned)v[j] & 0x0F0F0F0Fu, 0x01010101u, acc);
+            acc = q4amd::dp4a_uu(((unsigned)v[j] >> 4) & 0x0F0F0F0Fu, 0x01010101u, acc);
+        }
+    }
+    sq[r] = (int)acc;
+}
+
+// One wave per tile; the raw chunk halves are the A operands. xb is [k step][16 columns] in A's nibble order: column n < 8 the high plane of token n, else the low plane of token n - 8.
+__global__ __launch_bounds__(256) void k_amd_q4_iu4nib_stream(const i4v* w, const i2v* xb, const int* sq, const int* su, int tiles, int* y) {
+    __shared__ i2v xs[2 * Q4_CH * 16];
+    for (int i = threadIdx.x; i < 2 * Q4_CH * 16; i += 256) xs[i] = xb[i];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, l = lane & 15;
+    for (int tile = blockIdx.x * 8 + (threadIdx.x >> 5); tile < tiles; tile += gridDim.x * 8) {
+        const i4v* wp = w + (size_t)tile * Q4_CH * 16 + l;
+        i8v c = {};
+#pragma unroll 8
+        for (int t = 0; t < Q4_CH; ++t) {
+            const i4v q = wp[t * 16];
+            c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, q.xy, false, xs[(2 * t) * 16 + l], c, false);
+            c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, q.zw, false, xs[(2 * t + 1) * 16 + l], c, false);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int ql = __shfl_xor(c[i], 8, 32), r = tile * 16 + 2 * i + (lane >> 4);
+            if (l < 8) y[(size_t)r * 8 + l] = q4amd::q4_nib_combine(c[i], ql, sq[r], su[l], GEMV_K);
+        }
+    }
+}
+
+// Same slab unpacked to bytes on 8 live IU8 columns (columns 8 to 15 repeat them and are dropped); xb is [k step][8 tokens] x 16 bytes.
+__global__ __launch_bounds__(256) void k_amd_q4_iu8_stream(const i4v* w, const i4v* xb, const int* su, int tiles, int* y) {
+    __shared__ i4v xs[2 * Q4_CH * 8];
+    for (int i = threadIdx.x; i < 2 * Q4_CH * 8; i += 256) xs[i] = xb[i];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, l = lane & 15;
+    for (int tile = blockIdx.x * 8 + (threadIdx.x >> 5); tile < tiles; tile += gridDim.x * 8) {
+        const i4v* wp = w + (size_t)tile * Q4_CH * 16 + l;
+        i8v c = {};
+#pragma unroll 8
+        for (int t = 0; t < Q4_CH; ++t) {
+            const i4v q = wp[t * 16];
+            c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, q & 0x0F0F0F0F, true, xs[(2 * t) * 8 + (l & 7)], c, false);
+            c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, (q >> 4) & 0x0F0F0F0F, true, xs[(2 * t + 1) * 8 + (l & 7)], c, false);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = tile * 16 + 2 * i + (lane >> 4);
+            if (l < 8) y[(size_t)r * 8 + l] = c[i] - 8 * su[l] + 1024 * GEMV_K;  // sum of (q - 8) x with su = sum of (x + 128)
+        }
+    }
+}
+
 // Indexer scores by the rule of q4amd::idx_score: keys [layer][stride][128], queries [layer][8 x 4 heads][128].
 __global__ __launch_bounds__(256) void k_amd_idx_score(const int8_t* keys, const float* kscale, const int8_t* qv, const float* qscale,
                                                        int n, int stride, float* scores) {
@@ -352,6 +446,112 @@ __global__ __launch_bounds__(1024) void k_amd_idx_top512(const float* scores, in
         er += __popcll(em);
         pos += __popcll(tm);
     }
+}
+
+// R11c carry threshold: the previous 512th score minus frac of its magnitude; NaN keeps nothing.
+__host__ __device__ inline float carry_t0(float s512, float frac) { return s512 - frac * (s512 < 0.0f ? -s512 : s512); }
+
+// Inverse of score_key; the NaN key gives NaN and both zeros give +0.
+__device__ inline float key_score(uint32_t k) { return __uint_as_float((k & 0x80000000u) ? k & 0x7FFFFFFFu : ~k); }
+
+// R11 scores, keeping groups at or above carry_t0 in per-row lists of (score key << 32 | ~index); cnt counts past CAND_CAP, where writes stop.
+__global__ __launch_bounds__(256) void k_amd_idx_score_carry(const int8_t* keys, const float* kscale, const int8_t* qv, const float* qscale, int n,
+                                                             int stride, const float* thr, float frac, unsigned* cnt, unsigned long long* cand) {
+    __shared__ unsigned lc[8], gb[8];
+    const int t = threadIdx.x, lane = t & 31, g = blockIdx.x * 256 + t, ly = blockIdx.y;
+    const bool valid = g < n;
+    const size_t row = (size_t)ly * stride + (valid ? g : 0);
+    const int4* kp = reinterpret_cast<const int4*>(keys + row * 128);
+    int kw[32];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int4 v = kp[j];
+        kw[4 * j] = v.x; kw[4 * j + 1] = v.y; kw[4 * j + 2] = v.z; kw[4 * j + 3] = v.w;
+    }
+    const float ks = kscale[row];
+    const int* qb = reinterpret_cast<const int*>(qv) + (size_t)ly * 32 * 32;
+    const float* qs = qscale + ly * 32;
+    if (t < 8) lc[t] = 0;
+    __syncthreads();
+    const unsigned long long lt = (1ull << lane) - 1;
+    float sc[8];
+    bool keep[8];
+    unsigned off[8];
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        float h[4];
+#pragma unroll
+        for (int hd = 0; hd < 4; ++hd) {
+            const int* qw = qb + (q * 4 + hd) * 32;
+            int acc = 0;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) acc = __builtin_amdgcn_sudot4(true, kw[j], true, qw[j], acc, false);
+            h[hd] = fmaxf(0.0f, (float)acc * qs[q * 4 + hd] * ks);
+        }
+        sc[q] = (h[0] + h[1]) + (h[2] + h[3]);
+        keep[q] = valid && sc[q] >= carry_t0(thr[ly * 8 + q], frac);
+        // wave32 ballot compaction, one LDS counter per row
+        const unsigned long long m = __ballot(keep[q]);
+        unsigned wo = 0;
+        if (lane == 0 && m) wo = atomicAdd(&lc[q], (unsigned)__popcll(m));
+        off[q] = __shfl(wo, 0, 32) + (unsigned)__popcll(m & lt);
+    }
+    __syncthreads();
+    if (t < 8 && lc[t]) gb[t] = atomicAdd(&cnt[ly * 8 + t], lc[t]);  // one global atomic per workgroup and row
+    __syncthreads();
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const unsigned pos = keep[q] ? gb[q] + off[q] : (unsigned)CAND_CAP;
+        if (pos < (unsigned)CAND_CAP)
+            cand[(size_t)(ly * 8 + q) * CAND_CAP + pos] = ((unsigned long long)score_key(sc[q]) << 32) | (uint32_t)~g;
+    }
+}
+
+// Exact top 512 of a row's list when it holds 512 to CAND_CAP entries (else the row takes the second pass), ascending by index; thr gets the 512th score.
+__global__ __launch_bounds__(1024) void k_amd_idx_top512_cand(const unsigned* cnt, const unsigned long long* cand, float* thr, uint32_t* out) {
+    __shared__ unsigned long long key[CAND_CAP];
+    __shared__ uint32_t top[512];
+    const int row = blockIdx.y * gridDim.x + blockIdx.x, t = threadIdx.x;
+    const unsigned c = cnt[row];
+    if (c < 512u || c > (unsigned)CAND_CAP) return;
+    int nn = 512;
+    while (nn < (int)c) nn <<= 1;
+    for (int i = t; i < nn; i += 1024) key[i] = i < (int)c ? cand[(size_t)row * CAND_CAP + i] : 0ull;
+    __syncthreads();
+    // bitonic sort, descending: larger score, then lower index, first
+    for (int k = 2; k <= nn; k <<= 1)
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = t; i < nn; i += 1024) {
+                const int p = i ^ j;
+                if (p > i) {
+                    const unsigned long long a = key[i], b = key[p];
+                    if (((i & k) == 0) == (a < b)) { key[i] = b; key[p] = a; }
+                }
+            }
+            __syncthreads();
+        }
+    if (t < 512) top[t] = ~(uint32_t)key[t];
+    __syncthreads();
+    if (t < 512) {
+        const uint32_t v = top[t];
+        int pos = 0;
+        for (int j = 0; j < 512; ++j) pos += top[j] < v;
+        out[(size_t)row * 512 + pos] = v;
+    }
+    if (t == 0) thr[row] = key_score((uint32_t)(key[511] >> 32));
+}
+
+__device__ inline float nan_min(float a, float b) { return (a != a || b != b) ? a + b : (b < a ? b : a); }
+
+// Second-pass rows' thr: the 512th score of the exact selection, NaN if any selected score is NaN (topk512_carry's rule).
+__global__ __launch_bounds__(32) void k_amd_sel_thr(const float* scores, int stride, const uint32_t* sel, float* thr) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    const float* s = scores + (size_t)row * stride;
+    const uint32_t* o = sel + (size_t)row * 512;
+    float r = s[o[lane]];
+    for (int i = lane + 32; i < 512; i += 32) r = nan_min(r, s[o[i]]);
+    for (int k = 16; k; k >>= 1) r = nan_min(r, __shfl_xor(r, k, 32));
+    if (lane == 0) thr[row] = r;
 }
 
 // One whole R1b tape per launch: thread 0 claims and waits, the workgroup loads the dep stage and writes one task.
@@ -1023,28 +1223,125 @@ static Res r5(Ctx& x) {
     return r;
 }
 
-static Res r11(Ctx& x) {
+// N4: IU4 in registers, then one slab of Q4_0 times 8 int8 tokens as 16 nibble columns on IU4 against 8 live IU8 columns.
+static Res r5n(Ctx& x) {
     Res r;
-    constexpr int L = 10, S = 131072, Q = 8;
-    std::vector<int8_t> keys((size_t)L * S * 128), qv((size_t)L * 32 * 128);
-    std::vector<float> ks((size_t)L * S), qs((size_t)L * 32);
-    auto fill8 = [](std::vector<int8_t>& v, uint32_t seed) {
-        for (size_t i = 0; i < v.size() / 4; ++i) {
-            const uint32_t w = pat(i, seed);
-            std::memcpy(&v[4 * i], &w, 4);
+    constexpr int KS = GEMV_K / 16, tiles = Q4_ROWS / 16, VR = 2048;
+    const int blocks = x.cus * 4, threads = blocks * 256;
+    size_t fr = 0, tot = 0;
+    HIPCK(hipMemGetInfo(&fr, &tot));
+    const size_t need = SLAB + (size_t)Q4_ROWS * 9 * 4 + (size_t)threads * 8 * 4 + 64 * 1024;
+    if (fr < need + (size_t)q4amd::VRAM_RESERVE_MIB * MIB) throw Fail{"not enough free VRAM"};
+    bool reg_ok = true, nib_ok = true, iu8_ok = true;
+    {
+        DMem out((size_t)threads * 8 * 4);
+        auto run = [&](int it) { k_amd_wmma_iu4_reg<<<blocks, 256>>>(it, out.as<unsigned>()); };
+        const int it = wmma_iters(timed(x, [&] { run(256); }));
+        const float ms = timed(x, [&] { run(it); });
+        live_cols(r.m, "tflops_wmma_iu4_reg", threads / 32.0 * it * 4 * 8192.0 / (ms * 1e9));
+        uint32_t P[16][16];
+        for (int mm = 0; mm < 16; ++mm)
+            for (int nn = 0; nn < 16; ++nn) {
+                uint32_t acc = 0;
+                for (int w = 0; w < 2; ++w)
+                    for (int j = 0; j < 8; ++j) acc += ((pat(mm * 2 + w, SEED_A) >> 4 * j) & 15u) * ((pat(nn * 2 + w, SEED_B) >> 4 * j) & 15u);
+                P[mm][nn] = acc;
+            }
+        const std::vector<uint32_t> got = download<uint32_t>(out, (size_t)threads * 8);
+        for (int g = 0; g < threads; ++g) {
+            const int lane = g & 31;
+            for (int i = 0; i < 8; ++i) {
+                uint32_t e = 4u * (uint32_t)it * P[2 * i + lane / 16][lane & 15];
+                for (uint32_t j = 0; j < 4; ++j) e += pat(lane * 8 + i, 10 + j);
+                reg_ok = reg_ok && got[(size_t)g * 8 + i] == e;
+            }
         }
-    };
+    }
+    // 8 int8 tokens; su is q4_dot_nib's activation sum, a by-product of quantizing x
+    std::vector<int8_t> xv((size_t)8 * GEMV_K);
+    for (size_t i = 0; i < xv.size(); ++i) xv[i] = (int8_t)(uint8_t)pat(i, SEED_X);
+    std::vector<int> su(8, 0);
+    for (int c = 0; c < 8; ++c)
+        for (int k = 0; k < GEMV_K; ++k) su[c] += xv[(size_t)c * GEMV_K + k] + 128;
+    // nibble p of k step 2t + h pairs with chunk t's weight 8h + p/2 (+16 when p is odd), as in the raw chunk bytes
+    std::vector<uint32_t> xb4((size_t)KS * 16 * 2);
+    for (int ks = 0; ks < KS; ++ks)
+        for (int nn = 0; nn < 16; ++nn) {
+            uint64_t v = 0;
+            for (int p = 0; p < 16; ++p) {
+                const int k = 32 * (ks / 2) + 8 * (ks % 2) + p / 2 + 16 * (p % 2), u = xv[(size_t)(nn & 7) * GEMV_K + k] + 128;
+                v |= (uint64_t)(nn < 8 ? u >> 4 : u & 15) << 4 * p;
+            }
+            xb4[((size_t)ks * 16 + nn) * 2] = (uint32_t)v;
+            xb4[((size_t)ks * 16 + nn) * 2 + 1] = (uint32_t)(v >> 32);
+        }
+    std::vector<int8_t> xb8((size_t)KS * 8 * 16);
+    for (int ks = 0; ks < KS; ++ks)
+        for (int c = 0; c < 8; ++c) std::memcpy(&xb8[((size_t)ks * 8 + c) * 16], &xv[(size_t)c * GEMV_K + 16 * ks], 16);
+    std::vector<int> ref((size_t)VR * 8);
+    std::vector<uint8_t> q(GEMV_K);
+    for (int rr = 0; rr < VR; ++rr) {
+        for (int t = 0; t < Q4_CH; ++t)
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t b = (uint8_t)(pat((((size_t)(rr / 16) * Q4_CH + t) * 16 + rr % 16) * 4 + j / 4, SEED_W) >> 8 * (j % 4));
+                q[32 * t + j] = b & 15;
+                q[32 * t + 16 + j] = b >> 4;
+            }
+        for (int c = 0; c < 8; ++c) ref[(size_t)rr * 8 + c] = q4amd::q4_dot_ref(q.data(), &xv[(size_t)c * GEMV_K], GEMV_K);
+    }
+    DMem w(SLAB), dx4(xb4.size() * 4), dx8(xb8.size()), dsq((size_t)Q4_ROWS * 4), dsu(8 * 4), y((size_t)Q4_ROWS * 8 * 4);
+    fill(x, w.p, w.n, SEED_W);
+    HIPCK(hipMemcpy(dx4.p, xb4.data(), dx4.n, hipMemcpyHostToDevice));
+    HIPCK(hipMemcpy(dx8.p, xb8.data(), dx8.n, hipMemcpyHostToDevice));
+    HIPCK(hipMemcpy(dsu.p, su.data(), dsu.n, hipMemcpyHostToDevice));
+    const i4v* wp = w.as<const i4v>();
+    timed(x, [&] { k_amd_q4_rowsum<<<Q4_ROWS / 256, 256>>>(wp, Q4_ROWS, dsq.as<int>()); });  // untimed, as a load-time table
+    const int grid = x.cus * 2;
+    HIPCK(hipMemset(y.p, 0xFF, y.n));
+    const float ms4 = med3(x, [&] {
+        k_amd_q4_iu4nib_stream<<<grid, 256>>>(wp, dx4.as<const i2v>(), dsq.as<const int>(), dsu.as<const int>(), tiles, y.as<int>());
+    });
+    nib_ok = download<int>(y, (size_t)VR * 8) == ref;
+    HIPCK(hipMemset(y.p, 0xFF, y.n));
+    const float ms8 = med3(x, [&] { k_amd_q4_iu8_stream<<<grid, 256>>>(wp, dx8.as<const i4v>(), dsu.as<const int>(), tiles, y.as<int>()); });
+    iu8_ok = download<int>(y, (size_t)VR * 8) == ref;
+    r.m.f("ms_iu4nib", ms4).f("ms_iu8", ms8).f("speedup_nib", ms8 / ms4).b("meets_1p6x", ms8 >= 1.6 * ms4).b("nib_ok", nib_ok)
+        .b("iu8_ok", iu8_ok).b("reg_ok", reg_ok);
+    r.pass = nib_ok && iu8_ok && reg_ok;
+    return r;
+}
+
+static void fill8(std::vector<int8_t>& v, uint32_t seed) {
+    for (size_t i = 0; i < v.size() / 4; ++i) {
+        const uint32_t w = pat(i, seed);
+        std::memcpy(&v[4 * i], &w, 4);
+    }
+}
+
+static void fill_scales(std::vector<float>& v, uint32_t seed) {
+    for (size_t i = 0; i < v.size(); ++i) v[i] = 0.01f + (float)(pat(i, seed) >> 8) * 5.9604645e-10f;
+}
+
+// R11's keys and queries; copies of earlier groups give equal scores, so the lower-index tie rule is exercised.
+static void idx_inputs(std::vector<int8_t>& keys, std::vector<float>& ks, std::vector<int8_t>& qv, std::vector<float>& qs, int L, int S) {
     fill8(keys, 1101);
     fill8(qv, 1102);
-    for (size_t i = 0; i < ks.size(); ++i) ks[i] = 0.01f + (float)(pat(i, 1103) >> 8) * 5.9604645e-10f;
-    for (size_t i = 0; i < qs.size(); ++i) qs[i] = 0.01f + (float)(pat(i, 1104) >> 8) * 5.9604645e-10f;
-    // copies of earlier groups give equal scores, so the lower-index tie rule is exercised
+    fill_scales(ks, 1103);
+    fill_scales(qs, 1104);
     for (int l = 0; l < L; ++l)
         for (int g = 61; g < S; g += 61) {
             const size_t d = (size_t)l * S + g, s = d - 5;
             std::memcpy(&keys[d * 128], &keys[s * 128], 128);
             ks[d] = ks[s];
         }
+}
+
+static Res r11(Ctx& x) {
+    Res r;
+    constexpr int L = 10, S = 131072, Q = 8;
+    std::vector<int8_t> keys((size_t)L * S * 128), qv((size_t)L * 32 * 128);
+    std::vector<float> ks((size_t)L * S), qs((size_t)L * 32);
+    idx_inputs(keys, ks, qv, qs, L, S);
     DMem dk(keys.size()), dks(ks.size() * 4), dq(qv.size()), dqs(qs.size() * 4), dsc((size_t)L * Q * S * 4), dout((size_t)L * Q * 512 * 4);
     HIPCK(hipMemcpy(dk.p, keys.data(), dk.n, hipMemcpyHostToDevice));
     HIPCK(hipMemcpy(dks.p, ks.data(), dks.n, hipMemcpyHostToDevice));
@@ -1079,6 +1376,128 @@ static Res r11(Ctx& x) {
     r.m.f("ms_256k", ms[0]).f("ms_512k", ms[1]).b("identical", same).b("within_budget", within);
     if (!within) r.note = "budget 0.5 ms at 256K, 0.8 ms at 512K";
     r.pass = same;
+    return r;
+}
+
+// N8: R11's keys with queries that drift 4 bytes in 128 per step (all rewritten at step 32), selected through a carried threshold.
+static Res r11c(Ctx& x) {
+    Res r;
+    constexpr int L = 10, S = 131072, Q = 8, R = L * Q, STEPS = 64, SHIFT = 32;
+    const int ns[2] = {65536, 131072}, mpct[3] = {0, 2, 5};
+    const float frac[3] = {0.0f, 0.02f, 0.05f};
+    const char* const sz[2] = {"256k", "512k"};
+    size_t fr = 0, tot = 0;
+    HIPCK(hipMemGetInfo(&fr, &tot));
+    const size_t need = (size_t)L * S * 132 + (size_t)L * 32 * 132 + (size_t)R * S * 4 + (size_t)R * CAND_CAP * 8 + (size_t)R * 512 * 8 + (size_t)R * 28;
+    if (fr < need + (size_t)q4amd::VRAM_RESERVE_MIB * MIB) throw Fail{"not enough free VRAM"};
+    std::vector<int8_t> keys((size_t)L * S * 128), qv((size_t)L * 32 * 128);
+    std::vector<float> ks((size_t)L * S), qs((size_t)L * 32);
+    idx_inputs(keys, ks, qv, qs, L, S);
+    DMem dk(keys.size()), dks(ks.size() * 4), dq(qv.size()), dqs(qs.size() * 4), dsc((size_t)R * S * 4), dref((size_t)R * 512 * 4),
+        dsel((size_t)R * 512 * 4), dcnt((size_t)R * 4), dcand((size_t)R * CAND_CAP * 8), dthr((size_t)6 * R * 4);
+    HIPCK(hipMemcpy(dk.p, keys.data(), dk.n, hipMemcpyHostToDevice));
+    HIPCK(hipMemcpy(dks.p, ks.data(), dks.n, hipMemcpyHostToDevice));
+    HIPCK(hipMemset(dthr.p, 0xFF, dthr.n));  // NaN: step 0 keeps nothing and takes the second pass
+    float* const sc = dsc.as<float>();
+    uint32_t* const sel = dsel.as<uint32_t>();
+    // the existing exact path on layers l0 to l0 + nl - 1
+    auto exact = [&](int n, int l0, int nl, uint32_t* out) {
+        k_amd_idx_score<<<dim3(n / 256, nl), 256>>>(dk.as<int8_t>() + (size_t)l0 * S * 128, dks.as<float>() + (size_t)l0 * S,
+                                                    dq.as<int8_t>() + l0 * 32 * 128, dqs.as<float>() + l0 * 32, n, S, sc + (size_t)l0 * Q * S);
+        k_amd_idx_top512<<<dim3(Q, nl), 1024>>>(sc + (size_t)l0 * Q * S, n, S, out + l0 * Q * 512);
+    };
+    double ms[2][3] = {};
+    long long second[2][3] = {}, over[2][3] = {};
+    bool same = true, host_ok = true;
+    std::vector<float> hs, th0(R), th1(R);
+    std::vector<uint32_t> hsel(512);
+    for (int s = 0; s < STEPS; ++s) {
+        if (s == SHIFT) {  // abrupt regime shift: new query bytes and scales
+            fill8(qv, 1106);
+            fill_scales(qs, 1107);
+        } else if (s > 0) {
+            for (size_t h = 0; h < qv.size() / 128; ++h) {
+                const uint32_t v = pat(h, 1105 + s);
+                std::memcpy(&qv[h * 128 + 4 * (s % 32)], &v, 4);
+            }
+        }
+        HIPCK(hipMemcpy(dq.p, qv.data(), dq.n, hipMemcpyHostToDevice));
+        HIPCK(hipMemcpy(dqs.p, qs.data(), dqs.n, hipMemcpyHostToDevice));
+        const bool host = s == 0 || s == 1 || s == STEPS - 1;
+        if (host) {
+            hs.resize((size_t)R * S);
+            for (int l = 0; l < L; ++l)
+                for (int q = 0; q < Q; ++q)
+                    for (int g = 0; g < S; ++g)
+                        hs[((size_t)l * Q + q) * S + g] = q4amd::idx_score(&keys[((size_t)l * S + g) * 128], ks[(size_t)l * S + g],
+                                                                          &qv[((size_t)l * 32 + q * 4) * 128], &qs[(size_t)l * 32 + q * 4]);
+        }
+        for (int v = 0; v < 2; ++v) {
+            const int n = ns[v];
+            timed(x, [&] { exact(n, 0, L, dref.as<uint32_t>()); });
+            const std::vector<uint32_t> ref = download<uint32_t>(dref, (size_t)R * 512);
+            for (int m = 0; m < 3; ++m) {
+                float* const th = dthr.as<float>() + (v * 3 + m) * R;
+                const bool hc = host && m == 0;
+                if (hc) HIPCK(hipMemcpy(th0.data(), th, R * 4, hipMemcpyDeviceToHost));
+                HIPCK(hipMemset(sel, 0xFF, dsel.n));
+                const float fast = timed(x, [&] {
+                    HIPCK(hipMemsetAsync(dcnt.p, 0, dcnt.n, nullptr));
+                    k_amd_idx_score_carry<<<dim3(n / 256, L), 256>>>(dk.as<int8_t>(), dks.as<float>(), dq.as<int8_t>(), dqs.as<float>(), n, S, th, frac[m],
+                                                                    dcnt.as<unsigned>(), dcand.as<unsigned long long>());
+                    k_amd_idx_top512_cand<<<dim3(Q, L), 1024>>>(dcnt.as<unsigned>(), dcand.as<unsigned long long>(), th, sel);
+                });
+                const std::vector<unsigned> cnt = download<unsigned>(dcnt, R);
+                std::vector<int> redo;
+                for (int l = 0; l < L; ++l) {
+                    int bad = 0;
+                    for (int q = 0; q < Q; ++q) {
+                        const unsigned c = cnt[l * Q + q];
+                        bad += c < 512u || c > (unsigned)CAND_CAP;
+                        if (s > 0) over[v][m] += c > (unsigned)CAND_CAP;
+                    }
+                    if (s > 0) second[v][m] += bad;
+                    if (bad) redo.push_back(l);
+                }
+                // second pass: the existing two kernels on each layer with a short or full list, then its rows' thr
+                const float slow = redo.empty() ? 0.0f : timed(x, [&] {
+                    for (int l : redo) {
+                        exact(n, l, 1, sel);
+                        k_amd_sel_thr<<<Q, 32>>>(sc + (size_t)l * Q * S, S, sel + l * Q * 512, th + l * Q);
+                    }
+                });
+                if (s > 0) ms[v][m] += fast + slow;
+                const std::vector<uint32_t> got = download<uint32_t>(dsel, (size_t)R * 512);
+                same = same && got == ref;
+                if (!hc) continue;
+                // host rule at margin 0: same selection, kept count and carried score
+                HIPCK(hipMemcpy(th1.data(), th, R * 4, hipMemcpyDeviceToHost));
+                for (int i = 0; i < R; ++i) {
+                    const float* hr = &hs[(size_t)i * S];
+                    const float t0 = carry_t0(th0[i], 0.0f);
+                    bool sp = false;
+                    const float want = q4amd::topk512_carry(hr, (uint32_t)n, t0, hsel.data(), &sp);
+                    const long long kept = std::count_if(hr, hr + n, [t0](float z) { return z >= t0; });
+                    host_ok = host_ok && kept == (long long)cnt[i] && std::equal(hsel.begin(), hsel.end(), got.begin() + (size_t)i * 512) &&
+                              (want == th1[i] || (want != want && th1[i] != th1[i]));
+                }
+            }
+        }
+    }
+    const double rows = (double)(STEPS - 1) * R;
+    double worst[3] = {};
+    for (int v = 0; v < 2; ++v)
+        for (int m = 0; m < 3; ++m) r.m.f(("ms_" + std::string(sz[v]) + "_m" + std::to_string(mpct[m])).c_str(), ms[v][m] / (STEPS - 1));
+    for (int v = 0; v < 2; ++v)
+        for (int m = 0; m < 3; ++m) {
+            r.m.f(("second_pass_rate_" + std::string(sz[v]) + "_m" + std::to_string(mpct[m])).c_str(), second[v][m] / rows);
+            worst[m] = std::max(worst[m], second[v][m] / rows);
+        }
+    for (int v = 0; v < 2; ++v)
+        for (int m = 0; m < 3; ++m) r.m.f(("overflow_rate_" + std::string(sz[v]) + "_m" + std::to_string(mpct[m])).c_str(), over[v][m] / rows);
+    const int best = (int)(std::min_element(worst, worst + 3) - worst);
+    r.m.i("best_margin_pct", mpct[best]).b("within_rate", worst[best] < 0.05).b("identical", same).b("host_ok", host_ok);
+    r.pass = same && host_ok;
     return r;
 }
 
@@ -1159,7 +1578,7 @@ static Res r1b(Ctx& x, int minutes, std::vector<int> wgs) {
 
 // ---------------------------------------------------------------- main
 
-static const char* const NAMES[] = {"r0", "r1", "r1b", "r2", "r3a", "r3b", "r4", "r5", "r11"};
+static const char* const NAMES[] = {"r0", "r1", "r1b", "r2", "r3a", "r3b", "r4", "r5", "r5n", "r11", "r11c"};
 
 static bool record_only(const std::string& c) { return c == "r1" || c == "r2" || c == "r3b" || c == "r4"; }
 
@@ -1174,7 +1593,9 @@ static Res run_check(const std::string& c, Ctx& x, int minutes, const std::vecto
         else if (c == "r3b") r = r3b(x);
         else if (c == "r4") r = r4(x);
         else if (c == "r5") r = r5(x);
+        else if (c == "r5n") r = r5n(x);
         else if (c == "r11") r = r11(x);
+        else if (c == "r11c") r = r11c(x);
     } catch (const Fail& f) {
         r = Res{};
         r.note = f.what;

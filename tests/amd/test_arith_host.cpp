@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <random>
 #include <vector>
@@ -339,6 +340,47 @@ static void test_topk(std::mt19937& rng) {
     CHECK(got == topk_ref(s) && finite == (size_t)std::count_if(s.begin(), s.end(), [](float v) { return !std::isnan(v); }), "topk NaN ranks last");
 }
 
+static void test_q4_dot(std::mt19937& rng) {
+    const int k = 4096;
+    std::vector<uint8_t> q(k);
+    std::vector<int8_t> x(k);
+    for (int it = 0; it < 100000; ++it) {
+        for (int i = 0; i < k; ++i) { q[i] = (uint8_t)(rng() & 15u); x[i] = (int8_t)(rng() & 255u); }
+        if (q4amd::q4_dot_nib(q.data(), x.data(), k) != q4amd::q4_dot_ref(q.data(), x.data(), k)) { CHECK(false, "q4_dot_nib random"); return; }
+    }
+    for (int qv : {0, 15})
+        for (int xv : {-128, 127}) {
+            std::fill(q.begin(), q.end(), (uint8_t)qv);
+            std::fill(x.begin(), x.end(), (int8_t)xv);
+            CHECK(q4amd::q4_dot_nib(q.data(), x.data(), k) == q4amd::q4_dot_ref(q.data(), x.data(), k), "q4_dot_nib extremes");
+        }
+}
+
+static void check_carry(const std::vector<float>& s, float t0, float s512, bool have512, const char* what) {
+    std::vector<uint32_t> out(512, 0x12345678u);
+    bool second = false;
+    const float r = q4amd::topk512_carry(s.data(), (uint32_t)s.size(), t0, out.data(), &second);
+    CHECK(out == topk(s), what);
+    if (!have512) { CHECK(r == -std::numeric_limits<float>::infinity() && second, "carry n<512"); return; }
+    CHECK(fbits(r) == fbits(s512), "carry returns 512th");
+    CHECK(second == !(t0 <= s512), "carry second_pass");
+}
+
+static void test_carry(std::mt19937& rng) {
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    std::vector<float> s(65536);
+    for (float& v : s) v = ud(rng);
+    std::vector<float> d(s);
+    std::stable_sort(d.begin(), d.end(), std::greater<float>());
+    for (float t0 : {-inf, d[32768], d[511], std::nextafter(d[511], inf), inf, nan}) check_carry(s, t0, d[511], true, "carry random");
+    s.assign(4096, 1.5f);
+    for (float t0 : {-inf, 1.5f, std::nextafter(1.5f, inf), inf, nan}) check_carry(s, t0, 1.5f, true, "carry all equal");
+    s.assign(100, 0.0f);
+    for (float& v : s) v = ud(rng);
+    for (float t0 : {-inf, 0.0f, inf, nan}) check_carry(s, t0, 0.0f, false, "carry n=100");
+}
+
 int main() {
     std::mt19937 rng(20261214);
     test_conversions(rng);
@@ -346,6 +388,8 @@ int main() {
     test_mma_random(rng);
     test_idx(rng);
     test_topk(rng);
+    test_q4_dot(rng);
+    test_carry(rng);
     if (g_fail) { std::fprintf(stderr, "%d failures\n", g_fail); return 1; }
     std::printf("arith_host OK\n");
     return 0;

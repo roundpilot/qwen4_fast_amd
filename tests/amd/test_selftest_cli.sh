@@ -18,7 +18,7 @@ bad() {
 n=$((n + 1))
 out=$("$exe" --list); rc=$?
 [ "$rc" -eq 0 ] || fail "--list exited $rc"
-[ "$out" = "r0 r1 r1b r2 r3a r3b r4 r5 r11" ] || fail "--list printed: $out"
+[ "$out" = "r0 r1 r1b r2 r3a r3b r4 r5 r5n r11 r11c" ] || fail "--list printed: $out"
 
 bad unknown_check "unknown check" --check r99
 
@@ -45,6 +45,18 @@ assert [x["check"] for x in d] == ["R0", "R5", "R1"], d
 for x in d[1:]:
     assert x["pass"] is False and x["note"] == "refused: " + d[0]["note"], x
 ' || fail "--check r0,r5,r1 lines: $out"
+
+# the new checks are refused the same way
+n=$((n + 1))
+out=$("$exe" --check r0,r5n,r11c 2>/dev/null); rc=$?
+[ "$rc" -eq 1 ] || fail "--check r0,r5n,r11c without a device exited $rc"
+printf '%s\n' "$out" | python3 -c '
+import json, sys
+d = [json.loads(l) for l in sys.stdin.read().splitlines()]
+assert [x["check"] for x in d] == ["R0", "R5n", "R11c"], d
+for x in d[1:]:
+    assert x["pass"] is False and x["note"] == "refused: " + d[0]["note"], x
+' || fail "--check r0,r5n,r11c lines: $out"
 
 for v in '' abc 0 1441 4294967297 ' 5' +5 5m; do
   bad "--minutes '$v'" "--minutes expects an integer from 1 to 1440" --check r1b --minutes "$v"

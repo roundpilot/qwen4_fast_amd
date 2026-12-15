@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "amd/compat_int.hpp"
@@ -142,6 +143,26 @@ Q4AMD_FN float idx_score(const int8_t* key128, float key_scale, const int8_t* q4
     return (h[0] + h[1]) + (h[2] + h[3]);
 }
 
+// Sum of (q[i] - 8) * x[i]; one Q4_0 nibble (0 to 15) per byte of q.
+Q4AMD_FN int q4_dot_ref(const uint8_t* q, const int8_t* x, int k) {
+    int acc = 0;
+    for (int i = 0; i < k; ++i) acc += ((int)q[i] - 8) * (int)x[i];
+    return acc;
+}
+
+// q4_dot_nib's correction: plane dots qh and ql, row sum sq of q, activation sum su = 16 * suh + sul.
+Q4AMD_FN int q4_nib_combine(int qh, int ql, int sq, int su, int k) { return 16 * qh + ql - 8 * su - 128 * sq + 1024 * k; }
+
+// Same value from unsigned planes: u = x + 128, uh = u >> 4, ul = u & 15; both planes stay unsigned for one WMMA operand type.
+Q4AMD_FN int q4_dot_nib(const uint8_t* q, const int8_t* x, int k) {
+    int qh = 0, ql = 0, sq = 0, suh = 0, sul = 0;
+    for (int i = 0; i < k; ++i) {
+        const int u = (int)x[i] + 128, uh = u >> 4, ul = u & 15, qi = (int)q[i];
+        qh += qi * uh; ql += qi * ul; sq += qi; suh += uh; sul += ul;
+    }
+    return q4_nib_combine(qh, ql, sq, 16 * suh + sul, k);
+}
+
 // Exact top 512 by score (NaN last, ties to the lower index), ascending by index; tail 0xFFFFFFFF when n < 512.
 inline void topk512_exact(const float* scores, uint32_t n_groups, uint32_t* out512) {
     std::vector<uint32_t> idx(n_groups);
@@ -154,6 +175,27 @@ inline void topk512_exact(const float* scores, uint32_t n_groups, uint32_t* out5
     });
     std::sort(idx.begin(), idx.begin() + k);
     for (uint32_t i = 0; i < 512u; ++i) out512[i] = i < k ? idx[i] : 0xFFFFFFFFu;
+}
+
+// Groups with score >= t0 are selected first; fewer than 512 of them (or NaN t0) falls back to the full pass. Returns the 512th best score, -inf when n < 512.
+inline float topk512_carry(const float* scores, uint32_t n_groups, float t0, uint32_t* out512, bool* second_pass) {
+    std::vector<uint32_t> kept;
+    std::vector<float> ks;
+    for (uint32_t i = 0; i < n_groups; ++i)
+        if (scores[i] >= t0) { kept.push_back(i); ks.push_back(scores[i]); }
+    *second_pass = kept.size() < 512u;
+    if (*second_pass) topk512_exact(scores, n_groups, out512);
+    else {
+        topk512_exact(ks.data(), (uint32_t)ks.size(), out512);
+        for (uint32_t i = 0; i < 512u; ++i) out512[i] = kept[out512[i]];
+    }
+    if (n_groups < 512u) return -std::numeric_limits<float>::infinity();
+    float r = scores[out512[0]];
+    for (uint32_t i = 1; i < 512u; ++i) {
+        const float v = scores[out512[i]];
+        if (std::isnan(v) || (!std::isnan(r) && v < r)) r = v;
+    }
+    return r;
 }
 
 }  // namespace q4amd
