@@ -27,6 +27,7 @@ struct HostAtomics {
     static uint32_t fetch_add_relaxed(uint32_t* p, uint32_t v) { return at(p)->fetch_add(v, std::memory_order_relaxed); }
     static void add_release(uint32_t* p, uint32_t v) { at(p)->fetch_add(v, std::memory_order_release); }
     static void store_relaxed(uint32_t* p, uint32_t v) { at(p)->store(v, std::memory_order_relaxed); }
+    static void store_release(uint32_t* p, uint32_t v) { at(p)->store(v, std::memory_order_release); }
     static bool cas_relaxed(uint32_t* p, uint32_t expect, uint32_t desired) {
         return at(p)->compare_exchange_strong(expect, desired, std::memory_order_relaxed);
     }
@@ -49,6 +50,7 @@ struct DeviceAtomics {
     }
     __device__ static void add_release(uint32_t* p, uint32_t v) { (void)__hip_atomic_fetch_add(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT); }
     __device__ static void store_relaxed(uint32_t* p, uint32_t v) { __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+    __device__ static void store_release(uint32_t* p, uint32_t v) { __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT); }
     __device__ static bool cas_relaxed(uint32_t* p, uint32_t expect, uint32_t desired) {
         return __hip_atomic_compare_exchange_strong(p, &expect, desired, __ATOMIC_RELAXED, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
@@ -67,6 +69,7 @@ struct DeviceSysAtomics : DeviceAtomics {
     }
     __device__ static void add_release(uint32_t* p, uint32_t v) { (void)__hip_atomic_fetch_add(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM); }
     __device__ static void store_relaxed(uint32_t* p, uint32_t v) { __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM); }
+    __device__ static void store_release(uint32_t* p, uint32_t v) { __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM); }
     __device__ static bool cas_relaxed(uint32_t* p, uint32_t expect, uint32_t desired) {
         return __hip_atomic_compare_exchange_strong(p, &expect, desired, __ATOMIC_RELAXED, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     }
@@ -193,11 +196,11 @@ Q4AMD_FN uint32_t mbox_word(uint32_t seq, const uint32_t* ids8, uint32_t i) {
     return ((seq * 0x9E3779B9u) ^ ids8[i / (MBOX_WORDS / 8)]) * 0x85EBCA6Bu + i;
 }
 
-// Device side: the ids, then req_seq + 1 with release, so the host's acquire of req_seq sees them.
+// Device side: the ids, then req_seq + 1 by release store, not an RMW, so mapped host memory needs no PCIe AtomicOps; posts must be serialized.
 template <class A>
 Q4AMD_FN void mbox_post(Mailbox* m, const uint32_t* ids8) {
     for (uint32_t t = 0; t < 8; ++t) A::store_relaxed(&m->ids[t], ids8[t]);
-    A::add_release(&m->req_seq, 1u);
+    A::store_release(&m->req_seq, A::load_relaxed(&m->req_seq) + 1u);
 }
 
 // tape_wait's rule with rep_seq as progress: true once rep_seq >= seq, false on abort or (setting abort) after stall_ticks without a move; *wait_ticks is uncapped.

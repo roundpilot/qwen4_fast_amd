@@ -421,6 +421,8 @@ static void mbox_checks() {
     const uint32_t ids[8] = {11, 22, 33, 44, 55, 66, 77, 88};
     mbox_post<HostAtomics>(m.get(), ids);
     CHECK(m->req_seq == 1, "post adds 1 to req_seq");
+    mbox_post<HostAtomics>(m.get(), ids);
+    CHECK(m->req_seq == 2, "each post adds 1 to req_seq");
     for (uint32_t i = 0; i < MBOX_WORDS; ++i) HostAtomics::store_relaxed(&m->reply[i], mbox_word(4, ids, i));
     CHECK(mbox_bad<HostAtomics>(m.get(), 5) == MBOX_WORDS, "a reply filled for seq - 1 is bad in every word");
     CHECK(mbox_bad<HostAtomics>(m.get(), 4) == 0, "a reply filled for seq is good");
