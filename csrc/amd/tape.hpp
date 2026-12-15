@@ -27,6 +27,9 @@ struct HostAtomics {
     static uint32_t fetch_add_relaxed(uint32_t* p, uint32_t v) { return at(p)->fetch_add(v, std::memory_order_relaxed); }
     static void add_release(uint32_t* p, uint32_t v) { at(p)->fetch_add(v, std::memory_order_release); }
     static void store_relaxed(uint32_t* p, uint32_t v) { at(p)->store(v, std::memory_order_relaxed); }
+    static bool cas_relaxed(uint32_t* p, uint32_t expect, uint32_t desired) {
+        return at(p)->compare_exchange_strong(expect, desired, std::memory_order_relaxed);
+    }
     // Acquire once a relaxed poll has seen the count: an acquire re-read, since ThreadSanitizer ignores fences.
     static void acquire(uint32_t* p) { (void)at(p)->load(std::memory_order_acquire); }
     static void pause() { std::this_thread::yield(); }
@@ -46,11 +49,28 @@ struct DeviceAtomics {
     }
     __device__ static void add_release(uint32_t* p, uint32_t v) { (void)__hip_atomic_fetch_add(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT); }
     __device__ static void store_relaxed(uint32_t* p, uint32_t v) { __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+    __device__ static bool cas_relaxed(uint32_t* p, uint32_t expect, uint32_t desired) {
+        return __hip_atomic_compare_exchange_strong(p, &expect, desired, __ATOMIC_RELAXED, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
     // Acquire fence after the relaxed poll that saw the count: buffer_gl1_inv then buffer_gl0_inv.
     __device__ static void acquire(uint32_t*) { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); }
     __device__ static void pause() { __builtin_amdgcn_s_sleep(1); }
     // Constant-rate device clock (100 MHz on gfx11); the host scales limits by hipDeviceAttributeWallClockRate.
     __device__ static uint64_t now() { return (uint64_t)wall_clock64(); }
+};
+
+// DeviceAtomics at system scope, for words the CPU also reads and writes (the Mailbox in mapped host memory); pause and now are inherited.
+struct DeviceSysAtomics : DeviceAtomics {
+    __device__ static uint32_t load_relaxed(uint32_t* p) { return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM); }
+    __device__ static uint32_t fetch_add_relaxed(uint32_t* p, uint32_t v) {
+        return __hip_atomic_fetch_add(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __device__ static void add_release(uint32_t* p, uint32_t v) { (void)__hip_atomic_fetch_add(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM); }
+    __device__ static void store_relaxed(uint32_t* p, uint32_t v) { __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM); }
+    __device__ static bool cas_relaxed(uint32_t* p, uint32_t expect, uint32_t desired) {
+        return __hip_atomic_compare_exchange_strong(p, &expect, desired, __ATOMIC_RELAXED, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __device__ static void acquire(uint32_t*) { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); }
 };
 #endif
 
@@ -98,6 +118,21 @@ Q4AMD_FN void tape_publish(TapeState* s, uint32_t stage) {
     A::add_release(&s->stage_done[stage], 1u);
 }
 
+// LOAD task at *next_load once its gate (dep_stage) is published, skipping loads whose stage is done, else -1; never waits; relaxed, as LOAD bytes are immutable.
+template <class A>
+Q4AMD_FN int load_claim(TapeState* s, uint32_t* next_load, const TapeTask* loads, uint32_t n_loads) {
+    for (;;) {
+        const uint32_t i = A::load_relaxed(next_load);
+        if (i >= n_loads) return -1;
+        const uint32_t own = loads[i].stage, gate = loads[i].dep_stage;
+        if (own >= MAX_STAGES || (gate != TAPE_NO_DEP && gate >= MAX_STAGES)) { A::store_relaxed(&s->abort, 1u); return -1; }
+        const bool done = A::load_relaxed(&s->stage_done[own]) >= s->stage_total[own];
+        if (!done && gate != TAPE_NO_DEP && A::load_relaxed(&s->stage_done[gate]) < s->stage_total[gate]) return -1;
+        // A lost CAS means next_load moved past i, so the loop ends within n_loads turns.
+        if (A::cas_relaxed(next_load, i, i + 1u) && !done) return (int)i;
+    }
+}
+
 // FNV-1a over 32-bit words.
 Q4AMD_FN uint64_t stage_checksum(const uint32_t* data, uint32_t n) {
     uint64_t h = 0xCBF29CE484222325ull;
@@ -128,6 +163,95 @@ inline uint64_t r1b_expected_checksum(uint32_t stage) {
         return cks;
     }();
     return table[stage];
+}
+
+// R12 tape: stage 2p is narrow (one task), stage 2p + 1 wide (R12_WIDE_TASKS tasks on 60 KiB each) depends on it; LOADs of wide stage s gate on s - 2.
+constexpr uint32_t R12_PAIRS = 64, R12_WIDE_TASKS = 320, R12_TASK_WORDS = 15360;
+
+// Wide task: sum(w[i] * (2i + 1)) + dep * 0x9E3779B9 + stage * 0x85EBCA6B + item, wrapping; order-free, so any split sums to it.
+Q4AMD_FN uint32_t r12_wide(uint32_t stage, uint32_t item, const uint32_t* w, uint32_t n, uint32_t dep) {
+    uint32_t h = 0;
+    for (uint32_t i = 0; i < n; ++i) h += w[i] * (2u * i + 1u);
+    return h + dep * 0x9E3779B9u + stage * 0x85EBCA6Bu + item;
+}
+
+// Narrow task: synth_task over the previous wide stage, then iters serial rounds of a xorshift-multiply.
+Q4AMD_FN uint32_t r12_narrow(uint32_t stage, const uint32_t* prev, uint32_t n_prev, uint32_t iters) {
+    uint32_t h = synth_task(stage, 0, prev, n_prev);
+    for (uint32_t r = 0; r < iters; ++r) h = (h ^ (h >> 15)) * 0x2C1B3C6Du;
+    return h;
+}
+
+// Device-to-host mailbox: the device posts 8 token ids, the host replies with 8 tokens x 16 rows x 72 B.
+constexpr uint32_t MBOX_WORDS = 2304;
+
+// Both sides touch every word, so every access to ids and reply goes through the policy: glc loads on the device, checked by ThreadSanitizer on the host.
+struct Mailbox { uint32_t req_seq, rep_seq; uint32_t ids[8]; uint32_t reply[MBOX_WORDS]; };
+
+// Reply word i for request seq; a bijection of seq for fixed ids and i, so a reply for any other seq differs in every word.
+Q4AMD_FN uint32_t mbox_word(uint32_t seq, const uint32_t* ids8, uint32_t i) {
+    return ((seq * 0x9E3779B9u) ^ ids8[i / (MBOX_WORDS / 8)]) * 0x85EBCA6Bu + i;
+}
+
+// Device side: the ids, then req_seq + 1 with release, so the host's acquire of req_seq sees them.
+template <class A>
+Q4AMD_FN void mbox_post(Mailbox* m, const uint32_t* ids8) {
+    for (uint32_t t = 0; t < 8; ++t) A::store_relaxed(&m->ids[t], ids8[t]);
+    A::add_release(&m->req_seq, 1u);
+}
+
+// tape_wait's rule with rep_seq as progress: true once rep_seq >= seq, false on abort or (setting abort) after stall_ticks without a move; *wait_ticks is uncapped.
+template <class A>
+Q4AMD_FN bool mbox_wait(Mailbox* m, TapeState* s, uint32_t seq, uint64_t stall_ticks, uint64_t* wait_ticks) {
+    const uint64_t t0 = A::now(), gap = stall_ticks / 1024 + 1;  // a longer gap between two polls (a preempted queue) counts as this much
+    uint32_t seen = A::load_relaxed(&m->rep_seq);
+    uint64_t prev = t0, stalled = 0;
+    bool ok = false;
+    for (;;) {
+        if (A::load_relaxed(&s->abort)) break;
+        // rep_seq changes only by the host's release RMWs: the acquire re-read is in the release sequence of increment seq, so reply seq is visible.
+        const uint32_t rep = A::load_relaxed(&m->rep_seq);
+        if (rep >= seq) {
+            A::acquire(&m->rep_seq);
+            ok = true;
+            break;
+        }
+        const uint64_t t = A::now(), dt = t - prev;
+        prev = t;
+        if (rep != seen) {
+            seen = rep;
+            stalled = 0;
+        } else if ((stalled += dt < gap ? dt : gap) >= stall_ticks) {
+            A::store_relaxed(&s->abort, 1u);
+            break;
+        }
+        A::pause();
+    }
+    *wait_ticks = A::now() - t0;
+    return ok;
+}
+
+// Reply words that differ from mbox_word for seq; called after mbox_wait passed.
+template <class A>
+Q4AMD_FN uint32_t mbox_bad(Mailbox* m, uint32_t seq) {
+    uint32_t ids[8];
+    for (uint32_t t = 0; t < 8; ++t) ids[t] = A::load_relaxed(&m->ids[t]);
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < MBOX_WORDS; ++i) bad += A::load_relaxed(&m->reply[i]) != mbox_word(seq, ids, i) ? 1u : 0u;
+    return bad;
+}
+
+// Host side: answers request *served + 1 once req_seq reaches it, reply before rep_seq + 1 with release; one request is outstanding at a time.
+template <class A>
+Q4AMD_FN bool mbox_serve(Mailbox* m, uint32_t* served) {
+    if (A::load_relaxed(&m->req_seq) <= *served) return false;
+    A::acquire(&m->req_seq);
+    const uint32_t seq = ++*served;
+    uint32_t ids[8];
+    for (uint32_t t = 0; t < 8; ++t) ids[t] = A::load_relaxed(&m->ids[t]);
+    for (uint32_t i = 0; i < MBOX_WORDS; ++i) A::store_relaxed(&m->reply[i], mbox_word(seq, ids, i));
+    A::add_release(&m->rep_seq, 1u);
+    return true;
 }
 
 }  // namespace q4amd
