@@ -2,16 +2,27 @@
 # selftest_amd command-line checks that need no GPU. Usage: test_selftest_cli.sh [path/to/selftest_amd]
 set -u
 exe="${1:-./selftest_amd}"
-fail() { echo "FAIL: $*"; exit 1; }
+n=0 errs=0
+fail() { echo "FAIL: $*"; errs=$((errs + 1)); }
 
+# bad <name> <text> <args...>: exit 2 and the output has the text
+bad() {
+  local name=$1 msg=$2 out rc
+  shift 2
+  n=$((n + 1))
+  out=$("$exe" "$@" 2>&1); rc=$?
+  [ "$rc" -eq 2 ] || { fail "$name exited $rc: $out"; return; }
+  case "$out" in *"$msg"*) ;; *) fail "$name printed: $out" ;; esac
+}
+
+n=$((n + 1))
 out=$("$exe" --list); rc=$?
 [ "$rc" -eq 0 ] || fail "--list exited $rc"
 [ "$out" = "r0 r1 r1b r2 r3a r3b r4 r5 r11" ] || fail "--list printed: $out"
 
-out=$("$exe" --check r99 2>&1); rc=$?
-[ "$rc" -eq 2 ] || fail "--check r99 exited $rc"
-case "$out" in *"unknown check"*) ;; *) fail "--check r99 printed: $out" ;; esac
+bad unknown_check "unknown check" --check r99
 
+n=$((n + 1))
 out=$("$exe" --check r0 2>/dev/null); rc=$?
 [ "$rc" -eq 1 ] || fail "--check r0 without a device exited $rc"
 [ "$(printf '%s\n' "$out" | wc -l)" -eq 1 ] || fail "--check r0 printed more than one line: $out"
@@ -23,8 +34,27 @@ assert isinstance(d["note"], str) and d["note"], d
 ' || fail "--check r0 line: $out"
 case "$out" in *'"pass": false'*) ;; *) fail "--check r0 line lacks \"pass\": false: $out" ;; esac
 
-out=$("$exe" --check r1b --minutes 0 2>&1); rc=$?
-[ "$rc" -eq 2 ] || fail "--minutes 0 exited $rc"
-case "$out" in *"--minutes must be at least 1"*) ;; *) fail "--minutes 0 printed: $out" ;; esac
+# with no device every other check is refused, record-only r1 included, and the exit status is 1
+n=$((n + 1))
+out=$("$exe" --check r0,r5,r1 2>/dev/null); rc=$?
+[ "$rc" -eq 1 ] || fail "--check r0,r5,r1 without a device exited $rc"
+printf '%s\n' "$out" | python3 -c '
+import json, sys
+d = [json.loads(l) for l in sys.stdin.read().splitlines()]
+assert [x["check"] for x in d] == ["R0", "R5", "R1"], d
+for x in d[1:]:
+    assert x["pass"] is False and x["note"] == "refused: " + d[0]["note"], x
+' || fail "--check r0,r5,r1 lines: $out"
 
-echo "selftest CLI: 4 cases OK"
+for v in '' abc 0 1441 4294967297 ' 5' +5 5m; do
+  bad "--minutes '$v'" "--minutes expects an integer from 1 to 1440" --check r1b --minutes "$v"
+done
+for v in '' 0 1000001 abc 1,,2 ' 4' 4,; do
+  bad "--workgroups '$v'" "--workgroups expects integers from 1 to 1000000" --check r1b --workgroups "$v"
+done
+bad minutes_no_value    "usage:" --check r1b --minutes
+bad workgroups_no_value "usage:" --check r1b --workgroups
+bad check_no_value      "usage:" --check
+
+[ "$errs" -eq 0 ] || { echo "selftest CLI: $errs of $n cases failed"; exit 1; }
+echo "selftest CLI: $n cases OK"

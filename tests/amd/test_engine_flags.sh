@@ -2,8 +2,10 @@
 # Argument checks of the gfx1100 engine; every case fails before any device call.
 set -u
 exe=${1:-./qwen4_fast_amd}
-err=$(mktemp)
-trap 'rm -f "$err"' EXIT
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+err=$tmp/err
+: > "$tmp/m"  # any existing file passes the model, PLE and drafter file checks
 fail=0
 
 # check <name> <line|has> <stderr text> <engine args...>: exit 1, no signal, stderr has the text
@@ -24,9 +26,53 @@ check() {
   fi
 }
 
-check ple_io_ram     line 'ERROR: --ple-io ram is not available in this build' --ple-io ram
-check pf_chunk_3000  line 'ERROR: --pf-chunk expects 256, 512, 1024, 2048, 4096 or 8192' --pf-chunk 3000
-check pf_chunk_512   line 'ERROR: file not found: /nonexistent' --pf-chunk 512 --model /nonexistent
-check snap_load      has  '/nonexistent' --snap-load /nonexistent
-check trace_dir      has  '/proc/nonexistent/x' --trace /proc/nonexistent/x
+# snap <path> <kv_mode> <cur_pos> <df_ctx_len>: snapshot for max_seq 65536 with one df_ctx_len section
+snap() {
+  python3 - "$@" <<'EOF'
+import struct, sys
+path, kv, cur, dcl = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+data = struct.pack("<i", dcl)
+h = 0xcbf29ce484222325
+for b in data:
+    h = ((h ^ b) * 0x100000001b3) & (2**64 - 1)
+hdr = (b"Q4SNAP01" + struct.pack("<IIQQI", 1, kv, cur, 65536, 1)).ljust(64, b"\0")
+ent = b"df_ctx_len".ljust(24, b"\0") + struct.pack("<QQQ", 128, len(data), h)
+with open(path, "wb") as f:
+    f.write((hdr + ent).ljust(128, b"\0") + data)
+EOF
+}
+
+check ple_io_ram      line 'ERROR: --ple-io ram is not available in this build' --ple-io ram
+check pf_chunk_3000   line 'ERROR: --pf-chunk expects 256, 512, 1024, 2048, 4096 or 8192' --pf-chunk 3000
+check pf_chunk_512    line 'ERROR: file not found: /nonexistent' --pf-chunk 512 --model /nonexistent
+check snap_load       has  '/nonexistent' --snap-load /nonexistent
+check trace_dir       has  '/proc/nonexistent/x' --trace /proc/nonexistent/x --model "$tmp/m" --ple-gguf "$tmp/m"
+
+check model_empty     line 'ERROR: --model needs a path' --model '' --ple-gguf "$tmp/m"
+check ple_no_value    line 'ERROR: --ple-gguf needs a path' --model "$tmp/m" --ple-gguf
+
+check trace_u_alone   line 'ERROR: --trace-u and --trace-layers-step need --trace' --trace-u
+check layers_alone    line 'ERROR: --trace-u and --trace-layers-step need --trace' --trace-layers-step 0
+check snap_save_alone line 'ERROR: --snap-save and --snap-at go together' --snap-save "$tmp/s.q4snap"
+check snap_at_alone   line 'ERROR: --snap-save and --snap-at go together' --snap-at 4
+check snap_at_neg     line 'ERROR: --snap-at expects a non-negative integer' --snap-at -1
+check snap_at_text    line 'ERROR: --snap-at expects a non-negative integer' --snap-at 4x
+check snap_at_big     line 'ERROR: --snap-at expects a non-negative integer' --snap-at 2147483648
+check layers_text     line 'ERROR: --trace-layers-step expects a non-negative integer' --trace-layers-step abc
+check layers_no_value line 'ERROR: --trace-layers-step expects a non-negative integer' --trace-layers-step
+
+check snap_serve      line 'ERROR: --snap-load does not work with --serve-stdin' --snap-load /nonexistent --serve-stdin
+snap "$tmp/kv2.q4snap" 2 8 8
+check snap_header     line 'ERROR: snapshot has kv_mode 2, max_seq 65536; this run has kv_mode 1, max_seq 65536' \
+  --snap-load "$tmp/kv2.q4snap"
+snap "$tmp/dcl0.q4snap" 1 8 0
+check snap_df_stale   line "ERROR: $tmp/dcl0.q4snap: df_ctx_len 0 does not match cur_pos 8" \
+  --snap-load "$tmp/dcl0.q4snap" --dflash "$tmp/m"
+check snap_df_nospec  line 'ERROR: file not found: /nonexistent' \
+  --snap-load "$tmp/dcl0.q4snap" --dflash "$tmp/m" --mode nospec --model /nonexistent
+
+mkdir "$tmp/tr"
+echo keep > "$tmp/tr/steps.jsonl"
+check trace_kept      line 'ERROR: file not found: /nonexistent' --trace "$tmp/tr" --model /nonexistent
+[ "$(cat "$tmp/tr/steps.jsonl")" = keep ] || { echo "FAIL trace_kept: steps.jsonl was truncated"; fail=1; }
 exit $fail
