@@ -137,7 +137,23 @@ static void unit_checks() {
     t_pauses = 0;
     CHECK(!tape_wait<Counting>(a.get(), 0, 10), "unpublished stage times out");
     CHECK(t_pauses == 10, "timeout after exactly max_polls polls");
-    CHECK(a->abort == 1, "timeout sets abort");
+    CHECK(HostAtomics::load_relaxed(&a->abort) == 1, "timeout sets abort");
+
+    std::unique_ptr<TapeState> c(new TapeState());
+    c->stage_total[0] = 1;
+    tape_publish<HostAtomics>(c.get(), 0);
+    CHECK(tape_wait<HostAtomics>(c.get(), 0, 0), "max_polls 0 passes a published stage");
+    CHECK(HostAtomics::load_relaxed(&c->abort) == 0, "published stage with max_polls 0 leaves abort clear");
+    c->stage_total[1] = 1;
+    CHECK(!tape_wait<Counting>(c.get(), 1, 0), "max_polls 0 fails an unpublished stage");
+    CHECK(HostAtomics::load_relaxed(&c->abort) == 1, "max_polls 0 timeout sets abort");
+
+    std::unique_ptr<TapeState> d(new TapeState());
+    CHECK(!tape_wait<HostAtomics>(d.get(), MAX_STAGES, 10), "wait on stage >= MAX_STAGES fails");
+    CHECK(HostAtomics::load_relaxed(&d->abort) == 1, "wait on stage >= MAX_STAGES aborts");
+    std::unique_ptr<TapeState> e(new TapeState());
+    tape_publish<HostAtomics>(e.get(), MAX_STAGES);
+    CHECK(HostAtomics::load_relaxed(&e->abort) == 1, "publish of stage >= MAX_STAGES aborts");
 
     std::unique_ptr<TapeState> b(new TapeState());
     b->stage_total[0] = 2;
@@ -148,7 +164,7 @@ static void unit_checks() {
     CHECK(tape_wait<Counting>(b.get(), 0, 1), "published stage passes");
     CHECK(tape_wait<Counting>(b.get(), TAPE_NO_DEP, 1), "no dependency passes");
     CHECK(t_pauses == 0, "no polls when ready");
-    b->abort = 1;
+    HostAtomics::store_relaxed(&b->abort, 1u);
     CHECK(!tape_wait<Counting>(b.get(), 0, 1000), "abort set beforehand fails a ready wait");
     CHECK(!tape_wait<Counting>(b.get(), TAPE_NO_DEP, 1000), "abort set beforehand fails a no-dep wait");
     CHECK(t_pauses == 0, "abort set beforehand returns at once");

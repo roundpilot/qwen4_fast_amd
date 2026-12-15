@@ -61,6 +61,9 @@ static void test_conversions(std::mt19937& rng) {
     }
     CHECK((uint32_t)f32_to_f16_rn(bitsf(0x00000001u)) == 0x0000u && (uint32_t)f32_to_f16_rn(bitsf(0x807FFFFFu)) == 0x8000u, "f16 f32 denormal");
     CHECK((uint32_t)f32_to_f16_rn(std::numeric_limits<float>::infinity()) == 0x7C00u, "f16 inf");
+    CHECK((uint32_t)f32_to_f16_rn(-std::numeric_limits<float>::infinity()) == 0xFC00u, "f16 -inf");
+    CHECK((uint32_t)f32_to_f16_rn(bitsf(0x7F800001u)) == 0x7E00u, "f16 signalling low-payload NaN is quiet");
+    CHECK((uint32_t)f32_to_f16_rn(bitsf(0xFF800001u)) == 0xFE00u, "f16 negative signalling NaN keeps sign");
 }
 
 // PTX ISA "Matrix Fragments for mma.m16n8k*" tables: lane l, element i -> (row, col); g = groupID, t = threadID_in_group.
@@ -318,6 +321,15 @@ static void test_topk(std::mt19937& rng) {
     for (float& v : s) v = ud(rng);
     for (uint32_t i = 0; i < 512; ++i) want[i] = i < 100 ? i : 0xFFFFFFFFu;
     CHECK(topk(s) == want, "topk n=100");
+
+    s.clear();
+    for (uint32_t i = 0; i < 512; ++i) want[i] = 0xFFFFFFFFu;
+    CHECK(topk(s) == want, "topk n=0");
+
+    s.assign(512, 0.0f);
+    for (float& v : s) v = ud(rng);
+    for (uint32_t i = 0; i < 512; ++i) want[i] = i;
+    CHECK(topk(s) == want, "topk n=512 keeps all");
 
     s.assign(1000, 0.0f);
     for (float& v : s) v = rng() % 10u < 7u ? std::numeric_limits<float>::quiet_NaN() : ud(rng);

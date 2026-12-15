@@ -157,6 +157,12 @@ class Stats(unittest.TestCase):
         self.assertEqual(r["conf_hist"][0], 1)
         self.assertEqual(r["conf_hist"][9], 2)
 
+    def test_round_stats_nonfinite_conf(self):
+        r = t.round_stats([{"kind": "draft", "conf": [float("nan"), float("inf"), float("-inf"), 0.5]}])
+        self.assertEqual(r["conf_nonfinite"], 3)
+        self.assertEqual(sum(r["conf_hist"]), 1)
+        self.assertEqual(r["conf_hist"][5], 1)
+
 
 class Files(unittest.TestCase):
     def setUp(self):

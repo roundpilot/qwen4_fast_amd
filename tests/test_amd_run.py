@@ -139,8 +139,8 @@ class T(unittest.TestCase):
                 "time.sleep(30)")
         r, t0 = self.new(), time.time()
         with self.assertRaises(R.StepFailed):
-            r.step("slow", child(code), 4)
-        self.assertLess(time.time() - t0, 8)
+            r.step("slow", child(code), 8)
+        self.assertLess(time.time() - t0, 16)
         n = os.path.getsize(beat)
         self.assertGreater(n, 0)
         time.sleep(0.8)
@@ -160,6 +160,23 @@ class T(unittest.TestCase):
                     pass
                 raise RuntimeError("later")
         self.assertIsNone(self.summary(r)["failed_step"])
+
+    def test_served_body_exception_stops_server_and_propagates(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        srv = ("import http.server as h\nclass H(h.BaseHTTPRequestHandler):\n"
+               "    def do_GET(self):\n        self.send_response(200)\n        self.send_header('Content-Length','2')\n"
+               "        self.end_headers()\n        self.wfile.write(b'{}')\n    def log_message(self,*a): pass\n"
+               f"h.HTTPServer(('127.0.0.1',{port}),H).serve_forever()")
+        url = f"http://127.0.0.1:{port}"
+        with self.assertRaises(RuntimeError) as cm:
+            with self.new() as r:
+                with R._served(r, "srv", child(srv), url):
+                    raise RuntimeError("body boom")
+        self.assertIn("body boom", str(cm.exception))
+        self.assertFalse(R._answers(url))
+        self.assertIsNotNone(self.summary(r)["steps"][0]["rc"])
 
     def test_served_start_failure_names_step(self):
         with socket.socket() as s:

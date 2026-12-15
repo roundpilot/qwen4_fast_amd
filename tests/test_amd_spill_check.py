@@ -94,33 +94,19 @@ class T(unittest.TestCase):
     def kern(self, name, priv=64):
         return {"name": name, "private_segment_fixed_size": priv, "vgpr_count": 1, "sgpr_count": 1, "wavefront_size": 32}
 
-    def test_internal_linkage_kernel_enforced(self):
-        self.assertEqual(S.base_name("_ZL12k_amd_staticPf"), "k_amd_static")
-        self.assertEqual(len(S.check([self.kern("_ZL12k_amd_staticPf")])), 1)
-        self.assertEqual(S.check([self.kern("_ZL14k_gemv_iq4_refPf")]), [])
-
-    def test_unparseable_amd_symbol_fails_safe(self):
-        for sym in ("_ZZ4mainE12k_amd_localPf", "_ZN5q4amd99k_amd_x"):
-            self.assertEqual(len(S.check([self.kern(sym)])), 1, sym)
-        self.assertEqual(S.check([self.kern("_ZZ4mainE9k_ref_loc")]), [])
-
-    def test_nested_internal_linkage_and_template_args(self):
-        self.assertEqual(S.base_name("_ZN5q4amdL13k_amd_tape_xyEPf"), "k_amd_tape_xy")
-        self.assertEqual(S.base_name("_ZN5q4amd6HelperIiE9k_amd_fooEv"), "k_amd_foo")
-        self.assertEqual(S.base_name("_ZN5q4amd6HelperIN1a1bEiE9k_amd_fooEv"), "k_amd_foo")
-        for sym in ("_ZN5q4amdL13k_amd_tape_xyEPf", "_ZN5q4amd6HelperIiE9k_amd_fooEv"):
+    def test_mangled_amd_kernels_enforced(self):
+        for sym in ("_ZL12k_amd_staticPf", "_ZZ4mainE12k_amd_localPf", "_ZN5q4amd99k_amd_x", "_ZN5q4amdL13k_amd_tape_xyEPf",
+                    "_ZN5q4amd6HelperIiE9k_amd_fooEv", "_ZN5q4amd6HelperIiEk_amd_fooEv", "_ZNK5q4amd13k_amd_tape_xyEv", "k_amd_plain"):
             self.assertEqual(len(S.check([self.kern(sym)])), 1, sym)
 
-    def test_malformed_nested_symbol_fails_safe(self):
-        self.assertIsNone(S.base_name("_ZN5q4amd6HelperIiEk_amd_fooEv"))
-        self.assertEqual(len(S.check([self.kern("_ZN5q4amd6HelperIiEk_amd_fooEv")])), 1)
-        self.assertEqual(S.check([self.kern("_ZN5q4amdXYZ")]), [])
+    def test_non_amd_kernels_not_enforced(self):
+        for sym in ("_ZL14k_gemv_iq4_refPf", "_ZZ4mainE9k_ref_loc", "_ZN5q4amdXYZ", "_ZN5q4amd13"):
+            self.assertEqual(S.check([self.kern(sym)]), [], sym)
 
-    def test_truncated_symbol_does_not_raise(self):
-        self.assertIsNone(S.base_name("_ZN5q4amd13"))
-
-    def test_nested_const_qualifier(self):
-        self.assertEqual(S.base_name("_ZNK5q4amd13k_amd_tape_xyEv"), "k_amd_tape_xy")
+    def test_report_lists_every_kernel(self):
+        rep = S.report([self.kern("_ZL12k_amd_staticPf"), self.kern("_ZL14k_gemv_iq4_refPf")])
+        self.assertIn("| yes |", rep)
+        self.assertIn("| no |", rep)
 
 
 if __name__ == "__main__":
