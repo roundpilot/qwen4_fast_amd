@@ -34,3 +34,19 @@ The owner ran the first ideas prompt (`neon-novel-prompt.md`) in DeepSeek on 202
 - **#11:** a per-expert VALU/WMMA split inside grouped MoE.
 - **#12:** split-K for the shared expert, if occupancy is low.
 - **#1:** VOPD, only as a measurement (issue-bound or not), not as a technique yet.
+
+## Round 2 (corrected prompt v2), condensed with triage
+
+DeepSeek proposed 7 more ideas. None survives as new:
+
+| # | Idea | DeepSeek's claim | Triage |
+|---|---|---|---|
+| 1 | **Hot routed experts kept in the 6 MB L2,** admitted by router counts, with `s_prefetch` persistence hints | 12–15% decode | Dies. A decode step reads each expert once, so any reuse is across steps. Keeping 4 per layer across 40 layers is about 189 MB, more than the L2 or the Infinity Cache. `s_prefetch` isn't a gfx1100 instruction. Its premise of 4.8 GB per token is also wrong: 5.62 ms is the floor time, while the bytes are 2.56–2.74 GB |
+| 2 | **Router-guided tree expansion** under an expert-union limit | 20% more rounds | Same idea as union-priced trees (our #5, Neon's T8). Verify bytes are half dense weights, so the gain is the +1–3% revision 2 derives |
+| 3 | **Splitting a verify pass by union size** | 10–15% verify | Dies. A second pass reads the about 2 GB of dense weights again, and experts have no in-pass reuse to protect |
+| 4 | **WMMA for the hyper-connection projections** in prefill | 3–4.5% prefill | Part of fused wide stages (#1) |
+| 5 | **FP16 accumulation** for expert GEMMs (lossy) | 1.5–1.8x expert GEMMs, reaching 12,069 | Dies. On gfx1100, F16-accumulate WMMA runs at the same 512 ops/clk/CU as F32-accumulate, so there is no rate gain. IQ3_XXS products on IU8 accumulate exactly in int32 anyway |
+| 6 | **Split-K for under-filled routed experts** in prefill | About 6% prefill | A scheduling detail of grouped MoE (#6). 256 experts at about 64 tokens each already give enough tiles |
+| 7 | **Double-buffered PLE row prefetch** | Negligible, by its own arithmetic | Covered by the round train (#3) |
+
+DeepSeek's prefill verdict: exact 12,069 is "at the edge", about 10,500–11,000 with its exact ideas. That rests on ideas 1 and 6, so it doesn't move revision 2's 8,000–9,600. Its lossy route rests on idea 5, which has no rate gain on this card.
