@@ -60,10 +60,32 @@ for x in d[1:]:
 ' || fail "--check r0,r5n,r11c lines: $out"
 
 # the registry's checks with no device: R0, then a stub's "not built" or a built check's refusal; r* names keep the R label
-# a task that builds a check removes its name from stubs, so its line must stop saying "not built"
-stubs=" r1m r12 dot2 cgemm coissue handoff ntload phase iu4ord hwid paging "
+# a task that builds a check deletes its own line from stubs (blank lines keep parallel deletions from conflicting)
+stubs=(
+  r1m
+
+  r12
+
+  dot2
+
+  cgemm
+
+  coissue
+
+  handoff
+
+  ntload
+
+  phase
+
+  iu4ord
+
+  hwid
+
+  paging
+)
 for name in r1m r12 dot2 cgemm coissue handoff ntload phase iu4ord hwid paging; do
-  case "$stubs" in *" $name "*) want="not built" ;; *) want="refused" ;; esac
+  case " ${stubs[*]} " in *" $name "*) want="not built" ;; *) want="refused" ;; esac
   n=$((n + 1))
   out=$("$exe" --check "r0,$name" --allow-overcommit 2>/dev/null); rc=$?
   [ "$rc" -eq 1 ] || fail "--check r0,$name without a device exited $rc"
