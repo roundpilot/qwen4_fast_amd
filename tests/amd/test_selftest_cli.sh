@@ -79,9 +79,7 @@ stubs=(
 
   phase
 
-  iu4ord
 
-  hwid
 
   paging
 )
