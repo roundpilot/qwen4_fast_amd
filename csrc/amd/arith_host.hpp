@@ -8,6 +8,10 @@
 #include <vector>
 
 #include "amd/compat_int.hpp"
+#ifdef Q4AMD_WITH_IQ3_TABLES
+constexpr int NGRID_IQ1S = 2048;  // the tables header expects the includer to define it
+#include "ggml_iq_tables_host.hpp"
+#endif
 
 namespace q4amd {
 
@@ -197,5 +201,85 @@ inline float topk512_carry(const float* scores, uint32_t n_groups, float t0, uin
     }
     return r;
 }
+
+// IEEE half rounding (RNE, infinity on overflow) as a float; exact when v is a half value.
+Q4AMD_FN float f16_round(float v) { return f16_to_f32(f32_to_f16_rn(v)); }
+Q4AMD_FN bool f16_exact(float v) { return f16_round(v) == v; }
+Q4AMD_FN float f16_from_bits(uint16_t h) { return f16_to_f32(h); }
+
+// One rounding of a0*b0 + a1*b1 + acc, summed in float64.
+Q4AMD_FN float dot2acc_single(float acc, float a0, float b0, float a1, float b1) {
+    return (float)((double)a0 * (double)b0 + (double)a1 * (double)b1 + (double)acc);
+}
+// Each product and each add rounded to FP32: (acc + a0*b0) + a1*b1.
+Q4AMD_FN float dot2acc_split(float acc, float a0, float b0, float a1, float b1) {
+    return mul_then_add_(mul_then_add_(acc, a0, b0), a1, b1);
+}
+
+#ifdef Q4AMD_WITH_IQ3_TABLES  // host tables only; the includer opts in
+// blk98: FP16 d, 64 grid indices, 8 words of 4 x 7 sign-table bits and a 4-bit scale; m[i] is signed, s2p1[b] = 2s + 1.
+Q4AMD_FN void iq3_unpack(const uint8_t* blk98, int8_t m[256], uint8_t s2p1[8], uint16_t* d_bits) {
+    *d_bits = (uint16_t)(blk98[0] | (blk98[1] << 8));
+    const uint8_t* qs = blk98 + 2;
+    for (int b = 0; b < 8; ++b) {
+        const uint32_t aux = (uint32_t)qs[64 + 4 * b] | ((uint32_t)qs[65 + 4 * b] << 8) | ((uint32_t)qs[66 + 4 * b] << 16) | ((uint32_t)qs[67 + 4 * b] << 24);
+        s2p1[b] = (uint8_t)(2 * (aux >> 28) + 1);
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t sg = q4iq::h_ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+            for (int j = 0; j < 8; ++j) {
+                const int g = (int)((q4iq::h_iq3xxs_grid[qs[8 * b + 2 * l + (j >> 2)]] >> (8 * (j & 3))) & 0xFFu);
+                m[32 * b + 8 * l + j] = (int8_t)((sg >> j) & 1 ? -g : g);
+            }
+        }
+    }
+}
+
+// Reference: GGUF dequant d * (0.5 + s) * 0.5 * m, products and sum in float64.
+Q4AMD_FN double iq3_dot_f64(const uint8_t* blk98, const float* x256) {
+    int8_t m[256]; uint8_t s2p1[8]; uint16_t db;
+    iq3_unpack(blk98, m, s2p1, &db);
+    const double d = (double)f16_to_f32(db);
+    double acc = 0;
+    for (int i = 0; i < 256; ++i) acc += d * (0.5 + (double)((s2p1[i >> 5] - 1) >> 1)) * 0.5 * (double)m[i] * (double)x256[i];
+    return acc;
+}
+
+// Rule K1 decode form: int32 sub-block sums, then one FMA per sub-block with dw * xs[b].
+Q4AMD_FN float iq3_dot_int8(const uint8_t* blk98, const int8_t* xq256, const float* xs8) {
+    int8_t m[256]; uint8_t s2p1[8]; uint16_t db;
+    iq3_unpack(blk98, m, s2p1, &db);
+    const float d = f16_to_f32(db);
+    float acc = 0.0f;
+    for (int b = 0; b < 8; ++b) {
+        int sum = 0;
+        for (int i = 32 * b; i < 32 * b + 32; ++i) sum += (int)m[i] * (int)xq256[i];
+        const float dw = d * (0.5f + (float)((s2p1[b] - 1) >> 1)) * 0.5f;
+        acc = fmaf((float)sum, dw * xs8[b], acc);
+    }
+    return acc;
+}
+
+// Rule K1 prefill form: integer-valued weight operands (2s+1)*m, FP32 sum in column order, one scale at the end.
+Q4AMD_FN float iq3_dot_folded(const uint8_t* blk98, const float* xh256) {
+    int8_t m[256]; uint8_t s2p1[8]; uint16_t db;
+    iq3_unpack(blk98, m, s2p1, &db);
+    float acc = 0.0f;
+    for (int i = 0; i < 256; ++i) acc = mul_then_add_(acc, (float)((int)s2p1[i >> 5] * (int)m[i]), xh256[i]);
+    return acc * (f16_to_f32(db) * 0.25f);
+}
+
+// The form rule K1 forbids: each weight pre-scaled and rounded to FP16.
+Q4AMD_FN float iq3_dot_scaled_f16(const uint8_t* blk98, const float* xh256) {
+    int8_t m[256]; uint8_t s2p1[8]; uint16_t db;
+    iq3_unpack(blk98, m, s2p1, &db);
+    const float d = f16_to_f32(db);
+    float acc = 0.0f;
+    for (int i = 0; i < 256; ++i) {
+        const float w = f16_round(d * (0.5f + (float)((s2p1[i >> 5] - 1) >> 1)) * 0.5f * (float)m[i]);
+        acc = mul_then_add_(acc, w, xh256[i]);
+    }
+    return acc;
+}
+#endif
 
 }  // namespace q4amd
