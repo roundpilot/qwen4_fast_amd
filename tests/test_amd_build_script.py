@@ -1,17 +1,49 @@
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FLAGS = "-x hip -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100"
+FLAGS = "-x hip -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100 -fhip-fp32-correctly-rounded-divide-sqrt"
 SCRIPT = ROOT / "scripts" / "amd" / "build_home.ps1"
+CHECK = ROOT / "scripts" / "amd" / "check_imports.ps1"
 WORKFLOW = ROOT / ".github" / "workflows" / "amd.yml"
+PWSH = shutil.which("pwsh") or shutil.which("powershell")
 
 
 class BuildScriptTest(unittest.TestCase):
     def test_same_flags(self):
-        for p in (SCRIPT, WORKFLOW):
-            self.assertIn(FLAGS, p.read_text(encoding="utf-8"), p.name)
+        self.assertIn(FLAGS, SCRIPT.read_text(encoding="utf-8"))
+
+    def test_windows_job_uses_script(self):
+        job = WORKFLOW.read_text(encoding="utf-8").split("\n  hip-windows:")[1]
+        self.assertIn("scripts\\amd\\build_home.ps1 -HipPath", job)
+        self.assertNotIn("clang++", job)
+        self.assertIn("test_gguf_trunk.exe", job)
+        self.assertIn("-BuildNote", job)
+        self.assertIn("pwsh -NoProfile -File scripts\\amd\\check_imports.ps1", job)
+        self.assertNotIn("powershell -", job)
+        self.assertEqual(job.count("LASTEXITCODE"), 4)
+
+    def test_hashes_recursive_and_script_hardened(self):
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertRegex(text, r"Get-ChildItem \$out -File -Recurse")
+        self.assertIn("unknown", text)
+        self.assertIn("Remove-Item $out -Recurse", text)
+        self.assertIn("No gfx1100 files", text)
+
+    def test_parse_step_covers_both_scripts(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("'build_home.ps1', 'check_imports.ps1'", text)
+
+    @unittest.skipUnless(PWSH, "no PowerShell")
+    def test_check_imports_fails_on_empty_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run([PWSH, "-NoProfile", "-File", str(CHECK), d], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("No binaries", r.stdout + r.stderr)
 
     def test_script_changes_nothing(self):
         text = SCRIPT.read_text(encoding="utf-8")
@@ -22,7 +54,7 @@ class BuildScriptTest(unittest.TestCase):
     def test_workflow_scope(self):
         text = WORKFLOW.read_text(encoding="utf-8")
         on = text.split("\njobs:")[0]
-        self.assertEqual(re.findall(r"- '([^']+)'", on), ["amd/**"])
+        self.assertEqual(re.findall(r"^\s+- ['\"]?([^'\"\s]+)['\"]?\s*$", on.split("branches:")[1].split("workflow_dispatch")[0], re.M), ["amd/**"])
         self.assertIn("workflow_dispatch:", on)
         self.assertIn("contents: read", on)
         self.assertNotRegex(text, r"build-release|ci\.yml")

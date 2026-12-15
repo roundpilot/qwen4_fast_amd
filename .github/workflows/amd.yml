@@ -26,21 +26,23 @@ jobs:
       - name: Compile-check Python tools
         run: python -m py_compile tools/*.py tools/amd/*.py
 
-      - name: Syntax-check build_home.ps1
+      - name: Syntax-check PowerShell scripts
         shell: pwsh
         run: |
-          $tokens = $null
-          $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path "scripts/amd/build_home.ps1").Path,
-            [ref]$tokens,
-            [ref]$errors
-          )
-          if ($errors -and $errors.Count -gt 0) {
-            foreach ($e in $errors) {
-              Write-Error "build_home.ps1 parse error at line $($e.Extent.StartLineNumber): $($e.Message)"
+          foreach ($s in 'build_home.ps1', 'check_imports.ps1') {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path "scripts/amd/$s").Path,
+              [ref]$tokens,
+              [ref]$errors
+            )
+            if ($errors -and $errors.Count -gt 0) {
+              foreach ($e in $errors) {
+                Write-Error "$s parse error at line $($e.Extent.StartLineNumber): $($e.Message)"
+              }
+              exit 1
             }
-            exit 1
           }
 
       - name: Python unit tests
@@ -258,55 +260,33 @@ jobs:
         shell: pwsh
         run: |
           curl.exe -fsSL --retry 3 -o rocm.tar.gz $env:ROCM_URL
+          if ($LASTEXITCODE -ne 0) { Write-Error 'ROCm download failed'; exit 1 }
           $h = (Get-FileHash rocm.tar.gz -Algorithm SHA256).Hash.ToLower()
           if ($h -ne $env:ROCM_SHA256) { Write-Error "ROCm tarball hash $h"; exit 1 }
           New-Item -ItemType Directory -Force $env:HIP_PATH | Out-Null
           tar -xzf rocm.tar.gz -C $env:HIP_PATH
+          if ($LASTEXITCODE -ne 0) { Write-Error 'ROCm extract failed'; exit 1 }
           Remove-Item rocm.tar.gz
           Get-ChildItem $env:HIP_PATH | Select-Object -ExpandProperty Name
 
       - name: Build executables
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          set "CLANG=%HIP_PATH%\lib\llvm\bin\clang++.exe"
-          if not exist "%CLANG%" set "CLANG=%HIP_PATH%\bin\clang++.exe"
-          mkdir build\amd
-          set "HIPF=-x hip -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100 -std=c++17 -Icsrc -I%HIP_PATH%\include -Werror=ignored-attributes"
-          set "LIBS=-x none -L%HIP_PATH%\lib -lamdhip64"
-          "%CLANG%" %HIPF% csrc\engine_iq.cu %LIBS% -lrocblas -o build\amd\qwen4_fast_amd.exe || exit /b 1
-          "%CLANG%" %HIPF% csrc\amd\selftest_amd.cpp %LIBS% -o build\amd\selftest_amd.exe || exit /b 1
-          "%CLANG%" -std=c++17 -O2 -Icsrc tests\test_gguf_trunk.cpp -o build\amd\test_gguf_trunk.exe || exit /b 1
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          pwsh -NoProfile -Command "& scripts\amd\build_home.ps1 -HipPath $env:HIP_PATH -BuildNote ('rocm: therock 7.10.0 gfx110X dgpu, ' + (Split-Path $env:ROCM_URL -Leaf) + ', sha256 ' + $env:ROCM_SHA256); exit $LASTEXITCODE"
 
-      - name: Collect DLLs, hashes and build info
+      - name: Run test_gguf_trunk self-test
         shell: pwsh
         run: |
-          $out = 'build\amd'
-          foreach ($pat in 'amdhip64_7.dll', 'amd_comgr*.dll', 'rocblas.dll', 'libhipblaslt.dll') {
-            $f = Get-ChildItem "$env:HIP_PATH\bin" -Filter $pat | Select-Object -First 1
-            if (-not $f) { Write-Error "Missing $pat"; exit 1 }
-            Copy-Item $f.FullName $out
-          }
-          $lib = "$env:HIP_PATH\bin\rocblas\library"
-          if (-not (Test-Path $lib)) { Write-Error "Missing $lib"; exit 1 }
-          New-Item -ItemType Directory -Force "$out\rocblas\library" | Out-Null
-          Get-ChildItem $lib -File | Where-Object { $_.Name -notmatch 'gfx' -or $_.Name -match 'gfx1100' } |
-            Copy-Item -Destination "$out\rocblas\library"
-          $blt = "$env:HIP_PATH\bin\hipblaslt\library"
-          if (-not (Test-Path $blt)) { Write-Error "Missing $blt"; exit 1 }
-          New-Item -ItemType Directory -Force "$out\hipblaslt\library" | Out-Null
-          Get-ChildItem $blt -File | Where-Object { $_.Name -notmatch 'gfx' -or $_.Name -match 'gfx1100' } |
-            Copy-Item -Destination "$out\hipblaslt\library"
-          "commit: $env:GITHUB_SHA`nrocm: therock 7.10.0 gfx110X dgpu, sha256 $env:ROCM_SHA256" | Set-Content "$out\BUILD_INFO.txt"
-          Get-ChildItem $out -File -Exclude SHA256SUMS.txt | Get-FileHash -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content "$out\SHA256SUMS.txt"
+          build\amd\test_gguf_trunk.exe
+          if ($LASTEXITCODE -ne 0) { Write-Error 'test_gguf_trunk failed'; exit 1 }
 
       # No GPU driver on the runner, so the exes can't start; check imports instead
       - name: Imports resolve in the artifact or System32
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          powershell -NoProfile -File scripts\amd\check_imports.ps1 build\amd
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          pwsh -NoProfile -File scripts\amd\check_imports.ps1 build\amd
 
       - name: Upload executables
         uses: actions/upload-artifact@v4

@@ -5,9 +5,11 @@ $ErrorActionPreference = 'Stop'
 # Installed by the AMD display driver into System32, absent on the runner; none are direct imports today (checked with a PE import parse of amdhip64_7.dll, rocblas.dll, libhipblaslt.dll, amd_comgr0702.dll).
 $driverDlls = @()
 
+$files = @(Get-ChildItem $Dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.exe', '.dll' })
+if ($files.Count -eq 0) { Write-Error "No binaries in $Dir."; exit 1 }
 if (-not (Get-Command dumpbin -ErrorAction SilentlyContinue)) { Write-Error 'dumpbin not found.'; exit 1 }
 $bad = 0
-foreach ($f in Get-ChildItem $Dir -File | Where-Object { $_.Extension -in '.exe', '.dll' }) {
+foreach ($f in $files) {
     $text = & dumpbin /dependents $f.FullName
     if ($LASTEXITCODE -ne 0) { Write-Error "dumpbin failed on $($f.Name)"; exit 1 }
     $deps = @($text | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() })
