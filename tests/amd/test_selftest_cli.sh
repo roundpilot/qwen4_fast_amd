@@ -59,18 +59,22 @@ for x in d[1:]:
     assert x["pass"] is False and x["note"] == "refused: " + d[0]["note"], x
 ' || fail "--check r0,r5n,r11c lines: $out"
 
-# the registry's checks: with no device each prints R0 and one refused line; r* names keep the R label, others print as named
+# the registry's checks with no device: R0, then a stub's "not built" or a built check's refusal; r* names keep the R label
+# a task that builds a check removes its name from stubs, so its line must stop saying "not built"
+stubs=" r1m r12 dot2 cgemm coissue handoff ntload phase iu4ord hwid paging "
 for name in r1m r12 dot2 cgemm coissue handoff ntload phase iu4ord hwid paging; do
+  case "$stubs" in *" $name "*) want="not built" ;; *) want="refused" ;; esac
   n=$((n + 1))
   out=$("$exe" --check "r0,$name" --allow-overcommit 2>/dev/null); rc=$?
   [ "$rc" -eq 1 ] || fail "--check r0,$name without a device exited $rc"
   printf '%s\n' "$out" | python3 -c '
 import json, sys
-name = sys.argv[1]
+name, want = sys.argv[1:]
 d = [json.loads(l) for l in sys.stdin.read().splitlines()]
 assert [x["check"] for x in d] == ["R0", "R" + name[1:] if name[0] == "r" else name], d
-assert d[1]["pass"] is False and d[1]["note"] == "refused: " + d[0]["note"], d[1]
-' "$name" || fail "--check r0,$name lines: $out"
+assert d[0]["pass"] is False and d[1]["pass"] is False and d[1]["metrics"] == {}, d
+assert d[1]["note"] == ("not built" if want == "not built" else "refused: " + d[0]["note"]), d[1]
+' "$name" "$want" || fail "--check r0,$name lines (want $want): $out"
 done
 
 # paging needs the flag: without it the line is refused before the device is asked
