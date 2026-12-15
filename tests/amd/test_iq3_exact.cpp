@@ -123,6 +123,44 @@ int main() {
         CHECK(f == (float)sum);
     }
 
+    // row forms: one block equals the block forms; eight blocks fix the chain
+    for (int n = 0; n < 10000; ++n) {
+        rand_block(rng, blk.data());
+        int8_t xq[256]; float xs[8], xh[256];
+        for (int i = 0; i < 256; ++i) { xq[i] = (int8_t)((int)(rng() % 255u) - 127); xh[i] = f16_round((float)((int)(rng() % 2001u) - 1000) * 0.01f); }
+        for (int b = 0; b < 8; ++b) xs[b] = f16_round((float)(rng() % 1000u + 1u) * 0.001f);
+        const float a = iq3_row_int8(blk.data(), 1, xq, xs), b = iq3_dot_int8(blk.data(), xq, xs);
+        const float c = iq3_row_folded(blk.data(), 1, xh), e = iq3_dot_folded(blk.data(), xh);
+        CHECK(std::memcmp(&a, &b, 4) == 0);
+        CHECK(std::memcmp(&c, &e, 4) == 0);
+    }
+    for (int n = 0; n < 500; ++n) {
+        std::vector<uint8_t> row(8 * 98);
+        std::vector<float> xh(8 * 256);
+        for (int k = 0; k < 8; ++k) rand_block(rng, row.data() + 98 * k);
+        for (auto& v : xh) v = (float)((int)(rng() % 31u) - 15);
+        float ref = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            int8_t m[256]; uint8_t s2p1[8]; uint16_t db;
+            iq3_unpack(row.data() + 98 * k, m, s2p1, &db);
+            float S = 0.0f;
+            for (int i = 255; i >= 0; --i) S += (float)(s2p1[i >> 5] * m[i]) * xh[256 * k + i];
+            ref = fmaf(S, f16_from_bits(db) * 0.25f, ref);
+        }
+        const float got = iq3_row_folded(row.data(), 8, xh.data());
+        CHECK(std::memcmp(&got, &ref, 4) == 0);
+    }
+    for (int g = 0; g < 256; ++g)
+        for (int sg = 0; sg < 16; ++sg) {
+            int8_t o[4];
+            iq3_presigned((uint8_t)g, (uint8_t)sg, o);
+            for (int l = 0; l < 4; ++l) {
+                const int mag = (int)((q4iq::h_iq3xxs_grid[g] >> (8 * l)) & 0xFFu);
+                CHECK(o[l] == ((sg >> l) & 1 ? -mag : mag));
+                CHECK(o[l] >= -62 && o[l] <= 62);
+            }
+        }
+
     // pre-scaled FP16 weights lose precision over every finite d
     long total = 0, rounded = 0, overflow = 0;
     double max_rel = 0;
