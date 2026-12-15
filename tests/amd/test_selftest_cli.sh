@@ -75,9 +75,7 @@ stubs=(
 
   handoff
 
-  ntload
 
-  phase
 
   iu4ord
 
