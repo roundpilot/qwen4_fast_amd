@@ -87,7 +87,12 @@ public:
 
 private:
     void key_(const char* k) { line_ += ", \""; line_ += k; line_ += "\": "; }
-    void fl_(float f) { char b[48]; std::snprintf(b, sizeof b, "%.9g", (double)f); line_ += b; }
+    // Non-finite values use the tokens Python's json.loads accepts.
+    void fl_(float f) {
+        if (f != f) { line_ += "NaN"; return; }
+        if (f > 3.4028235e38f || f < -3.4028235e38f) { line_ += f > 0 ? "Infinity" : "-Infinity"; return; }
+        char b[48]; std::snprintf(b, sizeof b, "%.9g", (double)f); line_ += b;
+    }
     FILE* fp_ = nullptr;
     int step_ = 0;
     std::string line_, hashes_;

@@ -50,7 +50,7 @@ bash -n install.sh deploy.sh && python3 -m py_compile tools/*.py
 cd web && npm ci && npm run build
 
 # 6. AMD gfx1100 reference engine (ROCm 7.x hipcc; on Windows use scripts/amd/build_home.ps1 or the amd.yml artifact):
-hipcc -x hip -std=c++17 -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP \
+hipcc -x hip -std=c++17 -O3 -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -DQ4_AMD_HIP \
   --offload-arch=gfx1100 -Icsrc -Werror=ignored-attributes \
   csrc/engine_iq.cu -x none -lrocblas -o qwen4_fast_amd
 ```
@@ -79,8 +79,9 @@ hipcc -x hip -std=c++17 -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP \
    - `.github/workflows/ci.yml` gates pushes/PRs with shell (`bash -n`), PowerShell AST parsing, Python compile/unit tests, and `macos-15` Metal builds; `.github/workflows/build-release.yml` builds Linux (`sm_80..120a`), Windows (`sm_80..120a`), and macOS (`arm64`) release archives with `SHA256SUMS.txt` and `release-manifest.json`.
 7. **AMD gfx1100 Port (`qwen4_fast_amd`):**
    - Every AMD edit to an existing `csrc/` file goes inside `#ifdef Q4_AMD_HIP`. `python -m unittest tests.test_nvidia_isolation` must stay OK; regenerate its baseline (`python -m tools.amd.isolation --write`) only after an upstream merge, never to make a change pass.
+   - Never edit `csrc/engine.cu` or anything under `csrc/metal/`, not even inside `#ifdef`: the isolation guard hashes `engine.cu` raw.
    - New AMD kernels are named `k_amd_*` and must show zero scratch in the gfx1100 spill report (`tools/amd/spill_check.py`, run by `amd.yml`). Translated reference kernels are reported, not enforced.
-   - AMD device code builds without fast-math reordering (`-fno-fast-math -ffp-contract=off`) and with `-Werror=ignored-attributes`, because HIP silently drops a `__shared__` written after a union body.
+   - AMD device code builds without fast-math reordering (`-fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt`) and with `-Werror=ignored-attributes`, because HIP silently drops a `__shared__` written after a union body.
    - Gate A holds within each AMD path; the fast path is compared with the reference by `python -m tools.amd.trace compare` tolerances, then Gate B.
    - No kernel may run longer than 250 ms (Windows TDR). Never change `TdrDelay` or any registry or driver setting.
    - AMD checks run in `.github/workflows/amd.yml` on `amd/**` branches; `ci.yml` and `build-release.yml` stay untouched.

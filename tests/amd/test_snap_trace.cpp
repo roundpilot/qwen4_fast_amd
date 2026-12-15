@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -41,6 +42,10 @@ static void write_trace(const std::string& dir, std::string& err) {
     t.ints("u", u, 3);
     t.str("u_path", "non_fused");
     t.end(2, 2.0);
+    const float nf[3] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+    t.begin("draft", 26, 3);
+    t.floats("conf", nf, 3);
+    t.end(0, 1.0);
 }
 
 static std::string slurp(const std::string& p) {
@@ -96,6 +101,7 @@ int main(int argc, char** argv) {
         exp += "]], \"hash\": {\"gdn_state\": \"0123456789abcdef\", \"kv_rows\": \"0000000000000001\"}, \"accepted\": 1, \"ms\": 5.31}\n";
         exp += "{\"step\": 1, \"kind\": \"draft\", \"pos\": 25, \"n\": 2, \"in_ids\": [5, 6], \"conf\": [0.5, 0.25], \"hash\": {}, \"accepted\": 0, \"ms\": 1.5}\n";
         exp += "{\"step\": 2, \"kind\": \"verify\", \"pos\": 25, \"n\": 0, \"in_ids\": [], \"u\": [7, 8, 9], \"u_path\": \"non_fused\", \"hash\": {}, \"accepted\": 2, \"ms\": 2}\n";
+        exp += "{\"step\": 3, \"kind\": \"draft\", \"pos\": 26, \"n\": 3, \"conf\": [NaN, Infinity, -Infinity], \"hash\": {}, \"accepted\": 0, \"ms\": 1}\n";
         CHECK(slurp(dir + "/steps.jsonl") == exp, "trace text exact");
     }
     {
@@ -142,6 +148,38 @@ int main(int argc, char** argv) {
         std::string err;
         CHECK(!snapshot_write(p, 0, 0, 0, secs, err), "unwritable path fails");
         CHECK(!fs::exists(p + ".tmp"), "no tmp for unwritable");
+    }
+    {
+        std::vector<std::vector<uint8_t>> bufs;
+        const auto secs = sample_sections(bufs);
+        const std::string good = dir + "/g.q4snap";
+        std::string err;
+        CHECK(snapshot_write(good, 1, 1, 1, secs, err), "good snapshot for error cases");
+        const std::string raw = slurp(good);
+        SnapHeader h; std::vector<SnapEntry> e;
+        auto put = [&](const char* name, const std::string& bytes) {
+            const std::string p = dir + "/" + name;
+            std::ofstream(p, std::ios::binary) << bytes;
+            err.clear();
+            return snapshot_read(p, h, e, err);
+        };
+        err.clear();
+        CHECK(!snapshot_read(dir + "/missing.q4snap", h, e, err) && err.find("cannot open") != std::string::npos, "missing file");
+        std::string bad = raw; bad[0] = 'X';
+        CHECK(!put("magic.q4snap", bad) && err.find("magic") != std::string::npos, "bad magic");
+        CHECK(!put("short.q4snap", raw.substr(0, 10)) && err.find("magic") != std::string::npos, "file shorter than header");
+        bad = raw; bad[8] = 2;
+        CHECK(!put("ver.q4snap", bad) && err.find("version") != std::string::npos, "unsupported version");
+        CHECK(!put("trunc.q4snap", raw.substr(0, 64 + 48 * 2)) && err.find("truncated") != std::string::npos, "truncated section table");
+        bad = raw; bad[32] = (char)200;
+        CHECK(!put("count.q4snap", bad) && err.find("truncated") != std::string::npos, "section count past table");
+        CHECK(!put("eof.q4snap", raw.substr(0, raw.size() - 100)) && err.find("past end") != std::string::npos, "section past EOF");
+        std::vector<SnapSection> longname = {{std::string(24, 'x'), secs[0].data, secs[0].nbytes}};
+        const std::string lp = dir + "/long.q4snap";
+        CHECK(!snapshot_write(lp, 0, 0, 0, longname, err) && err.find("too long") != std::string::npos, "section name over 23 bytes rejected");
+        CHECK(!fs::exists(lp) && !fs::exists(lp + ".tmp"), "no file for rejected name");
+        longname[0].name.resize(23);
+        CHECK(snapshot_write(lp, 0, 0, 0, longname, err), "section name of 23 bytes accepted");
     }
     fs::remove_all(d, ec);
     if (g_fail) { std::fprintf(stderr, "%d failure(s)\n", g_fail); return 1; }

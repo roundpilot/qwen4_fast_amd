@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           for t in tests/amd/test_*.cpp tests/test_gguf_trunk.cpp; do
-            g++ -std=c++17 -O2 -Wall -Werror -Icsrc "$t" -o "${t%.cpp}.bin"
+            g++ -std=c++17 -O2 -pthread -Wall -Werror -Icsrc "$t" -o "${t%.cpp}.bin"
             "./${t%.cpp}.bin"
           done
 
@@ -73,6 +73,12 @@ jobs:
           ./tests/amd/test_snap_trace.bin --emit out
           python3 -m tools.amd.trace stats out
           python3 -m tools.amd.trace verify-snapshot out/s.q4snap
+          python3 - <<'PY'
+          import json, math
+          last = [json.loads(l) for l in open("out/steps.jsonl")][-1]
+          c = last["conf"]
+          assert math.isnan(c[0]) and c[1] == math.inf and c[2] == -math.inf, c
+          PY
 
       - name: Tape test, 20 runs and ThreadSanitizer (g++)
         if: runner.os == 'Linux'
@@ -80,7 +86,7 @@ jobs:
         run: |
           set -euo pipefail
           for i in $(seq 1 20); do ./tests/amd/test_tape.bin || { echo "tape run $i failed"; exit 1; }; done
-          g++ -std=c++17 -O2 -g -fsanitize=thread -Wall -Werror -Icsrc tests/amd/test_tape.cpp -o tests/amd/test_tape_tsan.bin
+          g++ -std=c++17 -O2 -g -pthread -fsanitize=thread -Wall -Werror -Icsrc tests/amd/test_tape.cpp -o tests/amd/test_tape_tsan.bin
           # setarch -R: GCC's TSan can abort on Ubuntu 24.04's 32-bit mmap ASLR entropy
           TSAN_OPTIONS=halt_on_error=1 setarch "$(uname -m)" -R ./tests/amd/test_tape_tsan.bin
 
