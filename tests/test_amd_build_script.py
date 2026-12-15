@@ -17,6 +17,15 @@ class BuildScriptTest(unittest.TestCase):
     def test_same_flags(self):
         self.assertIn(FLAGS, SCRIPT.read_text(encoding="utf-8"))
 
+    def test_linux_jobs_use_the_same_core_flags(self):
+        wf = WORKFLOW.read_text(encoding="utf-8")
+        lines = re.findall(r"^\s*HIP_?FLAGS:\s*(.+)$", wf, re.M)
+        self.assertEqual(len(lines), 2)  # hip-selftest and hip-linux
+        core = set(FLAGS.split()) | {"-std=c++17"}
+        for line in lines:
+            self.assertTrue(core <= set(line.split()), core - set(line.split()))
+        self.assertIn("'-Werror=ignored-attributes'", SCRIPT.read_text(encoding="utf-8"))
+
     def test_windows_job_uses_script(self):
         job = WORKFLOW.read_text(encoding="utf-8").split("\n  hip-windows:")[1]
         self.assertIn("scripts\\amd\\build_home.ps1 -HipPath", job)
