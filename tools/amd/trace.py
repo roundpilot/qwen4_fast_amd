@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+import math
 import os
 import statistics
 import struct
@@ -152,14 +153,17 @@ def compare(ref, cand, exact):
 def round_stats(tr):
     acc = [s["accepted"] for s in tr if s.get("kind") == "commit" and "accepted" in s]
     us = [s["u"] for s in tr if s.get("kind") == "verify" and "u" in s]
-    hist = [0] * 10
+    hist, nonfinite = [0] * 10, 0
     for s in tr:
         if s.get("kind") == "draft":
             for v in s.get("conf", []):
-                hist[min(9, max(0, int(v * 10)))] += 1
+                if math.isfinite(v):
+                    hist[min(9, max(0, int(v * 10)))] += 1
+                else:
+                    nonfinite += 1
     return {"tokens_per_round": statistics.mean(acc) if acc else None,
             "u_mean": [statistics.mean(col) for col in zip(*us)],
-            "conf_hist": hist}
+            "conf_hist": hist, "conf_nonfinite": nonfinite}
 
 
 def main(argv=None):
