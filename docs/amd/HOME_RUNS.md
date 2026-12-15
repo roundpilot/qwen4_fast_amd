@@ -42,7 +42,7 @@ Copy `tools/amd/home_config.example.json` to `home.json` and fill in your paths.
    The mailbox soak now reads the PLE file and holds 8 GiB of RAM; use the desktop normally, with a browser and a video open, and the display on the XTX.
 9. `python -m tools.amd.run tree-log --config home.json`. Logs every speculative tree on HumanEval and the chat prompts, then scores them offline.
 10. `python -m tools.amd.run day-one --config home.json`. No model needed. About fifteen minutes. It ends with a memory sweep that fills the card on purpose, so the desktop may slow down for a few seconds. Run it once on an idle desktop and once with a browser and a 4K video playing, and send both folders. `--no-paging` skips the sweep.
-11. `python -m tools.amd.run offline --config home.json`. Logs HumanEval and the chat prompts with extra fields, runs one 250K-token prompt, then scores everything offline. No number from this run is a speed.
+11. `python -m tools.amd.run offline --config home.json`. Logs HumanEval and the chat prompts with extra fields, runs one 250K-token prompt, then scores everything offline. No number from this run is a speed. Set `iq3_gguf` in `home.json` to the GSQ-RCO-IQ3_XXS trunk; the entropy score reads it, or `trunk_gguf` when it is not set.
 
 ## Good to know
 

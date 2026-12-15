@@ -746,8 +746,11 @@ def cmd_day_one(run, cfg, args):
     acq, seen, clean = (target("handoff", m) for m in ("meets_acq_1p1x", "sees_stale", "acq_clean"))
     verdicts["handoff"] = "no_data" if "no_data" in (acq, seen, clean) or seen == "drop" else \
         "drop" if clean == "drop" else acq
-    if seen == "drop" and clean != "no_data" and acq != "no_data":
-        errors.setdefault("handoff", "sees_stale false: the control read no stale word, so the test was blind")
+    if seen == "drop":
+        # a blind test supports neither the acquire form nor fresh blocks
+        verdicts["fresh"] = "no_data"
+        if "no_data" not in (acq, clean):
+            errors.setdefault("handoff", "sees_stale false: the control read no stale word, so the test was blind")
     nt = [target("ntload", m) for m in ("meets_1p3x", "meets_weights_ok")]
     bits = (probes or {}).get("nt_bits")
     # nt_bits [] means the builtin set no policy, so both cases ran the same code

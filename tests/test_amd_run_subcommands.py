@@ -1159,13 +1159,15 @@ class DayOne(P1BBase):
         rc, s, _ = self.day_one(metrics=met(handoff={"acq_clean": True, "sees_stale": False}))
         self.assertEqual((rc, s["status"], s["results"]["verdicts"]["handoff"]), (0, "ok", "no_data"))
         self.assertIn("blind", s["results"]["errors"]["handoff"])
-        self.assertEqual(s["results"]["verdicts"]["fresh"], "keep")
+        self.assertEqual((s["results"]["verdicts"]["fresh"], s["results"]["verdicts"]["ntload"]), ("no_data", "keep"))
         rc, s, _ = self.day_one(metrics=met(handoff={"acq_clean": False, "sees_stale": False}))
-        self.assertEqual((rc, s["results"]["verdicts"]["handoff"]), (0, "no_data"))
+        v = s["results"]["verdicts"]
+        self.assertEqual((rc, v["handoff"], v["fresh"]), (0, "no_data", "no_data"))
 
     def test_day_one_handoff_stale_behind_acquire_is_drop(self):
         rc, s, _ = self.day_one(metrics=met(handoff={"acq_clean": False, "meets_acq_1p1x": True}))
         self.assertEqual((rc, s["status"], s["results"]["verdicts"]["handoff"]), (0, "ok", "drop"))
+        self.assertEqual(s["results"]["verdicts"]["fresh"], "keep")
 
     def test_day_one_ntload_without_policy_is_drop(self):
         rc, s, _ = self.day_one(probes={**PROBES, "nt_bits": []})
