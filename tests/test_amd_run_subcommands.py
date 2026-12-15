@@ -1138,16 +1138,21 @@ class DayOne(P1BBase):
         v = s["results"]["verdicts"]
         self.assertEqual((rc, v["gemm_go"], v["gemm_go_10"], v["gemm_floor"]), (0, "drop", "drop", "keep"))
         self.assertEqual(s["results"]["exact_prefill_goal"], "short")
+        self.assertEqual(s["results"]["errors"], {"exact_prefill_goal": "cgemm is a lower bound (untuned decode)"})
 
-    def test_day_one_goal_stop_under_68(self):
+    def test_day_one_goal_under_68_is_short_not_stop(self):
         off = {"meets_79tflops": False, "meets_74tflops": False, "meets_68tflops": False}
         rc, s, _ = self.day_one(metrics=met(cgemm=off))
-        self.assertEqual((rc, s["status"], s["results"]["exact_prefill_goal"]), (0, "ok", "stop"))
+        self.assertEqual((rc, s["status"], s["results"]["verdicts"]["gemm_floor"]), (0, "ok", "drop"))
+        self.assertEqual(s["results"]["exact_prefill_goal"], "short")
+        self.assertIn("lower bound", s["results"]["errors"]["exact_prefill_goal"])
 
     def test_day_one_goal_stop_on_wmma_peak(self):
-        rc, s, _ = self.day_one(metrics=met(r5={"meets_93tflops": False}))
-        self.assertEqual((rc, s["results"]["verdicts"]["wmma_peak"]), (0, "drop"))
-        self.assertEqual(s["results"]["exact_prefill_goal"], "stop")
+        for cg in ({}, {"meets_79tflops": False, "meets_74tflops": False, "meets_68tflops": False}):
+            rc, s, _ = self.day_one(metrics=met(r5={"meets_93tflops": False}, cgemm=cg))
+            self.assertEqual((rc, s["results"]["verdicts"]["wmma_peak"]), (0, "drop"))
+            self.assertEqual(s["results"]["exact_prefill_goal"], "stop")
+            self.assertNotIn("exact_prefill_goal", s["results"]["errors"])
 
     def test_day_one_missing_target_metric_is_no_data(self):
         rc, s, _ = self.day_one(metrics=met(r5={"meets_93tflops": None}))

@@ -759,8 +759,10 @@ def cmd_day_one(run, cfg, args):
     target("iu4ord", "pairs_same_position")
     iu4, cg = checks.get("iu4ord"), checks.get("cgemm")
     g = [verdicts[k] for k in ("wmma_peak", "gemm_go", "gemm_floor")]
-    goal = "no_data" if "no_data" in g else "stop" if "drop" in (g[0], g[2]) else \
-        "stretch" if g[1] == "keep" else "short"
+    # only the register-only WMMA rate is a hardware ceiling; cgemm times an untuned decode
+    goal = "no_data" if "no_data" in g else "stop" if g[0] == "drop" else "stretch" if g[1] == "keep" else "short"
+    if goal == "short":
+        errors["exact_prefill_goal"] = "cgemm is a lower bound (untuned decode)"
     if bad - {"paging"}:
         failed.insert(0, "selftest")
     if "paging" in bad:
