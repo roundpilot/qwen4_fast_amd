@@ -24,8 +24,8 @@ public:
     TraceWriter& operator=(const TraceWriter&) = delete;
     ~TraceWriter() { if (fp_) std::fclose(fp_); }
 
-    bool open(const std::string& dir, std::string& err) {
-        const std::string path = dir + "/steps.jsonl";
+    bool open(const std::string& dir, std::string& err, const char* name = "steps.jsonl") {
+        const std::string path = dir + "/" + name;
         if (fp_) std::fclose(fp_);
         fp_ = std::fopen(path.c_str(), "wb");
         if (!fp_) { err = "cannot open " + path; return false; }
@@ -75,6 +75,7 @@ public:
         for (int i = 0; i < n; ++i) { if (i) line_ += ", "; line_ += std::to_string(v[i]); }
         line_ += ']';
     }
+    void num(const char* key, long long v) { key_(key); line_ += std::to_string(v); }
     // v must be plain text that needs no JSON escaping
     void str(const char* key, const char* v) { key_(key); line_ += '"'; line_ += v; line_ += '"'; }
     void floats(const char* key, const float* v, int n) {
@@ -101,6 +102,29 @@ private:
     int step_ = 0;
     std::string line_, hashes_;
 };
+
+// Parent of each verify node: the drafter tree's below 8 when given, else the chain; never reads past tree_parent8[7].
+inline void tree_parents(int* out, int n, const int8_t* tree_parent8) {
+    for (int i = 0; i < n; ++i) out[i] = i == 0 ? -1 : (tree_parent8 && i < 8) ? (int)tree_parent8[i] : i - 1;
+}
+
+// One tree.jsonl record ("Tree log" in the plan); n is at most 128, cand_ids is null on a lookup round.
+inline void tree_record(TraceWriter& t, const char* kind, int pos, int prompt, int n, const int64_t* tok, const int8_t* tree_parent8,
+                        const int64_t* verify, const int64_t* cand_ids, const float* cand_logits, const int64_t* out_ids, int accepted) {
+    int par[128];
+    tree_parents(par, n, tree_parent8);
+    t.begin(kind, pos, n);
+    t.num("prompt", prompt);
+    t.ids("tok", tok, n);
+    t.ints("parent", par, n);
+    t.ids("verify", verify, n);
+    if (cand_ids) {
+        t.ids("cand_ids", cand_ids, 7 * 16);
+        t.floats("cand_logits", cand_logits, 7 * 16);
+    }
+    t.ids("out_ids", out_ids, accepted);
+    t.end(accepted, 0);
+}
 
 struct SnapSection { std::string name; const void* data; uint64_t nbytes; };
 struct SnapHeader { uint32_t version = 0, kv_mode = 0; uint64_t cur_pos = 0, max_seq = 0; uint32_t n_sections = 0; };

@@ -757,6 +757,8 @@ struct Qwen4IQEngine {
 
     // --trace, --trace-u, --trace-layers-step, --snap-save/--snap-at/--snap-load (formats: csrc/amd/snap_trace.hpp)
     q4amd::TraceWriter* amd_trace = nullptr;
+    q4amd::TraceWriter* amd_tree = nullptr;  // --trace-tree: one tree.jsonl record per generate_spec round
+    int amd_tree_prompt = -1;                // index of the generate_spec call being logged
     std::string amd_trace_dir, amd_snap_save;
     bool amd_trace_u = false, amd_debug = false, amd_layers_armed = false, amd_snap_done = false;
     bool amd_snap_df = true;  // a snapshot must hold a complete drafter window; main clears it for --mode nospec
@@ -3928,6 +3930,9 @@ struct Qwen4IQEngine {
         double& pf_sec, double& dec_sec, double& avg_accept,
         bool stream_tokens = false
     ) {
+#ifdef Q4_AMD_HIP
+        if (amd_tree) ++amd_tree_prompt;
+#endif
         const bool use_sampling = (enable_sampling && sample_cfg.needs_topk());
         std::mt19937_64 rng(sample_cfg.seed);
         q4_sample::TokenTracker tracker;
@@ -4245,6 +4250,17 @@ struct Qwen4IQEngine {
             }
 #ifdef Q4_AMD_HIP
             const double amd_vms = (now_sec() - amd_r0) * 1e3;
+            if (amd_tree) {
+                int64_t cand_i[7 * 16];
+                float cand_v[7 * 16];
+                if (!got_lookup) {
+                    CUDA_CHECK(cudaMemcpy(cand_i, d_df_top16_i, sizeof(cand_i), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(cand_v, d_df_top16_v, sizeof(cand_v), cudaMemcpyDeviceToHost));
+                }
+                q4amd::tree_record(*amd_tree, got_lookup ? "lookup" : is_tree_step ? "tree" : "linear", cur_pos, amd_tree_prompt, T,
+                                   draft_blk, is_tree_step ? h_tree_pin->parent : nullptr, verify_ids,
+                                   got_lookup ? nullptr : cand_i, cand_v, emitted, n_acc);
+            }
             if (amd_trace && !got_lookup) {
                 float tv[7 * 16], conf[7];  // conf: drafter top-1 probability within its top 16
                 CUDA_CHECK(cudaMemcpy(tv, d_df_top16_v, sizeof(tv), cudaMemcpyDeviceToHost));
@@ -4559,7 +4575,7 @@ int main(int argc, char** argv) {
 #ifdef Q4_AMD_HIP
     ple_io = q4amd::ple_io_default();
     vram_res = q4amd::VRAM_RESERVE_MIB;
-    std::string trace_dir, snap_save, snap_load;
+    std::string trace_dir, tree_dir, snap_save, snap_load;
     int snap_at = -1, layers_step = -1;
     bool trace_u = false;
 #endif
@@ -4664,7 +4680,9 @@ int main(int argc, char** argv) {
             else                   kv_mode = -1;
         }
 #ifdef Q4_AMD_HIP
+        else if (a == "--caps")      { printf("AMD_CAPS trace-tree\n"); return 0; }
         else if (a == "--trace")     trace_dir = next();
+        else if (a == "--trace-tree") tree_dir = next();
         else if (a == "--trace-u")   trace_u   = true;
         else if (a == "--snap-save") snap_save = next();
         else if (a == "--snap-load") snap_load = next();
@@ -4693,6 +4711,10 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ERROR: --trace-u and --trace-layers-step need --trace\n");
         return 1;
     }
+    if (!tree_dir.empty() && allow_sampling) {  // verify_ids is filled on the greedy path only
+        fprintf(stderr, "ERROR: --trace-tree needs greedy decoding\n");
+        return 1;
+    }
     if (snap_save.empty() != (snap_at < 0)) {
         fprintf(stderr, "ERROR: --snap-save and --snap-at go together\n");
         return 1;
@@ -4701,7 +4723,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ERROR: --snap-load does not work with --serve-stdin\n");
         return 1;
     }
-    q4amd::TraceWriter trace;
+    q4amd::TraceWriter trace, tree;
     std::string amd_err;
     const bool snap_df = !dflash_path.empty() && mode != "nospec";  // only DFlash2 modes resume the drafter, so save and load hold its window then
     if (!snap_load.empty()) {
@@ -4753,8 +4775,12 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    // last check, so a failed command never creates or truncates steps.jsonl
+    // last checks, so a failed command never creates or truncates steps.jsonl or tree.jsonl
     if (!trace_dir.empty() && !trace.open(trace_dir, amd_err)) {
+        fprintf(stderr, "ERROR: %s\n", amd_err.c_str());
+        return 1;
+    }
+    if (!tree_dir.empty() && !tree.open(tree_dir, amd_err, "tree.jsonl")) {
         fprintf(stderr, "ERROR: %s\n", amd_err.c_str());
         return 1;
     }
@@ -4778,6 +4804,7 @@ int main(int argc, char** argv) {
     eng.sample_cfg = sample_cfg;
 #ifdef Q4_AMD_HIP
     eng.amd_trace = trace_dir.empty() ? nullptr : &trace;
+    eng.amd_tree = tree_dir.empty() ? nullptr : &tree;
     eng.amd_trace_dir = trace_dir;
     eng.amd_trace_u = trace_u;
     eng.amd_layers_step = layers_step;
@@ -4822,12 +4849,14 @@ int main(int argc, char** argv) {
 #ifdef Q4_AMD_HIP
         // warmup prompts are neither traced nor snapshotted
         q4amd::TraceWriter* const amd_tw = std::exchange(eng.amd_trace, nullptr);
+        q4amd::TraceWriter* const amd_tt = std::exchange(eng.amd_tree, nullptr);
         const std::string amd_ss = std::exchange(eng.amd_snap_save, std::string());
 #endif
         eng.generate_nospec(w_ids, 4, stop_ids, wp, wd, false);
         if (eng.has_dflash) eng.generate_spec(w_ids, 8, stop_ids, true, wp, wd, wa, false);
 #ifdef Q4_AMD_HIP
         eng.amd_trace = amd_tw;
+        eng.amd_tree = amd_tt;
         eng.amd_snap_save = amd_ss;
 #endif
 #if defined(SIGUSR1)
