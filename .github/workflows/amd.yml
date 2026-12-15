@@ -26,6 +26,23 @@ jobs:
       - name: Compile-check Python tools
         run: python -m py_compile tools/*.py tools/amd/*.py
 
+      - name: Syntax-check build_home.ps1
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "scripts/amd/build_home.ps1").Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            foreach ($e in $errors) {
+              Write-Error "build_home.ps1 parse error at line $($e.Extent.StartLineNumber): $($e.Message)"
+            }
+            exit 1
+          }
+
       - name: Python unit tests
         run: python -m unittest discover -s tests -v
 
@@ -203,3 +220,70 @@ jobs:
         with:
           name: spills-gfx1100
           path: spills.md
+
+  hip-windows:
+    runs-on: windows-2022
+    continue-on-error: true
+    env:
+      # TheRock ROCm 7.10.0 gfx110X dgpu tarball from AMD, hash recorded 2026-12-14
+      ROCM_URL: https://repo.amd.com/rocm/tarball/therock-dist-windows-gfx110X-dgpu-7.10.0.tar.gz
+      ROCM_SHA256: 018068a3c00e21c05836cb88f7befec7fa90f2677eec70eca9b6988911e27160
+      HIP_PATH: C:\opt\rocm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ROCm
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 3 -o rocm.tar.gz $env:ROCM_URL
+          $h = (Get-FileHash rocm.tar.gz -Algorithm SHA256).Hash.ToLower()
+          if ($h -ne $env:ROCM_SHA256) { Write-Error "ROCm tarball hash $h"; exit 1 }
+          New-Item -ItemType Directory -Force $env:HIP_PATH | Out-Null
+          tar -xzf rocm.tar.gz -C $env:HIP_PATH
+          Remove-Item rocm.tar.gz
+          Get-ChildItem $env:HIP_PATH | Select-Object -ExpandProperty Name
+
+      - name: Build executables
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          set "CLANG=%HIP_PATH%\lib\llvm\bin\clang++.exe"
+          if not exist "%CLANG%" set "CLANG=%HIP_PATH%\bin\clang++.exe"
+          mkdir build\amd
+          set "HIPF=-x hip -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100 -std=c++17 -Icsrc -I%HIP_PATH%\include -Werror=ignored-attributes"
+          set "LIBS=-x none -L%HIP_PATH%\lib -lamdhip64"
+          "%CLANG%" %HIPF% csrc\engine_iq.cu %LIBS% -lrocblas -o build\amd\qwen4_fast_amd.exe || exit /b 1
+          "%CLANG%" %HIPF% csrc\amd\selftest_amd.cpp %LIBS% -o build\amd\selftest_amd.exe || exit /b 1
+          "%CLANG%" -std=c++17 -O2 -Icsrc tests\test_gguf_trunk.cpp -o build\amd\test_gguf_trunk.exe || exit /b 1
+
+      - name: Collect DLLs, hashes and build info
+        shell: pwsh
+        run: |
+          $out = 'build\amd'
+          foreach ($pat in 'amdhip64_7.dll', 'amd_comgr*.dll', 'rocblas.dll') {
+            $f = Get-ChildItem "$env:HIP_PATH\bin" -Filter $pat | Select-Object -First 1
+            if (-not $f) { Write-Error "Missing $pat"; exit 1 }
+            Copy-Item $f.FullName $out
+          }
+          $lib = "$env:HIP_PATH\bin\rocblas\library"
+          if (-not (Test-Path $lib)) { Write-Error "Missing $lib"; exit 1 }
+          New-Item -ItemType Directory -Force "$out\rocblas\library" | Out-Null
+          Get-ChildItem $lib -File | Where-Object { $_.Name -notmatch 'gfx' -or $_.Name -match 'gfx1100' } |
+            Copy-Item -Destination "$out\rocblas\library"
+          "commit: $env:GITHUB_SHA`nrocm: therock 7.10.0 gfx110X dgpu, sha256 $env:ROCM_SHA256" | Set-Content "$out\BUILD_INFO.txt"
+          Get-ChildItem $out -File -Exclude SHA256SUMS.txt | Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content "$out\SHA256SUMS.txt"
+
+      - name: Argument errors exit cleanly
+        shell: cmd
+        run: |
+          build\amd\qwen4_fast_amd.exe --model nonexistent.gguf 2> err.txt
+          if not %errorlevel%==1 exit /b 1
+          type err.txt
+
+      - name: Upload executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwen4-fast-amd-windows-x64
+          path: build/amd
+          if-no-files-found: error
