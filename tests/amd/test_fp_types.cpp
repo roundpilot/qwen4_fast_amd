@@ -39,7 +39,7 @@ static void test_scratch_offsets_are_64bit_and_disjoint() {
         if (b != FB_pend_kv && b != FB_pend_ba) CHECK(fp_buf_bytes(b) % FP_MAX_T == 0);
     }
     CHECK(FP_SCRATCH_BYTES == fp_buf_off(FB_COUNT));
-    CHECK(fp_buf_bytes(FB_hyper) == (size_t)FP_MAX_T * 8192 * 2);
+    CHECK(fp_buf_bytes(FB_hyp) == (size_t)FP_MAX_T * 8192 * 2);
     CHECK(fp_buf_bytes(FB_slot) == (size_t)FP_MAX_T * 8 * 2048 * 4);
     CHECK(fp_buf_bytes(FB_sel) == (size_t)FP_MAX_T * 512 * 4);
     CHECK(fp_buf_bytes(FB_pend_kv) == (size_t)30 * 8 * 6144 * 2);
@@ -48,7 +48,7 @@ static void test_scratch_offsets_are_64bit_and_disjoint() {
     std::vector<uint8_t> arena(FP_SCRATCH_BYTES);
     FpScratch s{};
     fp_scratch_bind(s, arena.data());
-    CHECK((uint8_t*)s.hyper == arena.data() + fp_buf_off(FB_hyper));
+    CHECK((uint8_t*)s.hyp == arena.data() + fp_buf_off(FB_hyp));
     CHECK((uint8_t*)s.slot == arena.data() + fp_buf_off(FB_slot));
     CHECK((uint8_t*)s.pend_ba == arena.data() + fp_buf_off(FB_pend_ba));
     std::vector<uintptr_t> seen;
@@ -79,9 +79,7 @@ static void test_stub_sets_abort() {
     CHECK(cs.io.abort == 1u + PF_QSA);
     for (size_t i = 0; i < cs.blk.size(); ++i) CHECK(std::memcmp(cs.blk[i].p, before[i].data(), cs.blk[i].n) == 0);
     CHECK(std::memcmp(&cs.st, &st0, sizeof st0) == 0);
-    FpIo io1 = cs.io;
-    io1.abort = io0.abort;
-    CHECK(std::memcmp(&io1, &io0, sizeof io0) == 0);
+    CHECK(std::memcmp(&cs.io, &io0, offsetof(FpIo, abort)) == 0);  // every member before abort, no padding
 
     cs.io.abort = 0;
     st.kind = KIND_COUNT;  // the host dispatch stops an unknown kind the same way
@@ -146,7 +144,7 @@ static void test_case_setup() {
     CHECK(chain.c.step.parent[0] == -1 && chain.c.step.parent[1] == 0 && chain.c.step.parent[3] == 2);
     for (int i = 0; i < 3; ++i) CHECK(flat.c.step.parent[i] == -1);
     CHECK(chain.io.tok_ids == chain.tok && chain.tok[0] == 0 && chain.tok[3] == 3);
-    CHECK(block_of(chain, chain.s.hyper) == 0 && block_of(chain, chain.s.pend_ba) == 0);
+    CHECK(block_of(chain, chain.s.hyp) == 0 && block_of(chain, chain.s.pend_ba) == 0);
     CHECK(chain.blk[0].n == FP_SCRATCH_BYTES);
     const uint8_t* p = chain.alloc(10);
     CHECK((uintptr_t)p % 256 == 0 && p[0] == 0 && p[9] == 0);
@@ -203,10 +201,10 @@ static void test_case_relocation() {
     const size_t iw = block_of(cs, w);
     CHECK(iw < dev.size() && (uintptr_t)m->layer[3].attn_q.p == dev[iw]);
     CHECK(m->layer[3].attn_q.n == 4 && m->layer[3].attn_q.row_bytes == 68 && m->layer[2].attn_q.p == nullptr);
-    CHECK((uintptr_t)s.hyper == dev[0] + fp_buf_off(FB_hyper) && (uintptr_t)s.pend_ba == dev[0] + fp_buf_off(FB_pend_ba));
+    CHECK((uintptr_t)s.hyp == dev[0] + fp_buf_off(FB_hyp) && (uintptr_t)s.pend_ba == dev[0] + fp_buf_off(FB_pend_ba));
     CHECK((uintptr_t)io.tok_ids == dev[block_of(cs, cs.tok)] && (uintptr_t)io.emb == dev[block_of(cs, cs.io.emb)]);
     CHECK((uintptr_t)st.gdn_state[0] == dev[block_of(cs, cs.st.gdn_state[0])] && st.gdn_state[1] == nullptr);
-    CHECK(cs.m->layer[3].attn_q.p == w && cs.s.hyper != s.hyper);  // the case itself keeps host pointers
+    CHECK(cs.m->layer[3].attn_q.p == w && cs.s.hyp != s.hyp);  // the case itself keeps host pointers
     CHECK(fp_case_dev(cs, dev, w + 5) == dev[iw] + 5);
     CHECK(fp_case_dev(cs, dev, &err) == 0);
 

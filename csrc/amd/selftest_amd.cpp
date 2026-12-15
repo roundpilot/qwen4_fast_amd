@@ -1624,6 +1624,8 @@ static Res not_built(Ctx&) { return Res{false, J(), "not built"}; }
 #include "amd/checks_stream.hpp"
 #include "amd/checks_probe.hpp"
 #include "amd/checks_paging.hpp"
+#include "amd/checks_fp.hpp"
+static constexpr auto frames = not_built;  // Task 61 replaces this line with #include "amd/checks_frames.hpp"
 
 // ---------------------------------------------------------------- main
 
@@ -1640,7 +1642,7 @@ static const Check CHECKS[] = {
     {"r5", r5, false},       {"r5n", r5n, false},       {"r11", r11, false},       {"r11c", r11c, false},
     {"r12", r12, false},     {"dot2", dot2, false},     {"cgemm", cgemm, false},   {"primeq", primeq, false},
     {"handoff", handoff, false}, {"ntload", ntload, false}, {"phase", phase, false}, {"iu4ord", iu4ord, false},
-    {"hwid", hwid, false},   {"paging", paging, true},
+    {"hwid", hwid, false},   {"paging", paging, true},  {"fpk", fpk, false},       {"frames", frames, false},
 };
 
 static bool record_only(const std::string& c) { return c == "r1" || c == "r2" || c == "r3b" || c == "r4"; }
