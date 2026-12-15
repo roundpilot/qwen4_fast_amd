@@ -822,13 +822,13 @@ static Res r4(Ctx& x) {
     for (const q4amd::BandPlan& band : q4amd::BANDS) {
         size_t fr = 0, tot = 0;
         HIPCK(hipMemGetInfo(&fr, &tot));
-        const uint64_t plan = q4amd::plan_alloc_bytes(fr, band.need_gib), need = (uint64_t)(band.need_gib * (double)(1ull << 30));
+        const uint64_t plan = q4amd::plan_alloc_bytes(fr, band.need_gib), need = q4amd::band_need_bytes(band.need_gib);
         std::vector<DMem> slabs;
         uint64_t got = 0;
         bool stopped = false;
         // remainder first so the last slab is a full one; stop before free would drop under the reserve
         auto grow = [&](uint64_t target) {
-            target &= ~(uint64_t)0xFFFF;
+            target &= ~(q4amd::ALLOC_GRANULE - 1);
             uint64_t rem = target > got ? (target - got) % SLAB : 0;
             while (!stopped && got < target) {
                 const size_t sz = rem ? rem : SLAB;
