@@ -86,7 +86,8 @@ static void test_iu4() {
         for (int l = 0; l < 16; ++l)
             for (int q = 0; q < 16; ++q) h.kb[l][q] = q ^ 1;
         const q4amd::Iu4Pairing r = iu4_pairing(run(h).data());
-        CHECK(pairs_are(r, 0, 1) && !r.pairs_same_position && r.is_permutation && r.cells_uniform && r.lanes_as_assumed, "B nibbles swapped in each byte");
+        CHECK(pairs_are(r, 0, 1) && !r.pairs_same_position && r.is_permutation && r.cells_uniform && r.lanes_as_assumed,
+              "B nibbles swapped in each byte");
     }
     {  // B's nibble q sits at K q + 3: A's nibble p meets B's nibble p - 3
         Hw h = same_position();
