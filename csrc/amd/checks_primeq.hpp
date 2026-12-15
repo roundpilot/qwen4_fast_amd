@@ -131,21 +131,25 @@ static Res primeq(Ctx& x) {
     const std::vector<uint32_t> got = download<uint32_t>(y, out_words);
     const bool has = got[4 * (size_t)PEQ_OUT] == 1;
 
-    long long bad[4] = {};
+    long long bad[4] = {}, zero_sign[4] = {};
     double err[4] = {};
     int first[4] = {-1, -1, -1, -1};
     for (int p = 0; p < 4; ++p)  // p < 2: int32 outputs; else float
         for (int o = 0; o < PEQ_OUT; ++o) {
             const uint32_t g = got[(size_t)p * PEQ_OUT + o], want = p < 2 ? (uint32_t)(int32_t)ref[o] : q4amd::f32_bits_((float)ref[o]);
             if (g == want) continue;
+            if (p >= 2 && (g | want) == 0x80000000u) { ++zero_sign[p]; continue; }  // -0.0 against +0.0: not a K9 difference
             const double v = p < 2 ? (double)(int32_t)g : (double)q4amd::bits_f32_(g);
             ++bad[p];
             if (first[p] < 0) first[p] = o / 256 % 8;
             err[p] = std::max(err[p], std::isfinite(v) ? std::fabs(v - (double)ref[o]) : INFINITY);
         }
-    r.m.i("outputs", PEQ_OUT).i("iu8_bad", bad[0]).i("sudot4_bad", bad[1]).i("f16_bad", bad[2]).i("dot2_bad", bad[3]);
-    r.m.f("f16_max_abs_err", err[2]).f("dot2_max_abs_err", err[3]).i("f16_first_bad_class", first[2]).i("dot2_first_bad_class", first[3]);
+    r.m.i("outputs", PEQ_OUT).i("iu8_bad", bad[0]).i("sudot4_bad", bad[1]);
+    r.m.i("f16_bad", bad[2]).f("f16_max_abs_err", err[2]).i("f16_first_bad_class", first[2]).i("f16_zero_sign", zero_sign[2]);
+    if (has) r.m.i("dot2_bad", bad[3]).f("dot2_max_abs_err", err[3]).i("dot2_first_bad_class", first[3]).i("dot2_zero_sign", zero_sign[3]);
+    else for (const char* k : {"dot2_bad", "dot2_max_abs_err", "dot2_first_bad_class", "dot2_zero_sign"}) r.m.raw(k, "null");
     r.m.b("has_fdot2", has).b("f16_exact", bad[2] == 0).b("dot2_exact", has && bad[3] == 0);
+    if (!has) r.note = "no fdot2";
     r.pass = bad[0] == 0 && bad[1] == 0 && err[2] <= 64 && (!has || err[3] <= 64);
     return r;
 }
