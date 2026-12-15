@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -55,7 +56,7 @@ int main() {
                 const float v = (float)(sg * (2 * s + 1) * g);
                 CHECK(f16_exact(v));
                 CHECK(std::fabs(v) <= 1922.0f);
-                CHECK(bits_f32_((uint32_t)f32_to_bf16_rn(g * 1.0f) << 16) == (float)g);
+                CHECK(bf16_to_f32(f32_to_bf16_rn((float)g)) == (float)g);
             }
     CHECK(bf16_to_f32(f32_to_bf16_rn(31.0f * 62.0f)) != 31.0f * 62.0f);
 
@@ -111,7 +112,7 @@ int main() {
         for (int i = 0; i < 256; ++i) x[i] = (float)((int)(rng() % 31u) - 15);
         int64_t sum = 0;
         for (int i = 0; i < 256; ++i) sum += (int64_t)s2p1[i >> 5] * m[i] * (int64_t)x[i];
-        CHECK(std::llabs(sum) < (1 << 24));
+        CHECK(std::abs(sum) < (1 << 24));
         const float scale = f16_from_bits(db) * 0.25f;
         CHECK(iq3_dot_folded(blk.data(), x) == (float)sum * scale);
         int perm[256];
