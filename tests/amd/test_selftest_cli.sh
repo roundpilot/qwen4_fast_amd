@@ -65,7 +65,6 @@ for x in d[1:]:
 stubs=(
   r1m
 
-  r12
 
   dot2
 
