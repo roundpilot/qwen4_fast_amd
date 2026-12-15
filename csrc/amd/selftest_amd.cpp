@@ -683,6 +683,8 @@ struct Ctx {
     int table_mib = 1024;          // --table-mib: size of r1m's anonymous table, at least 64
     int paging_from_mib = 19456;   // --paging-from-mib: card usage where the paging sweep starts, at least 1024
     int paging_to_mib = 24064;     // --paging-to-mib: card usage where it ends, above paging_from_mib
+    int hold_mib = 0;              // --hold-mib: ordinary memory r1m writes and holds for its whole run, 0 to 65536
+    int occ = 0;                   // workgroups per CU from the last occ_grid call, for the check's metrics
 };
 
 // Times one launch on the null stream with events; feeds the check's longest kernel.
@@ -696,6 +698,15 @@ template <class F> static float timed(Ctx& x, F&& launch) {
     HIPCK(hipEventElapsedTime(&ms, x.e0, x.e1));
     x.longest = std::max(x.longest, ms);
     return ms;
+}
+
+// Grid of occ * x.cus workgroups for kernel at this block size; occ is kept in x.occ.
+template <class K> static int occ_grid(Ctx& x, K kernel, int block) {
+    int occ = 0;
+    HIPCK(hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, block, 0));
+    if (occ < 1) throw Fail{"no occupancy"};
+    x.occ = occ;
+    return occ * x.cus;
 }
 
 template <class F> static float med3(Ctx& x, F&& launch) {
@@ -1596,7 +1607,7 @@ static Res not_built(Ctx&) { return Res{false, J(), "not built"}; }
 #include "amd/checks_r12.hpp"
 #include "amd/checks_dot2.hpp"
 #include "amd/checks_cgemm.hpp"
-#include "amd/checks_coissue.hpp"
+#include "amd/checks_primeq.hpp"
 #include "amd/checks_handoff.hpp"
 #include "amd/checks_stream.hpp"
 #include "amd/checks_probe.hpp"
@@ -1615,7 +1626,7 @@ static const Check CHECKS[] = {
     {"r0", nullptr, false},  {"r1", r1, false},         {"r1b", r1b, false},       {"r1m", r1m, false},
     {"r2", r2, false},       {"r3a", r3a, false},       {"r3b", r3b, false},       {"r4", r4, false},
     {"r5", r5, false},       {"r5n", r5n, false},       {"r11", r11, false},       {"r11c", r11c, false},
-    {"r12", r12, false},     {"dot2", dot2, false},     {"cgemm", cgemm, false},   {"coissue", coissue, false},
+    {"r12", r12, false},     {"dot2", dot2, false},     {"cgemm", cgemm, false},   {"primeq", primeq, false},
     {"handoff", handoff, false}, {"ntload", ntload, false}, {"phase", phase, false}, {"iu4ord", iu4ord, false},
     {"hwid", hwid, false},   {"paging", paging, true},
 };
@@ -1650,7 +1661,7 @@ static void emit(const std::string& c, const Res& r) {
 
 static int usage() {
     std::fprintf(stderr, "usage: selftest_amd --check <r0,r1,...> [--minutes N] [--workgroups a,b,...] [--table FILE | --table-mib M]"
-                         " [--allow-overcommit] [--paging-from-mib M] [--paging-to-mib M] | --list\n");
+                         " [--hold-mib H] [--allow-overcommit] [--paging-from-mib M] [--paging-to-mib M] | --list\n");
     return 2;
 }
 
@@ -1672,7 +1683,7 @@ static std::vector<std::string> split_commas(const std::string& v) {
 
 int main(int argc, char** argv) {
     std::vector<std::string> want;
-    bool list = false;
+    bool list = false, table_mib_set = false;
     Ctx x;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1703,8 +1714,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (a == "--table-mib" && i + 1 < argc) {
+            table_mib_set = true;
             if (!parse_int(argv[++i], 64, INT_MAX, x.table_mib)) {
                 std::fprintf(stderr, "--table-mib expects an integer of at least 64\n");
+                return 2;
+            }
+        } else if (a == "--hold-mib" && i + 1 < argc) {
+            if (!parse_int(argv[++i], 0, 65536, x.hold_mib)) {
+                std::fprintf(stderr, "--hold-mib expects an integer from 0 to 65536\n");
                 return 2;
             }
         } else if ((a == "--paging-from-mib" || a == "--paging-to-mib") && i + 1 < argc) {
@@ -1715,6 +1732,10 @@ int main(int argc, char** argv) {
         } else {
             return usage();
         }
+    }
+    if (!x.table.empty() && table_mib_set) {
+        std::fprintf(stderr, "use --table or --table-mib, not both\n");
+        return 2;
     }
     if (x.paging_from_mib >= x.paging_to_mib) {
         std::fprintf(stderr, "--paging-from-mib must be below --paging-to-mib\n");
