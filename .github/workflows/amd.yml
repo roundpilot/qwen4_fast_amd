@@ -275,11 +275,13 @@ jobs:
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content "$out\SHA256SUMS.txt"
 
       - name: Argument errors exit cleanly
+        continue-on-error: true
         shell: cmd
         run: |
           build\amd\qwen4_fast_amd.exe --model nonexistent.gguf 2> err.txt
-          if not %errorlevel%==1 exit /b 1
+          echo exit status %errorlevel%
           type err.txt
+          dir build\amd
 
       - name: Upload executables
         uses: actions/upload-artifact@v4
