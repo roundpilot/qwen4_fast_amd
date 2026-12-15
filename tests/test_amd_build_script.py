@@ -22,6 +22,9 @@ class BuildScriptTest(unittest.TestCase):
         self.assertIn("scripts\\amd\\build_home.ps1 -HipPath", job)
         self.assertNotIn("clang++", job)
         self.assertIn("test_gguf_trunk.exe", job)
+        self.assertIn("-BuildNote", job)
+        self.assertIn("pwsh -NoProfile -File scripts\\amd\\check_imports.ps1", job)
+        self.assertNotIn("powershell -", job)
         self.assertEqual(job.count("LASTEXITCODE"), 3)
 
     def test_hashes_recursive_and_script_hardened(self):

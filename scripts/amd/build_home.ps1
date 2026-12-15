@@ -1,5 +1,5 @@
 # Builds the AMD executables into build\amd. Run from an x64 VS 2022 developer prompt; installs nothing.
-param([string]$HipPath)
+param([string]$HipPath, [string]$BuildNote)
 $ErrorActionPreference = 'Stop'
 
 if (-not $HipPath) { $HipPath = $env:HIP_PATH }
@@ -47,6 +47,7 @@ if (-not $commit) { $commit = 'unknown' }
 "commit: $commit`
 hip: $hip`
 built: $((Get-Date).ToUniversalTime().ToString('s'))Z" | Set-Content "$out\BUILD_INFO.txt"
+if ($BuildNote) { Add-Content "$out\BUILD_INFO.txt" $BuildNote }
 $base = (Resolve-Path $out).Path.TrimEnd('\') + '\'
 Get-ChildItem $out -File -Recurse | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object FullName | Get-FileHash -Algorithm SHA256 |
     ForEach-Object { "$($_.Hash.ToLower())  $($_.Path.Substring($base.Length).Replace('\', '/'))" } | Set-Content "$out\SHA256SUMS.txt"

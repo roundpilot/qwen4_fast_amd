@@ -253,7 +253,7 @@ jobs:
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          pwsh -NoProfile -File scripts\amd\build_home.ps1 -HipPath %HIP_PATH%
+          pwsh -NoProfile -Command "& scripts\amd\build_home.ps1 -HipPath $env:HIP_PATH -BuildNote ('rocm: therock 7.10.0 gfx110X dgpu, ' + (Split-Path $env:ROCM_URL -Leaf) + ', sha256 ' + $env:ROCM_SHA256); exit $LASTEXITCODE"
 
       - name: Run test_gguf_trunk self-test
         shell: pwsh
@@ -265,8 +265,8 @@ jobs:
       - name: Imports resolve in the artifact or System32
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          powershell -NoProfile -File scripts\amd\check_imports.ps1 build\amd
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          pwsh -NoProfile -File scripts\amd\check_imports.ps1 build\amd
 
       - name: Upload executables
         uses: actions/upload-artifact@v4
