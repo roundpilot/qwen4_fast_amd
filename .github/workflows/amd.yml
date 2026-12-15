@@ -259,7 +259,7 @@ jobs:
         shell: pwsh
         run: |
           $out = 'build\amd'
-          foreach ($pat in 'amdhip64_7.dll', 'amd_comgr*.dll', 'rocblas.dll') {
+          foreach ($pat in 'amdhip64_7.dll', 'amd_comgr*.dll', 'rocblas.dll', 'libhipblaslt.dll') {
             $f = Get-ChildItem "$env:HIP_PATH\bin" -Filter $pat | Select-Object -First 1
             if (-not $f) { Write-Error "Missing $pat"; exit 1 }
             Copy-Item $f.FullName $out
@@ -269,6 +269,11 @@ jobs:
           New-Item -ItemType Directory -Force "$out\rocblas\library" | Out-Null
           Get-ChildItem $lib -File | Where-Object { $_.Name -notmatch 'gfx' -or $_.Name -match 'gfx1100' } |
             Copy-Item -Destination "$out\rocblas\library"
+          $blt = "$env:HIP_PATH\bin\hipblaslt\library"
+          if (-not (Test-Path $blt)) { Write-Error "Missing $blt"; exit 1 }
+          New-Item -ItemType Directory -Force "$out\hipblaslt\library" | Out-Null
+          Get-ChildItem $blt -File | Where-Object { $_.Name -notmatch 'gfx' -or $_.Name -match 'gfx1100' } |
+            Copy-Item -Destination "$out\hipblaslt\library"
           "commit: $env:GITHUB_SHA`nrocm: therock 7.10.0 gfx110X dgpu, sha256 $env:ROCM_SHA256" | Set-Content "$out\BUILD_INFO.txt"
           Get-ChildItem $out -File -Exclude SHA256SUMS.txt | Get-FileHash -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content "$out\SHA256SUMS.txt"
@@ -278,7 +283,7 @@ jobs:
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          powershell -NoProfile -Command "$bad = 0; foreach ($f in Get-ChildItem build\amd -File | Where-Object { $_.Extension -in '.exe','.dll' }) { foreach ($d in (dumpbin /dependents $f.FullName | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() })) { if ($d -match '^(api-ms-|ext-ms-)') { continue }; if (-not (Test-Path (Join-Path 'build\amd' $d)) -and -not (Test-Path (Join-Path $env:SystemRoot\System32 $d))) { Write-Host ('missing ' + $f.Name + ' -> ' + $d); $bad = 1 } } }; exit $bad"
+          powershell -NoProfile -File scripts\amd\check_imports.ps1 build\amd
 
       - name: Upload executables
         uses: actions/upload-artifact@v4

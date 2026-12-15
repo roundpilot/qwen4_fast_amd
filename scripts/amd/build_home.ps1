@@ -25,7 +25,7 @@ Invoke-Clang ($hipArgs + @("$root\csrc\engine_iq.cu") + $libs + @('-lrocblas', '
 Invoke-Clang ($hipArgs + @("$root\csrc\amd\selftest_amd.cpp") + $libs + @('-o', "$out\selftest_amd.exe"))
 Invoke-Clang @('-std=c++17', '-O2', "-I$root\csrc", "$root\tests\test_gguf_trunk.cpp", '-o', "$out\test_gguf_trunk.exe")
 
-foreach ($pat in 'amdhip64_7.dll', 'amd_comgr*.dll', 'rocblas.dll') {
+foreach ($pat in 'amdhip64_7.dll', 'amd_comgr*.dll', 'rocblas.dll', 'libhipblaslt.dll') {
     $f = Get-ChildItem "$hip\bin" -Filter $pat | Select-Object -First 1
     if (-not $f) { Write-Error "Missing $pat in $hip\bin"; exit 1 }
     Copy-Item $f.FullName $out
@@ -36,6 +36,11 @@ if (-not (Test-Path $lib)) { Write-Error "Missing $lib"; exit 1 }
 New-Item -ItemType Directory -Force "$out\rocblas\library" | Out-Null
 Get-ChildItem $lib -File | Where-Object { $_.Name -notmatch 'gfx' -or $_.Name -match 'gfx1100' } |
     Copy-Item -Destination "$out\rocblas\library"
+$blt = "$hip\bin\hipblaslt\library"
+if (-not (Test-Path $blt)) { Write-Error "Missing $blt"; exit 1 }
+New-Item -ItemType Directory -Force "$out\hipblaslt\library" | Out-Null
+Get-ChildItem $blt -File | Where-Object { $_.Name -notmatch 'gfx' -or $_.Name -match 'gfx1100' } |
+    Copy-Item -Destination "$out\hipblaslt\library"
 
 $commit = (git -C $root rev-parse HEAD 2>$null)
 "commit: $commit`nhip: $hip`nbuilt: $((Get-Date).ToUniversalTime().ToString('s'))Z" | Set-Content "$out\BUILD_INFO.txt"
