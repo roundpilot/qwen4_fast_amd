@@ -66,7 +66,6 @@ stubs=(
 
 
 
-  cgemm
 
   primeq
 
