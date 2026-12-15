@@ -71,6 +71,8 @@ public:
         for (int i = 0; i < n; ++i) { if (i) line_ += ", "; line_ += std::to_string(v[i]); }
         line_ += ']';
     }
+    // v must be plain text that needs no JSON escaping
+    void str(const char* key, const char* v) { key_(key); line_ += '"'; line_ += v; line_ += '"'; }
     void floats(const char* key, const float* v, int n) {
         key_(key); line_ += '[';
         for (int i = 0; i < n; ++i) { if (i) line_ += ", "; fl_(v[i]); }

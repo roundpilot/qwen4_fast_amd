@@ -137,6 +137,9 @@ struct WinMmapUVA {
 #include "cpu_moe_iq.hpp"
 #include "gguf_trunk.hpp"
 #include "sampling.cuh"
+#ifdef Q4_AMD_HIP
+#include "amd/snap_trace.hpp"
+#endif
 
 // ---------------------------------------------------------------------------------------
 // Generation cancellation: the Python server sends SIGUSR1 when the HTTP client disappears
@@ -751,6 +754,190 @@ struct Qwen4IQEngine {
     bool graphs_captured = false;
 #ifdef Q4_AMD_HIP
     bool amd_tree_mega = false;  // read by the stored verify closures at replay
+
+    // --trace, --trace-u, --trace-layers-step, --snap-save/--snap-at/--snap-load (formats: csrc/amd/snap_trace.hpp)
+    q4amd::TraceWriter* amd_trace = nullptr;
+    std::string amd_trace_dir, amd_snap_save;
+    bool amd_trace_u = false, amd_debug = false, amd_layers_armed = false, amd_snap_done = false;
+    int amd_layers_step = -1, amd_snap_at = -1, amd_step = 0, amd_snap_dcl = 0;
+    uint32_t* d_u_hist = nullptr;              // [40, 256] expert hits of this round's verify
+    std::vector<uint16_t> amd_layers_h;        // [41, B, 8192] BF16 d_hyper copies of the armed step
+    std::vector<int64_t> amd_hist;             // tokens already in the state
+    std::vector<int64_t> amd_snap_ids;         // history of the loaded snapshot
+    std::vector<std::vector<uint8_t>> amd_snap_data;
+    static constexpr const char* AMD_SECS[13] = {"gdn_state", "gdn_conv", "ple_conv", "ple_prev", "idx_tail", "df_k", "df_v",
+                                                 "df_ctx_len", "kv_k", "kv_v", "kv_scale", "idx_keys", "ids"};
+    struct AmdPart { const void* p; size_t n; };
+
+    // Device bytes of one state section; KV sections cover positions [r0, r1), indexer keys the groups complete there.
+    std::vector<AmdPart> amd_parts(const std::string& s, int r0, int r1) const {
+        std::vector<AmdPart> v;
+        auto add = [&](const void* p, size_t off, size_t n) { v.push_back({(const uint8_t*)p + off, n}); };
+        const size_t kvb = kv_mode == 0 ? 1024 : (kv_mode == 1 ? 512 : 256), a = (size_t)r0, rows = (size_t)(r1 - r0);
+        const size_t g0 = a / 4, gn = (size_t)r1 / 4 - g0;
+        for (int i = 0; i < 30; ++i) {
+            if (s == "gdn_state") add(d_gdn_state[i], 0, 32 * 128 * 128 * sizeof(float));
+            if (s == "gdn_conv")  add(d_gdn_conv_state[i], 0, 3 * GDN_QKV_DIM * sizeof(float));
+        }
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            if (s == "idx_tail") add(d_idx_tail[q], 0, 3 * 128 * sizeof(__nv_bfloat16));
+            if (s == "kv_k") add(d_k_cache[q], a * kvb, rows * kvb);
+            if (s == "kv_v") add(d_v_cache[q], a * kvb, rows * kvb);
+            if (s == "kv_scale" && kv_mode != 0) { add(d_k_scales[q], a * 32, rows * 32); add(d_v_scales[q], a * 32, rows * 32); }
+            if (s == "idx_keys") { add(d_idx_k_grp[q], g0 * 128, gn * 128); add(d_idx_k_sc[q], g0 * 4, gn * 4); }
+        }
+        for (int l = 0; has_dflash && l < DF_NUM_LAYERS; ++l) {
+            const size_t n = (size_t)DF_SLIDING_WIN * 2 * 128 * sizeof(__nv_bfloat16);
+            if (s == "df_k") add(d_df_k_cache[l], 0, n);
+            if (s == "df_v") add(d_df_v_cache[l], 0, n);
+        }
+        if (s == "ple_conv") add(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16));
+        if (s == "ple_prev") add(d_ple_prev, 0, 2 * sizeof(int64_t));
+        return v;
+    }
+    std::vector<uint8_t> amd_d2h(const std::vector<AmdPart>& parts) {
+        size_t tot = 0, o = 0;
+        for (const auto& x : parts) tot += x.n;
+        std::vector<uint8_t> h(tot);
+        for (const auto& x : parts) {
+            if (x.n) CUDA_CHECK(cudaMemcpyAsync(h.data() + o, x.p, x.n, cudaMemcpyDeviceToHost, stream));
+            o += x.n;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return h;
+    }
+    std::vector<uint8_t> amd_section(const std::string& s, int r0, int r1) {
+        if (s == "df_ctx_len") { const int32_t v = df_ctx_len; return std::vector<uint8_t>((const uint8_t*)&v, (const uint8_t*)&v + 4); }
+        if (s == "ids") return std::vector<uint8_t>((const uint8_t*)amd_hist.data(), (const uint8_t*)(amd_hist.data() + amd_hist.size()));
+        return amd_d2h(amd_parts(s, r0, r1));
+    }
+
+    // --trace-layers-step: copy d_hyper from step amd_step on; written by its trace record.
+    void amd_arm(int idx) { amd_layers_armed = amd_layers_step >= 0 && idx == amd_layers_step; }
+    void amd_hyper_copy(int slot, int B) {
+        if (slot == 0) amd_layers_h.resize((size_t)(NUM_LAYERS + 1) * B * HC_DIM);
+        CUDA_CHECK(cudaMemcpyAsync(amd_layers_h.data() + (size_t)slot * B * HC_DIM, d_hyper,
+                                   (size_t)B * HC_DIM * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+    }
+    void amd_write_layers() {
+        amd_layers_armed = false;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<float> f(amd_layers_h.size());
+        for (size_t i = 0; i < f.size(); ++i) { const uint32_t u = (uint32_t)amd_layers_h[i] << 16; std::memcpy(&f[i], &u, 4); }
+        const std::string p = amd_trace_dir + "/layers_" + std::to_string(amd_layers_step) + ".f32";
+        FILE* fp = std::fopen(p.c_str(), "wb");
+        if (!fp || std::fwrite(f.data(), sizeof(float), f.size(), fp) != f.size() || std::fclose(fp) != 0) {
+            fprintf(stderr, "ERROR: cannot write %s\n", p.c_str());
+            std::exit(1);
+        }
+    }
+
+    // One --trace record after a synced step; head adds the argmax ids and top-64 rows of its n tokens.
+    void amd_record(const char* kind, int pos, const int64_t* in, int n, bool head, int hash_rows, int accepted, double ms,
+                    const std::function<void()>& extra = nullptr) {
+        auto& tw = *amd_trace;
+        tw.begin(kind, pos, n);
+        tw.ids("in_ids", in, n);
+        if (head) {
+            std::vector<int64_t> out(n);
+            CUDA_CHECK(cudaMemcpyAsync(out.data(), d_out_ids, (size_t)n * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, (size_t)n * q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, (size_t)n * q4_sample::SAMPLE_TOPK * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            tw.ids("out_ids", out.data(), n);
+            tw.top64(h_topk_i_pin, h_topk_v_pin, n);
+        }
+        if (extra) extra();
+        if (hash_rows > 0) {
+            for (const char* s : {"gdn_state", "gdn_conv", "ple_conv", "ple_prev", "idx_tail", "df_k", "df_v"}) {
+                const auto h = amd_section(s, 0, 0);
+                tw.hash(s, q4amd::fnv1a64(h.data(), h.size()));
+            }
+            auto kv = amd_parts("kv_k", pos, pos + hash_rows);
+            for (const char* s : {"kv_v", "kv_scale"}) {
+                const auto p = amd_parts(s, pos, pos + hash_rows);
+                kv.insert(kv.end(), p.begin(), p.end());
+            }
+            auto h = amd_d2h(kv);
+            tw.hash("kv_rows", q4amd::fnv1a64(h.data(), h.size()));
+            h = amd_d2h(amd_parts("idx_keys", pos, pos + hash_rows));
+            tw.hash("idx_keys_rows", q4amd::fnv1a64(h.data(), h.size()));
+        }
+        tw.end(accepted, ms);
+        if (amd_layers_armed && amd_step == amd_layers_step) amd_write_layers();
+        amd_step++;
+    }
+
+    // --snap-save: the first step that reaches --snap-at writes every section.
+    void amd_after_step() {
+        if (amd_snap_save.empty() || amd_snap_done || cur_pos < amd_snap_at) return;
+        amd_snap_done = true;
+        std::vector<std::vector<uint8_t>> data;
+        std::vector<q4amd::SnapSection> secs;
+        for (const char* s : AMD_SECS) data.push_back(amd_section(s, 0, cur_pos));
+        for (size_t i = 0; i < data.size(); ++i) secs.push_back({AMD_SECS[i], data[i].data(), (uint64_t)data[i].size()});
+        std::string err;
+        if (!q4amd::snapshot_write(amd_snap_save, (uint32_t)kv_mode, (uint64_t)cur_pos, (uint64_t)max_seq, secs, err)) {
+            fprintf(stderr, "ERROR: %s\n", err.c_str());
+            std::exit(1);
+        }
+    }
+
+    // --snap-load: read every section after init; main checked kv_mode and max_seq against the header.
+    void amd_snap_load(const std::string& path) {
+        q4amd::SnapHeader hdr;
+        std::vector<q4amd::SnapEntry> ents;
+        std::string err;
+        auto die = [](const std::string& m) { fprintf(stderr, "ERROR: %s\n", m.c_str()); std::exit(1); };
+        if (!q4amd::snapshot_read(path, hdr, ents, err)) die(err);
+        if (hdr.cur_pos == 0 || hdr.cur_pos >= (uint64_t)max_seq) die(path + ": cur_pos out of range");
+        const int cp = (int)hdr.cur_pos;
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) die("cannot open " + path);
+        amd_snap_data.clear();
+        for (const std::string s : AMD_SECS) {
+            auto it = std::find_if(ents.begin(), ents.end(), [&](const q4amd::SnapEntry& e) { return s == e.name; });
+            if (it == ents.end()) die(path + ": missing section " + s);
+            size_t want = s == "df_ctx_len" ? 4 : (s == "ids" ? (size_t)cp * sizeof(int64_t) : 0);
+            for (const auto& x : amd_parts(s, 0, cp)) want += x.n;
+            if (it->nbytes != want) die(path + ": section " + s + " has " + std::to_string(it->nbytes) + " bytes, want " + std::to_string(want));
+            std::vector<uint8_t> h(want);
+            if (!q4amd::snapshot_read_section(f, *it, h.data(), err)) die(path + ": " + err);
+            if (s == "df_ctx_len") std::memcpy(&amd_snap_dcl, h.data(), 4);
+            if (s == "ids") amd_snap_ids.assign((const int64_t*)h.data(), (const int64_t*)h.data() + cp);
+            amd_snap_data.push_back(std::move(h));
+        }
+        std::fclose(f);
+    }
+
+    // Puts the loaded snapshot into the state before a prefill of ids, which must start with its history.
+    int amd_snap_apply(const std::vector<int64_t>& ids) {
+        const int sp = (int)amd_snap_ids.size();
+        if ((int)ids.size() <= sp || !std::equal(amd_snap_ids.begin(), amd_snap_ids.end(), ids.begin())) {
+            fprintf(stderr, "ERROR: the prompt does not continue the loaded snapshot\n");
+            std::exit(1);
+        }
+        for (size_t i = 0; i < amd_snap_data.size(); ++i) {
+            size_t o = 0;
+            for (const auto& x : amd_parts(AMD_SECS[i], 0, sp)) {
+                if (x.n) CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(x.p), amd_snap_data[i].data() + o, x.n, cudaMemcpyHostToDevice, stream));
+                o += x.n;
+            }
+        }
+        cur_pos = sp;
+        df_ctx_len = amd_snap_dcl;
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+        if (has_dflash) {
+            CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &ids[sp - 1], sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+            k_set_linear_tree_spec_iq<<<1, 32, 0, stream>>>(d_tree_spec);
+            CUDA_CHECK(cudaMemsetAsync(d_suf_hint, 0, sizeof(SuffixHintIQ), stream));
+        }
+        h_ple_prev_cpu[0] = (sp >= 2) ? ids[sp - 2] : PLE_EOS_ID;
+        h_ple_prev_cpu[1] = ids[sp - 1];
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return sp;
+    }
 #endif
 
     int cur_pos = 0;
@@ -2128,7 +2315,11 @@ struct Qwen4IQEngine {
 
         CUDA_CHECK(cudaMalloc(&d_lm_part_v, (size_t)max_verify_T * 512 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_lm_part_i, (size_t)max_verify_T * 512 * sizeof(int)));
+#ifdef Q4_AMD_HIP
+        if (enable_sampling || amd_trace) {
+#else
         if (enable_sampling) {
+#endif
             using namespace q4_sample;
             int sample_chunk = std::min(max_verify_T, 16); // <= 15.9 MiB even when max_verify_T=128!
             CUDA_CHECK(cudaMalloc(&d_sample_logits, (size_t)sample_chunk * VOCAB_SIZE * sizeof(float)));
@@ -2149,6 +2340,7 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMalloc(&d_amd_W_f32, amd_w_cap * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_amd_X_f32, amd_xy_cap * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_amd_Y_f32, amd_xy_cap * sizeof(float)));
+        if (amd_trace_u) CUDA_CHECK(cudaMalloc(&d_u_hist, NUM_LAYERS * NUM_EXPERTS * sizeof(uint32_t)));
 #endif
 
         if (has_dflash) {
@@ -2486,6 +2678,9 @@ struct Qwen4IQEngine {
 
         // 1. Embed + widen to 4 streams [B, 8192]
         k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
+#ifdef Q4_AMD_HIP
+        if (amd_layers_armed) amd_hyper_copy(0, B);
+#endif
         // Initial grouped RMSNorm for Layer 0 attn HC
         k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr);
 
@@ -2796,6 +2991,7 @@ struct Qwen4IQEngine {
             bool use_hybrid_dec = (hybrid_offload && exact_path && B <= 8 && d_exp_hist == nullptr && use_hyb_gu && use_hyb_dn);
             bool use_fused_rg   = (exact_path && B <= 8 && d_exp_hist == nullptr && (use_stile_gu || use_stile_dn));
 #ifdef Q4_AMD_HIP
+            if (d_u_hist != nullptr && is_verify) use_fused_rg = false;  // the fused router leaves no d_topk_ids for --trace-u
             if (use_fused_rg) {  // no hybrid decode: WANT_HYBRID is false and its kernels are CUDA-only
 #else
             if (use_hybrid_dec) {
@@ -2820,6 +3016,9 @@ struct Qwen4IQEngine {
                 if (d_exp_hist != nullptr && !is_verify) {
                     launch_acc_exp_hist(l, B);
                 }
+#ifdef Q4_AMD_HIP
+                if (d_u_hist != nullptr && is_verify) launch_u_hist(l, B);
+#endif
             }
 
             // MoE Routed Experts (Unified Hot-VRAM / Wave 9 Hybrid CPU+DMA!)
@@ -3093,6 +3292,9 @@ struct Qwen4IQEngine {
             k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
                 d_hyper, d_block_out, nullptr, nullptr, nullptr, d_inj_w,
                 cvec_v, cvec_s, next_nw, d_normed, (l + 1 < NUM_LAYERS && need_dense_q8) ? d_q8_8192 : nullptr);
+#ifdef Q4_AMD_HIP
+            if (amd_layers_armed) amd_hyper_copy(l + 1, B);
+#endif
         }
 
         // Final Output HC Collapse (all B tokens on verify, or last 1 token on prefill/T=1!)
@@ -3107,6 +3309,9 @@ struct Qwen4IQEngine {
     void launch_output_hc_and_lmhead(const __nv_bfloat16* norm_src, int lm_B);
     void dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path);
     void launch_acc_exp_hist(int layer, int B);
+#ifdef Q4_AMD_HIP
+    void launch_u_hist(int layer, int B);
+#endif
     void enable_expert_profiler() {
         if (!d_exp_hist) {
             CUDA_CHECK(cudaMalloc(&d_exp_hist, NUM_LAYERS * NUM_EXPERTS * sizeof(uint32_t)));
@@ -3475,6 +3680,10 @@ struct Qwen4IQEngine {
         } else {
             reset_state();
         }
+#ifdef Q4_AMD_HIP
+        if (!amd_snap_ids.empty()) start_pos = amd_snap_apply(ids);
+        amd_hist.assign(ids.begin(), ids.begin() + start_pos);
+#endif
         if (ple_debug) {
             ple_pf = {};
             ple_dec = {};
@@ -3492,6 +3701,10 @@ struct Qwen4IQEngine {
         std::future<std::string> next_ple;
         for (int p = start_pos; p < N; p += pf_chunk) {
             int B = std::min(pf_chunk, N - p);
+#ifdef Q4_AMD_HIP
+            const double amd_t0 = now_sec();
+            amd_arm(amd_step);
+#endif
             PoolGuard _pg_tail(cpu_pool, hybrid_offload && B <= 8);
             bool is_last = (p + B == N);
             bool sparse  = (p + B > 2051);
@@ -3548,6 +3761,14 @@ struct Qwen4IQEngine {
                 dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
             }
             cur_pos = p + B;
+#ifdef Q4_AMD_HIP
+            amd_hist.insert(amd_hist.end(), ids.begin() + p, ids.begin() + p + B);
+            if (amd_debug || amd_trace) CUDA_CHECK(cudaStreamSynchronize(stream));
+            const double amd_ms = (now_sec() - amd_t0) * 1e3;
+            if (amd_debug) printf("[pf-chunk] n=%d ms=%.3f\n", B, amd_ms);
+            if (amd_trace) amd_record("prefill", p, ids.data() + p, B, false, B, B, amd_ms);
+            amd_after_step();
+#endif
             if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
                 prefix_cache.save_checkpoint(
                     cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
@@ -3601,6 +3822,11 @@ struct Qwen4IQEngine {
 #if defined(SIGUSR1)
             if (q4_cancel_pending()) break;  // client disconnected mid-stream: free the GPU now
 #endif
+#ifdef Q4_AMD_HIP
+            const int64_t amd_in = tok;
+            const double amd_t0 = now_sec();
+            amd_arm(amd_step);
+#endif
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
             ple_stage_batch(&tok, 1, nullptr);
@@ -3623,6 +3849,11 @@ struct Qwen4IQEngine {
                 maybe_adapt_vram_cache(48, 0.92f, false, false);
             }
             cur_pos += 1;
+#ifdef Q4_AMD_HIP
+            amd_hist.push_back(amd_in);
+            if (amd_trace) amd_record("nospec", cur_pos - 1, &amd_in, 1, true, 1, 1, (now_sec() - amd_t0) * 1e3);
+            amd_after_step();
+#endif
             out.push_back(tok);
             if (stream_tokens) { printf("T %lld\n", (long long)tok); fflush(stdout); }
             if (is_stop(tok)) break;
@@ -3809,6 +4040,11 @@ struct Qwen4IQEngine {
                 }
             }
 
+#ifdef Q4_AMD_HIP
+            const double amd_r0 = now_sec();
+            if (d_u_hist) CUDA_CHECK(cudaMemsetAsync(d_u_hist, 0, NUM_LAYERS * NUM_EXPERTS * sizeof(uint32_t), stream));
+            amd_arm(amd_step + (got_lookup ? 0 : 1));  // a drafted round writes its draft record first
+#endif
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
             bool sparse = (cur_pos + T > 2051);
             if (got_lookup) {
@@ -3994,6 +4230,33 @@ struct Qwen4IQEngine {
             } else {
                 pl_win = 8;
             }
+#ifdef Q4_AMD_HIP
+            const double amd_vms = (now_sec() - amd_r0) * 1e3;
+            if (amd_trace && !got_lookup) {
+                float tv[7 * 16], conf[7];  // conf: drafter top-1 probability within its top 16
+                CUDA_CHECK(cudaMemcpy(tv, d_df_top16_v, sizeof(tv), cudaMemcpyDeviceToHost));
+                for (int s = 0; s < 7; ++s) {
+                    float z = 0.0f;
+                    for (int k = 0; k < 16; ++k) z += std::exp(tv[s * 16 + k] - tv[s * 16]);
+                    conf[s] = 1.0f / z;
+                }
+                amd_record("draft", cur_pos, &anchor, 1, false, 0, 0, 0.0, [&] {
+                    amd_trace->ids("out_ids", draft_blk + 1, 7);
+                    amd_trace->floats("conf", conf, 7);
+                });
+            }
+            if (amd_trace) amd_record("verify", cur_pos, draft_blk, T, true, T, n_acc, amd_vms, [&] {
+                if (!d_u_hist) return;
+                std::vector<uint32_t> hh((size_t)NUM_LAYERS * NUM_EXPERTS);
+                CUDA_CHECK(cudaMemcpy(hh.data(), d_u_hist, hh.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                int u[NUM_LAYERS];
+                for (int l = 0; l < NUM_LAYERS; ++l)
+                    u[l] = (int)std::count_if(hh.begin() + l * NUM_EXPERTS, hh.begin() + (l + 1) * NUM_EXPERTS, [](uint32_t c) { return c != 0; });
+                amd_trace->ints("u", u, NUM_LAYERS);
+                amd_trace->str("u_path", "non_fused");
+            });
+            const double amd_c0 = now_sec();
+#endif
             if (is_tree_step) {
                 CUDA_CHECK(cudaMemcpyAsync(d_commit_path, h_cpath, 8 * sizeof(int8_t), cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaGraphLaunch(graph_commit_tree[n_acc - 1], stream));
@@ -4002,6 +4265,18 @@ struct Qwen4IQEngine {
             } else {
                 commit_verify_state_body(n_acc, d_pos, 0, false);
             }
+#ifdef Q4_AMD_HIP
+            {
+                int64_t cin[128];
+                for (int i = 0; i < n_acc; ++i) cin[i] = draft_blk[is_tree_step ? h_cpath[i] : i];
+                amd_hist.insert(amd_hist.end(), cin, cin + n_acc);
+                if (amd_trace) {
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    amd_record("commit", cur_pos, cin, n_acc, false, n_acc, n_acc, (now_sec() - amd_c0) * 1e3,
+                               [&] { amd_trace->ids("out_ids", emitted, n_acc); });
+                }
+            }
+#endif
             if (ple_direct_mode) {
                 // Host mirror of k_ple_prev_commit_iq (indexes verify-input tokens, linear or tree path)
                 if (n_acc >= 2) {
@@ -4016,6 +4291,9 @@ struct Qwen4IQEngine {
             }
             cur_pos += n_acc;
             if (has_dflash) df_ctx_len = cur_pos;
+#ifdef Q4_AMD_HIP
+            amd_after_step();
+#endif
             steps++;
             total_acc += n_acc;
             if (hybrid_offload && ((steps <= 12 && (steps & 1) == 0) || (steps > 12 && (steps % 4 == 0)))) {
@@ -4069,6 +4347,13 @@ void Qwen4IQEngine::launch_acc_exp_hist(int layer, int B) {
     int n = B * TOP_K;
     k_acc_exp_hist<<<(n + 255) / 256, 256, 0, stream>>>(d_topk_ids, n, d_exp_hist + (size_t)layer * NUM_EXPERTS);
 }
+#ifdef Q4_AMD_HIP
+
+void Qwen4IQEngine::launch_u_hist(int layer, int B) {
+    int n = B * TOP_K;
+    k_acc_exp_hist<<<(n + 255) / 256, 256, 0, stream>>>(d_topk_ids, n, d_u_hist + (size_t)layer * NUM_EXPERTS);
+}
+#endif
 
 // Tiny exact stride-256 SiLU(x/4) helper for final output_hc collapse!
 __global__ void __launch_bounds__(256) k_out_hc_silu_256(
@@ -4136,6 +4421,21 @@ void Qwen4IQEngine::launch_output_hc_and_lmhead(const __nv_bfloat16* norm_src, i
         }
     }
     k_lm_head_argmax_stage2_iq<<<lm_B, 256, 0, stream>>>(d_lm_part_v, d_lm_part_i, d_out_ids, lm_parts);
+#ifdef Q4_AMD_HIP
+    if (amd_trace) {  // --trace top-64 rows; stage 2 gets no argmax output, so d_out_ids keeps the greedy ids
+        using namespace q4_sample;
+        for (int b0 = 0; b0 < lm_B; b0 += 16) {
+            int cb = std::min(16, lm_B - b0);
+            matmul_iq(w_lm_head, d_mixed + (size_t)b0 * HIDDEN_SIZE, d_q8_2048 + (size_t)b0 * 64,
+                      d_sample_logits, cb, true, false, true);
+            size_t part_off = (size_t)b0 * SAMPLE_TOPK_PARTS * SAMPLE_TOPK;
+            k_logits_topk64_stage1<<<dim3(SAMPLE_TOPK_PARTS, cb), 256, 0, stream>>>(
+                d_sample_logits, d_topk_part_v + part_off, d_topk_part_i + part_off
+            );
+        }
+        k_logits_topk64_stage2<<<lm_B, 256, 0, stream>>>(d_topk_part_v, d_topk_part_i, d_topk_v, d_topk_i, nullptr);
+    }
+#endif
 }
 
 __global__ void __launch_bounds__(256) k_f32_to_f16_vec_iq(
@@ -4243,6 +4543,13 @@ int main(int argc, char** argv) {
     bool debug = false;
     bool allow_sampling = false;
     q4_sample::SampleConfig sample_cfg;
+#ifdef Q4_AMD_HIP
+    ple_io = q4amd::ple_io_default();
+    vram_res = q4amd::VRAM_RESERVE_MIB;
+    std::string trace_dir, snap_save, snap_load;
+    int snap_at = -1, layers_step = -1;
+    bool trace_u = false;
+#endif
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -4306,8 +4613,13 @@ int main(int argc, char** argv) {
             const auto end = value.data() + value.size();
             long long n = 0;
             const auto parsed = std::from_chars(value.data(), end, n);
+#ifdef Q4_AMD_HIP
+            if (parsed.ec != std::errc{} || parsed.ptr != end || !q4amd::pf_chunk_valid(n)) {
+                fprintf(stderr, "ERROR: --pf-chunk expects 256, 512, 1024, 2048, 4096 or 8192\n");
+#else
             if (parsed.ec != std::errc{} || parsed.ptr != end || (n != 4096 && n != 8192)) {
                 fprintf(stderr, "ERROR: --pf-chunk expects 4096 or 8192\n");
+#endif
                 return 1;
             }
             pf_chunk_cli = (int)n;
@@ -4338,7 +4650,60 @@ int main(int argc, char** argv) {
             else if (km == "int4") kv_mode = 2;
             else                   kv_mode = -1;
         }
+#ifdef Q4_AMD_HIP
+        else if (a == "--trace")     trace_dir = next();
+        else if (a == "--trace-u")   trace_u   = true;
+        else if (a == "--snap-save") snap_save = next();
+        else if (a == "--snap-load") snap_load = next();
+        else if (a == "--snap-at" || a == "--trace-layers-step") {
+            const std::string value = next();
+            const auto end = value.data() + value.size();
+            long long n = -1;
+            const auto parsed = std::from_chars(value.data(), end, n);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || n < 0 || n > 0x7fffffff) {
+                fprintf(stderr, "ERROR: %s expects a non-negative integer\n", a.c_str());
+                return 1;
+            }
+            (a == "--snap-at" ? snap_at : layers_step) = (int)n;
+        }
+#endif
     }
+#ifdef Q4_AMD_HIP
+
+    // Every AMD argument check runs here, before any HIP call.
+    if (!q4amd::ple_io_allowed(ple_io)) {
+        fprintf(stderr, "ERROR: --ple-io %s is not available in this build\n", ple_io.c_str());
+        return 1;
+    }
+    if (kv_mode < 0) kv_mode = q4amd::kv_mode_default(max_seq);
+    if ((trace_u || layers_step >= 0) && trace_dir.empty()) {
+        fprintf(stderr, "ERROR: --trace-u and --trace-layers-step need --trace\n");
+        return 1;
+    }
+    if (snap_save.empty() != (snap_at < 0)) {
+        fprintf(stderr, "ERROR: --snap-save and --snap-at go together\n");
+        return 1;
+    }
+    q4amd::TraceWriter trace;
+    std::string amd_err;
+    if (!trace_dir.empty() && !trace.open(trace_dir, amd_err)) {
+        fprintf(stderr, "ERROR: %s\n", amd_err.c_str());
+        return 1;
+    }
+    if (!snap_load.empty()) {
+        q4amd::SnapHeader hdr;
+        std::vector<q4amd::SnapEntry> ents;
+        if (!q4amd::snapshot_read(snap_load, hdr, ents, amd_err)) {
+            fprintf(stderr, "ERROR: %s\n", amd_err.c_str());
+            return 1;
+        }
+        if (hdr.kv_mode != (uint32_t)kv_mode || hdr.max_seq != (uint64_t)max_seq) {
+            fprintf(stderr, "ERROR: snapshot has kv_mode %u, max_seq %llu; this run has kv_mode %d, max_seq %d\n",
+                    hdr.kv_mode, (unsigned long long)hdr.max_seq, kv_mode, max_seq);
+            return 1;
+        }
+    }
+#endif
 
     const bool direct = ple_io == "direct";
     const size_t ple_cache_rows = ple_cache_rows_cli.value_or(direct ? PLE_DIRECT_CACHE_DEFAULT : 0);
@@ -4372,10 +4737,22 @@ int main(int argc, char** argv) {
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
+#ifdef Q4_AMD_HIP
+    eng.amd_trace = trace_dir.empty() ? nullptr : &trace;
+    eng.amd_trace_dir = trace_dir;
+    eng.amd_trace_u = trace_u;
+    eng.amd_layers_step = layers_step;
+    eng.amd_snap_save = snap_save;
+    eng.amd_snap_at = snap_at;
+    eng.amd_debug = debug;
+#endif
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io, ple_cache_rows, ple_prefetch);
     if (ple_row_check_flag) {
         return eng.ple_row_check_gpu() ? 0 : 1;
     }
+#ifdef Q4_AMD_HIP
+    if (!snap_load.empty()) eng.amd_snap_load(snap_load);
+#endif
     eng.ple_debug = debug && direct;
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();
@@ -4616,6 +4993,9 @@ int main(int argc, char** argv) {
         prompts.push_back(parse_i64_csv(ids_str));
     }
 
+#ifdef Q4_AMD_HIP
+    for (auto& p : prompts) p.insert(p.begin(), eng.amd_snap_ids.begin(), eng.amd_snap_ids.end());  // continue the snapshot
+#endif
     for (size_t pi = 0; pi < prompts.size(); ++pi) {
         const auto& pr = prompts[pi];
         printf("=== PROMPT_IDX %zu (%zu tokens) ===\n", pi, pr.size());
