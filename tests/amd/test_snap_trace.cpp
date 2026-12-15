@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
         bad = raw; bad[8] = 2;
         CHECK(!put("ver.q4snap", bad) && err.find("version") != std::string::npos, "unsupported version");
         CHECK(!put("trunc.q4snap", raw.substr(0, 64 + 48 * 2)) && err.find("truncated") != std::string::npos, "truncated section table");
-        bad = raw; bad[32] = (char)200;
+        bad = raw; for (int i = 32; i < 36; ++i) bad[i] = (char)0xFF;
         CHECK(!put("count.q4snap", bad) && err.find("truncated") != std::string::npos, "section count past table");
         CHECK(!put("eof.q4snap", raw.substr(0, raw.size() - 100)) && err.find("past end") != std::string::npos, "section past EOF");
         std::vector<SnapSection> longname = {{std::string(24, 'x'), secs[0].data, secs[0].nbytes}};
