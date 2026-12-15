@@ -5,8 +5,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 
+from tools.amd import gguf_inspect as G
 from tools.amd import offline as O
 from tools.amd import tree_oracle as T
 
@@ -62,6 +64,10 @@ class Anchor(unittest.TestCase):
         res = O.anchor_hits([anchor_round(2, ROW0, ROW1, 11)])
         self.assertEqual(res["hit_rate"], {"1": 0.0, "2": 1.0, "4": 1.0})
 
+    def test_anchor_uses_temp_and_decay(self):
+        r = anchor_round(1, [(10, 0.4), (11, -3.0), (13, -0.3)], [(12, 0.0), (99, 0.0)], 10)
+        self.assertEqual(O.anchor_hits([r])["hit_rate"], {"1": 0.0, "2": 1.0, "4": 1.0})
+
     def test_anchor_no_data_under_500_rounds(self):
         recs = [anchor_round(1, ROW0, ROW1, 10)] * 499
         self.assertEqual(O.anchor_hits(recs)["verdict"], "no_data")
@@ -115,6 +121,26 @@ class Shortlist(unittest.TestCase):
         self.assertEqual((a["accepted_tokens"], a["coverage"]), (3, 2 / 3))
         self.assertEqual(b["coverage"], 1.0)
 
+    def test_shortlist_lost_share_counts_tokens_after_a_miss(self):
+        top = row64([20, 30])
+        recs = [lin(0, i + 1, [20, 1000 + i, 30], 40) for i in range(700)]
+        steps = [prefill(0, 0, [1], [7], top)] + [verify(i + 1, 4, top) for i in range(700)]
+        res = O.shortlist_coverage(recs, steps, n_static=0)
+        self.assertEqual(res["accepted_tokens"], 2100)
+        self.assertAlmostEqual(res["lost_share"], 2 / 3)
+        self.assertEqual(res["verdict"], "drop")
+        recs = [lin(0, i + 1, [20, 30], 40) for i in range(700)]
+        res = O.shortlist_coverage(recs, steps, n_static=0)
+        self.assertEqual((res["lost_share"], res["verdict"]), (0.0, "keep"))
+
+    def test_shortlist_short_top64_rows_is_no_data(self):
+        top = row64([20])
+        recs = [lin(0, i + 1, [20], 40) for i in range(600)]
+        steps = [prefill(0, 0, [1], [7], top)] + [verify(i + 1, 2, top) for i in range(600)]
+        self.assertEqual(O.shortlist_coverage(recs, steps)["verdict"], "keep")
+        steps[5]["top64_ids"] = [top]
+        self.assertEqual(O.shortlist_coverage(recs, steps)["verdict"], "no_data")
+
     def test_shortlist_without_top64_is_no_data(self):
         recs = [lin(0, 1, [20], 40)] * 600
         steps = [prefill(0, 0, [1], [7]), verify(1, 2)]
@@ -145,6 +171,42 @@ class Union(unittest.TestCase):
         self.assertEqual(O.build_union(ids, sc, 1, pred, 0.0, base, n_nodes=2)[0], [1, 100])
         self.assertEqual(O.build_union(ids, sc, 1, pred, 1.0, base, n_nodes=2)[0], [1, 101])
 
+    def test_union_added_is_a_per_layer_mean(self):
+        ids = list(range(100, 212))
+        lg = [-10.0] * 112
+        lg[0], lg[1] = 1.0, 0.9
+        sc = lambda pt, d: list(lg[d * 16:d * 16 + 16])
+        pred = lambda t: frozenset({0, 256}) if t == 100 else frozenset({5}) if t == 101 else frozenset({7})
+        self.assertEqual(O.build_union(ids, sc, 1, pred, 1.0, frozenset({5, 7}), n_nodes=2)[0], [1, 100])
+        self.assertEqual(O.build_union(ids, sc, 1, pred, 100.0, frozenset({5, 7}), n_nodes=2)[0], [1, 101])
+
+    def test_union_unseen_token_gets_the_mean_price(self):
+        ids = list(range(100, 212))
+        lg = [-10.0] * 112
+        lg[0], lg[1] = 1.0, 0.9
+        sc = lambda pt, d: list(lg[d * 16:d * 16 + 16])
+        pred = lambda t: frozenset(range(40)) if t == 101 else frozenset()
+        free = O.build_union(ids, sc, 1, pred, 1.0, frozenset(), n_nodes=2)
+        priced = O.build_union(ids, sc, 1, pred, 1.0, frozenset(), n_nodes=2, mean_added=3.0)
+        self.assertEqual((free[0], priced[0]), ([1, 100], [1, 101]))
+
+    def test_union_low_table_recall_is_a_drop(self):
+        def log(fit_same):
+            recs, ids, lg = [], *cands([(50 + k, 0.0) for k in range(4)] + [(60, -0.5)])
+            ex = lambda base: [base + j for _ in range(40) for j in range(8)]
+            b1, b50 = (0, 8) if fit_same else (100, 120)
+            for k, (t, b) in enumerate(((50, b50), (60, 0))):
+                recs.append(rec(1, k, "linear", [1, t], [-1, 0], [t, 5], [t, 5], ids, lg, ex(b1) + ex(b)))
+            for s in range(600):
+                recs.append(rec(0, s, "linear", [1, 50], [-1, 0], [60, 5], [60], ids, lg, ex(0) + ex(8)))
+            return O.union_sim(recs, [([1], [0])])
+        low, high = log(False), log(True)
+        self.assertGreaterEqual(low["gain_pct"], 3)
+        self.assertLess(low["table_recall"], 0.5)
+        self.assertEqual(low["verdict"], "drop")
+        self.assertGreaterEqual(high["gain_pct"], 3)
+        self.assertEqual((high["table_recall"], high["verdict"]), (1.0, "keep"))
+
     def test_union_without_ex_is_no_data(self):
         recs = [lin(0, 1, [20], 40)] * 3
         res = O.union_sim(recs, [([1], [0])])
@@ -163,23 +225,28 @@ class Union(unittest.TestCase):
         self.assertGreater(res["u_logged"], 0)
 
 
-def make_dump(d, groups, queries, pos, keys=None, name="idx_q0_p%d", seed=1, tamper=False):
+def make_dump(d, groups, queries, keys=None, qsa=0, seed=1, tamper=False, inflate=1.0, rowfn=None):
     rng = random.Random(seed)
+    pos = 4 * groups - queries
     keys = keys or [[rng.randrange(-127, 128) for _ in range(128)] for _ in range(groups)]
     ksc = [rng.uniform(0.5, 1.5) / 127 for _ in range(groups)]
     q = [[[rng.randrange(-127, 128) for _ in range(128)] for _ in range(4)] for _ in range(queries)]
     qsc = [[rng.uniform(0.5, 1.5) / 127 for _ in range(4)] for _ in range(queries)]
     f32 = O._f32
-    scores = []
+    scores, sel = [], []
     for qi in range(queries):
-        for g in range(groups):
-            h = [max(0.0, f32(f32(sum(a * b for a, b in zip(q[qi][i], keys[g]))) * qsc[qi][i] * ksc[g]))
-                 for i in range(4)]
-            scores.append(f32(f32(h[0] + h[1]) + f32(h[2] + h[3])))
-    sel = []
-    for qi in range(queries):
-        s = O.bin_select(scores[qi * groups:(qi + 1) * groups])[1]
+        v = (pos + qi + 1) // 4
+        if rowfn:
+            row = [f32(x) for x in rowfn(v)]
+        else:
+            row = []
+            for g in range(v):
+                h = [max(0.0, f32(f32(sum(a * b for a, b in zip(q[qi][i], keys[g]))) * qsc[qi][i] * ksc[g]))
+                     for i in range(4)]
+                row.append(f32(f32(f32(h[0] + h[1]) + f32(h[2] + h[3])) * inflate))
+        s = O.bin_select(row)[1]
         sel += (s + [-1] * 512)[:512]
+        scores += row + [f32(-1e30)] * (groups - v)
     if tamper:
         sel[0] = (sel[0] + 1) % groups
     parts = [struct.pack(f"<{groups * 128}b", *[x for k in keys for x in k]), struct.pack(f"<{groups}f", *ksc),
@@ -190,7 +257,7 @@ def make_dump(d, groups, queries, pos, keys=None, name="idx_q0_p%d", seed=1, tam
     for n, p in zip(O.SECTIONS, parts):
         sec[n] = {"offset": off, "length": len(p)}
         off += len(p)
-    base = os.path.join(d, name % pos)
+    base = os.path.join(d, f"idx_q{qsa}_p{pos}")
     with open(base + ".bin", "wb") as f:
         f.write(b"".join(parts))
     with open(base + ".json", "w") as f:
@@ -198,40 +265,128 @@ def make_dump(d, groups, queries, pos, keys=None, name="idx_q0_p%d", seed=1, tam
     return scores
 
 
+def top512(scores):
+    return sorted(scores, reverse=True)[511]
+
+
 class Pq(unittest.TestCase):
     def test_pq_bound_never_below_score(self):
         with tempfile.TemporaryDirectory() as d:
-            make_dump(d, 700, 2, 262144)
-            res = O.pq_fraction(d, sample=300)
-        self.assertGreaterEqual(res["min_slack"], -1e-4)
-        self.assertEqual(res["target_pos"], 262144)
+            make_dump(d, 700, 2)
+            res = O.pq_fraction(d, sample=300, min_pos=0)
+        self.assertGreaterEqual(res["min_slack"], 0.0)
+        self.assertEqual(res["dumps"][0]["pos"], 2798)
 
     def test_pq_threshold_follows_bin_rule(self):
         tb, sel, _ = O.bin_select([1.0] * 600)
         self.assertEqual((tb, sel), (255, list(range(512))))
         with tempfile.TemporaryDirectory() as d:
-            make_dump(d, 700, 1, 262144, tamper=True)
+            make_dump(d, 700, 1, tamper=True)
             with self.assertRaises(ValueError):
-                O.pq_fraction(d, sample=10)
+                O.pq_fraction(d, sample=10, min_pos=0)
 
     def test_pq_fraction_on_clustered_keys_is_small(self):
         rng = random.Random(5)
         centers = [[rng.randrange(-127, 128) for _ in range(128)] for _ in range(40)]
         keys = [centers[g % 40] for g in range(8000)]
         with tempfile.TemporaryDirectory() as d:
-            make_dump(d, 8000, 1, 262144, keys=keys)
-            res = O.pq_fraction(d, sample=800)
+            make_dump(d, 8000, 1, keys=keys)
+            res = O.pq_fraction(d, sample=800, min_pos=0)
         self.assertLessEqual(res["fraction"], 0.10)
         self.assertEqual(res["verdict"], "keep")
 
     def test_pq_truncated_bin_is_an_error(self):
         with tempfile.TemporaryDirectory() as d:
-            make_dump(d, 700, 1, 262144)
-            p = os.path.join(d, "idx_q0_p262144.bin")
+            make_dump(d, 700, 1)
+            p = os.path.join(d, "idx_q0_p2799.bin")
             with open(p, "r+b") as f:
                 f.truncate(100)
             with self.assertRaises(ValueError):
-                O.pq_fraction(d)
+                O.pq_fraction(d, min_pos=0)
+
+    def test_pq_threshold_is_exact_top512(self):
+        with tempfile.TemporaryDirectory() as d:
+            sc = make_dump(d, 600, 1)
+            res = O.pq_fraction(d, sample=600, min_pos=0)
+        q = res["dumps"][0]["queries"][0]
+        self.assertEqual(q["t512"], top512(sc))
+        self.assertGreaterEqual(q["fraction"], 512 / 600)
+
+    def test_pq_skips_queries_with_512_or_fewer_groups(self):
+        with tempfile.TemporaryDirectory() as d:
+            make_dump(d, 512, 2)
+            res = O.pq_fraction(d, sample=50, min_pos=0)
+        self.assertEqual(res["dumps"][0]["queries"], [])
+        self.assertEqual(res["verdict"], "no_data")
+
+    def test_pq_bound_rounds_outward_without_slack(self):
+        with tempfile.TemporaryDirectory() as d:
+            make_dump(d, 600, 1, inflate=1000.0)
+            with self.assertRaisesRegex(ValueError, "below score"):
+                O.pq_fraction(d, sample=100, min_pos=0)
+
+    def test_pq_reads_one_query_row_at_a_time(self):
+        g, q = 262144, 64
+        pos = 4 * g - q
+        want = {"keys": g * 128, "key_scales": 4 * g, "queries": q * 512, "query_scales": 16 * q,
+                "scores": 4 * q * g, "selected": 4 * q * 512}
+        off, sec = 0, {}
+        for n in O.SECTIONS:
+            sec[n] = {"offset": off, "length": want[n]}
+            off += want[n]
+        self.assertEqual(want["scores"], 64 << 20)
+        with tempfile.TemporaryDirectory() as d:
+            base = os.path.join(d, f"idx_q0_p{pos}")
+            with open(base + ".bin", "wb") as f:
+                f.truncate(off)
+                f.seek(sec["selected"]["offset"])
+                f.write(struct.pack("<512i", *range(512)) * q)
+            with open(base + ".json", "w") as f:
+                json.dump({"groups": g, "queries": q, "pos": pos, "sections": sec}, f)
+            tracemalloc.start()
+            res = O.pq_fraction(d, sample=8, max_queries=2)
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+        self.assertEqual(len(res["dumps"][0]["queries"]), 2)
+        self.assertLess(peak, 40 << 20)
+
+
+def rows_of(fn):
+    return lambda v: [fn(i) for i in range(v)]
+
+
+class Overlap(unittest.TestCase):
+    def test_rule_overlap_equal_scores(self):
+        with tempfile.TemporaryDirectory() as d:
+            make_dump(d, 600, 1, rowfn=lambda v: [1.0] * v)
+            res = O.rule_overlap(d, min_pos=0)
+        self.assertEqual((res["median"], res["p10"], res["verdict"]), (1.0, 1.0, "keep"))
+
+    def test_rule_overlap_threshold_bin_by_index(self):
+        with tempfile.TemporaryDirectory() as d:
+            make_dump(d, 600, 1, rowfn=rows_of(lambda i: 100 + i * 0.001))
+            res = O.rule_overlap(d, min_pos=0)
+        self.assertLess(res["median"], 0.90)
+        self.assertGreater(res["thresh_bin_share"], 0.0)
+        self.assertEqual(res["verdict"], "drop")
+
+    def test_kv_union_identical_queries_is_one_eighth(self):
+        with tempfile.TemporaryDirectory() as d:
+            make_dump(d, 600, 8, rowfn=lambda v: [1.0] * v)
+            res = O.kv_union(d, min_pos=0)
+        self.assertEqual((res["windows"], res["union_share"], res["verdict"]), (1, 0.125, "keep"))
+
+
+def write_tensors(path, tensors):
+    hdr, off = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 0), 0
+    for name, typ, dims in tensors:
+        nm = name.encode()
+        hdr += struct.pack("<Q", len(nm)) + nm + struct.pack("<I", len(dims)) + struct.pack(f"<{len(dims)}Q", *dims)
+        hdr += struct.pack("<IQ", typ, off)
+        off += -(-G._nbytes(typ, dims) // 32) * 32
+    pad = -len(hdr) % 32
+    with open(path, "wb") as f:
+        f.write(hdr + b"\0" * pad + b"\0" * off)
 
 
 def write_gguf(path, blocks, name="blk.0.ffn_gate_exps.weight", typ=18):
@@ -276,6 +431,24 @@ class Entropy(unittest.TestCase):
         self.assertEqual((res["sign_bits"], res["scale_bits"]), (2.0, 0.0))
         res = self.run_on(block([0] * 64, struct.pack("<8I", *[i << 28 for i in range(8)])))
         self.assertEqual((res["sign_bits"], res["scale_bits"]), (0.0, 3.0))
+
+    def test_tensor_classes_by_name(self):
+        ts = [("token_embd.weight", 8, [32, 4]), ("output.weight", 8, [32, 2]),
+              ("per_layer_token_embd.weight", 20, [32, 2]), ("blk.0.ffn_router.weight", 0, [4, 2]),
+              ("blk.0.ffn_gate_exps.weight", 18, [256, 1]), ("blk.1.ffn_up_exps.weight", 18, [256, 2]),
+              ("blk.0.attn_q.weight", 8, [32, 1]), ("output_norm.weight", 0, [4])]
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "m.gguf")
+            write_tensors(p, ts)
+            res = O.tensor_classes(p)
+        c = res["classes"]
+        self.assertEqual(c["token_embd"], {"Q8_0": {"tensors": 1, "bytes": 136}})
+        self.assertEqual(c["output"], {"Q8_0": {"tensors": 1, "bytes": 68}})
+        self.assertEqual(c["per_layer_token_embd"], {"IQ4_NL": {"tensors": 1, "bytes": 36}})
+        self.assertEqual(c["router"], {"F32": {"tensors": 1, "bytes": 32}})
+        self.assertEqual(c["experts"], {"IQ3_XXS": {"tensors": 2, "bytes": 98 * 3}})
+        self.assertEqual(c["dense"], {"Q8_0": {"tensors": 1, "bytes": 34}, "F32": {"tensors": 1, "bytes": 16}})
+        self.assertEqual(res["total_bytes"], 136 + 68 + 36 + 32 + 294 + 34 + 16)
 
     def test_cli_exits_zero_on_drop(self):
         blocks = random.Random(1).randbytes(98 * 4096)
