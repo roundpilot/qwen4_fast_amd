@@ -63,8 +63,12 @@ public:
     void hash(const char* name, uint64_t h) {
         char b[24];
         std::snprintf(b, sizeof b, "%016llx", (unsigned long long)h);
+        hash_text(name, b);
+    }
+    // A "hash" entry that is plain text needing no JSON escaping, such as a reason the hash was skipped.
+    void hash_text(const char* name, const char* text) {
         if (!hashes_.empty()) hashes_ += ", ";
-        hashes_ += std::string("\"") + name + "\": \"" + b + "\"";
+        hashes_ += std::string("\"") + name + "\": \"" + text + "\"";
     }
     void ints(const char* key, const int* v, int n) {
         key_(key); line_ += '[';

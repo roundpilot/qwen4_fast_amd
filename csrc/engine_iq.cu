@@ -864,7 +864,7 @@ struct Qwen4IQEngine {
                 h = amd_d2h(amd_parts("idx_keys", pos, pos + hash_rows));
                 tw.hash("idx_keys_rows", q4amd::fnv1a64(h.data(), h.size()));
             } else {
-                tw.str("idx_keys_rows", "skipped on tree verify");  // the step wrote its group keys to d_idx_spec_k_*
+                tw.hash_text("idx_keys_rows", "skipped on tree verify");  // the step wrote its group keys to d_idx_spec_k_*
             }
         }
         tw.end(accepted, ms);
