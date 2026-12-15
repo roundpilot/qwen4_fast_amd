@@ -144,6 +144,15 @@ class Tokenize(Base):
         self.assertEqual(stops, [7])
 
 
+RC_SELFTEST = """\
+if "--list" in argv:
+    print("r0 r1 r1b r1m r2 r3a r3b r4 r5 r5n r11 r11c r12")
+    sys.exit(0)
+print(json.dumps({"check": "R0", "pass": True, "metrics": {}, "note": ""}))
+sys.exit(RC)
+"""
+
+
 class Risk(Base):
     SELFTEST = """\
     checks = arg("--check").split(",")
@@ -184,6 +193,13 @@ class Risk(Base):
         self.assertNotIn("r0", s["results"]["checks"])
         self.assertEqual(s["failed_step"], "r0")
         self.assertEqual([x["name"] for x in s["steps"]], ["selftest"])
+
+    def test_risk_unexpected_selftest_exit_code_fails_step(self):
+        for code in (2, 3, 139):
+            st = self.double("selftest_rc", RC_SELFTEST, RC=code)
+            rc, s, _ = self.run_cmd("risk", "--quick", selftest_exe=st)
+            self.assertEqual((rc, s["failed_step"]), (1, "selftest"))
+            self.assertIn(f"rc {code}", s["error"])
 
     def test_risk_fails_when_r0_does_not_pass(self):
         rc, s, _ = self.run_cmd("risk", "--quick", selftest_exe=self.selftest(r0_pass=False))
@@ -927,6 +943,13 @@ class Experiments(P1BBase):
         rc, s, _ = self.experiments(metrics={**MET, "r5n": {}})
         self.assertEqual((rc, s["failed_step"], s["results"]["verdicts"]["n4"]), (1, "selftest", "no_data"))
         self.assertIn("meets_1p6x", s["results"]["errors"]["r5n"])
+
+    def test_experiments_unexpected_selftest_exit_code_fails_step(self):
+        for code in (2, 3):
+            st = self.double("selftest_rc", RC_SELFTEST, RC=code)
+            rc, s, _ = self.run_cmd("experiments", engine_exe=self.p1b_engine(), selftest_exe=st)
+            self.assertEqual((rc, s["failed_step"]), (1, "selftest"))
+            self.assertIn(f"rc {code}", s["error"])
 
     def test_experiments_continues_after_one_crash(self):
         rc, s, _ = self.experiments(crash="--trace-router")

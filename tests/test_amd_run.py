@@ -55,6 +55,28 @@ class ServeArgv(unittest.TestCase):
             self.assertEqual(cmd[0], exe)
 
 
+class ServeArgvNt(unittest.TestCase):
+    CFG = {"engine_exe": "C:\\My Dir\\q4 amd.exe", "trunk_gguf": "C:\\m's\\t.gguf", "ple_gguf": "p.gguf",
+           "dflash": "d f.gguf", "tokenizer_dir": ".", "qwen4_url": "http://127.0.0.1:18080"}
+
+    def test_nt_quoting_round_trips_through_serve_nt_parser(self):
+        import shlex
+        with mock.patch.object(R.os, "name", "nt"):
+            argv = R._serve_argv(self.CFG, "trunk_gguf", 65536)(False)
+            want = R._engine(self.CFG, "trunk_gguf") + ["--max-seq", "65536", "--kv", "int4", "--serve-stdin"]
+        line = argv[argv.index("--engine-cmd") + 1]
+        self.assertTrue(line.startswith('"'))
+        parts = shlex.split(line, posix=False)
+        got = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a for a in parts]
+        self.assertEqual(got, want)
+
+    def test_nt_double_quote_argument_rejected(self):
+        cfg = {**self.CFG, "engine_exe": 'C:\\a"b.exe'}
+        with mock.patch.object(R.os, "name", "nt"):
+            with self.assertRaises(ValueError):
+                R._serve_argv(cfg, "trunk_gguf", 65536)
+
+
 class T(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()

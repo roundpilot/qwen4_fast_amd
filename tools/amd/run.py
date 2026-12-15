@@ -36,6 +36,10 @@ STRATA_RANGE = {"decode": (171, 224), "prefill": (2000, 2430)}
 StepResult = namedtuple("StepResult", "rc log_path seconds")
 
 
+# selftest_amd exits 0 all pass, 1 some check failed; 2 is bad arguments or an unknown check
+SELFTEST_RC = (0, 1)
+
+
 class StepFailed(Exception):
     pass
 
@@ -162,7 +166,7 @@ class Run:
                 with open(self.run_log, "a", encoding="utf-8") as f:
                     f.write(line)
 
-    def step(self, step_name, argv, timeout_s, env=None, required=False):
+    def step(self, step_name, argv, timeout_s, env=None, required=False, ok_rc=None):
         self.current = step_name
         log_path = os.path.join(self.dir, f"{step_name}.log")
         t0 = time.time()
@@ -187,7 +191,7 @@ class Run:
         self.steps.append({"name": step_name, "rc": res.rc, "seconds": res.seconds, "log": os.path.basename(log_path),
                            "timed_out": timed_out})
         self.current = None
-        if timed_out or (required and res.rc != 0):
+        if timed_out or (res.rc not in ok_rc if ok_rc else required and res.rc != 0):
             err = f"timeout after {timeout_s}s" if timed_out else f"rc {res.rc}"
             self._fail(step_name, err)
             raise StepFailed(step_name, err)
@@ -316,11 +320,12 @@ def _risk_finish(run, checks, failed):
 
 def cmd_risk(run, cfg, args):
     exe, minutes = _launch(cfg["selftest_exe"]), 2 if args.quick else 30
-    logs = [run.step("selftest", exe + ["--check", "r0,r1,r2,r3a,r3b,r4,r5,r11"], STEP_S)]
+    logs = [run.step("selftest", exe + ["--check", "r0,r1,r2,r3a,r3b,r4,r5,r11"], STEP_S, ok_rc=SELFTEST_RC)]
     checks = _checks(logs)
     if checks.get("r0", {}).get("pass") is not True:
         return _risk_finish(run, checks, "r0")
-    logs.append(run.step("selftest_r1b", exe + ["--check", "r1b", "--minutes", str(minutes)], minutes * 60 + 900))
+    logs.append(run.step("selftest_r1b", exe + ["--check", "r1b", "--minutes", str(minutes)], minutes * 60 + 900,
+                        ok_rc=SELFTEST_RC))
     checks = _checks(logs)
     bad = [k for k in ("r1b", "r3a", "r5", "r11") if checks.get(k, {}).get("pass") is not True]
     _risk_finish(run, checks, bad[0] if bad else None)
@@ -600,7 +605,7 @@ def _n5_compare(d):
 def cmd_experiments(run, cfg, args):
     _caps(run, cfg, ["trace-router", "pf-elide-last", "pf-head"], ["r5n", "r11c", "r12", "r1m"])
     exe, minutes, bench = _launch(cfg["selftest_exe"]), 2 if args.quick else 30, _suite()
-    logs = [run.step("selftest", exe + ["--check", "r0,r5n,r11c,r12"], STEP_S)]
+    logs = [run.step("selftest", exe + ["--check", "r0,r5n,r11c,r12"], STEP_S, ok_rc=SELFTEST_RC)]
     checks = _checks(logs)
     if checks.get("r0", {}).get("pass") is not True:
         return run.finish({"checks": checks}, failed="r0")
@@ -647,7 +652,7 @@ def cmd_experiments(run, cfg, args):
 
     res = {"n5": attempt("n5", n5), "router": attempt("router", router)}
     attempt("r1m", lambda: logs.append(run.step("selftest_r1m", exe + ["--check", "r1m", "--minutes", str(minutes)],
-                                                minutes * 60 + 900)))
+                                                minutes * 60 + 900, ok_rc=SELFTEST_RC)))
     checks, verdicts = _checks(logs), {}
     for v, c, metric in _TARGETS:
         verdicts[v], err = _target(checks.get(c), metric)

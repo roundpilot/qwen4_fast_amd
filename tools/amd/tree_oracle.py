@@ -31,6 +31,8 @@ def _check(r):
                 raise ValueError(f"missing key {k}")
             if len(r[k]) != 112:
                 raise ValueError(f"{k} has {len(r[k])} entries, not 112")
+        if not all(type(x) in (int, float) and math.isfinite(x) for x in r["cand_logits"]):
+            raise ValueError("cand_logits has a non-finite or non-numeric entry")
     if len(r["out_ids"]) != r["accepted"]:
         raise ValueError("out_ids length differs from accepted")
     p = r["parent"]

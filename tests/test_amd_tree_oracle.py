@@ -83,6 +83,14 @@ class TreeOracle(unittest.TestCase):
             self.read([r])
         self.assertIn("line 1", str(c.exception))
 
+    def test_non_finite_cand_logits_rejected(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            r = prompt_recs(0, [0])[0]
+            r["cand_logits"] = [0.0] * 111 + [bad]
+            with self.assertRaises(ValueError) as c:
+                self.read([r])
+            self.assertIn("line 1", str(c.exception))
+
     def test_bad_parent_rejected(self):
         for bad in ([-1, 0, 2], [0, 0, 1]):
             r = rec(0, 0, "tree", [1, 2, 3], bad, [2, 3, 4], [2])
