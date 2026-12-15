@@ -813,7 +813,7 @@ struct Qwen4IQEngine {
     }
 
     // --trace-layers-step: copy d_hyper from step amd_step on; written by its trace record.
-    void amd_arm(int idx) { amd_layers_armed = amd_layers_step >= 0 && idx == amd_layers_step; }
+    void amd_arm(int idx) { amd_layers_armed = amd_trace && amd_layers_step >= 0 && idx == amd_layers_step; }
     void amd_hyper_copy(int slot, int B) {
         if (slot == 0) amd_layers_h.resize((size_t)(NUM_LAYERS + 1) * B * HC_DIM);
         CUDA_CHECK(cudaMemcpyAsync(amd_layers_h.data() + (size_t)slot * B * HC_DIM, d_hyper,
@@ -834,7 +834,7 @@ struct Qwen4IQEngine {
 
     // One --trace record after a synced step; head adds the argmax ids and top-64 rows of its n tokens.
     void amd_record(const char* kind, int pos, const int64_t* in, int n, bool head, int hash_rows, int accepted, double ms,
-                    const std::function<void()>& extra = nullptr) {
+                    const std::function<void()>& extra = nullptr, bool idx_rows = true) {
         auto& tw = *amd_trace;
         tw.begin(kind, pos, n);
         tw.ids("in_ids", in, n);
@@ -860,17 +860,21 @@ struct Qwen4IQEngine {
             }
             auto h = amd_d2h(kv);
             tw.hash("kv_rows", q4amd::fnv1a64(h.data(), h.size()));
-            h = amd_d2h(amd_parts("idx_keys", pos, pos + hash_rows));
-            tw.hash("idx_keys_rows", q4amd::fnv1a64(h.data(), h.size()));
+            if (idx_rows) {
+                h = amd_d2h(amd_parts("idx_keys", pos, pos + hash_rows));
+                tw.hash("idx_keys_rows", q4amd::fnv1a64(h.data(), h.size()));
+            } else {
+                tw.str("idx_keys_rows", "skipped on tree verify");  // the step wrote its group keys to d_idx_spec_k_*
+            }
         }
         tw.end(accepted, ms);
         if (amd_layers_armed && amd_step == amd_layers_step) amd_write_layers();
         amd_step++;
     }
 
-    // --snap-save: the first step that reaches --snap-at writes every section.
+    // --snap-save: the first step that reaches --snap-at with the drafter context committed writes every section.
     void amd_after_step() {
-        if (amd_snap_save.empty() || amd_snap_done || cur_pos < amd_snap_at) return;
+        if (amd_snap_save.empty() || amd_snap_done || cur_pos < amd_snap_at || (has_dflash && df_ctx_len != cur_pos)) return;
         amd_snap_done = true;
         std::vector<std::vector<uint8_t>> data;
         std::vector<q4amd::SnapSection> secs;
@@ -2537,6 +2541,13 @@ struct Qwen4IQEngine {
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
             CUDA_CHECK(cudaMemsetAsync(d_idx_tail[q], 0, 3 * 128 * sizeof(__nv_bfloat16), stream));
         }
+#ifdef Q4_AMD_HIP
+        // drafter slots never written stay zero, so their trace hashes and snapshot bytes are deterministic
+        for (int l = 0; has_dflash && l < DF_NUM_LAYERS; ++l) {
+            CUDA_CHECK(cudaMemsetAsync(d_df_k_cache[l], 0, (size_t)DF_SLIDING_WIN * 2 * 128 * sizeof(__nv_bfloat16), stream));
+            CUDA_CHECK(cudaMemsetAsync(d_df_v_cache[l], 0, (size_t)DF_SLIDING_WIN * 2 * 128 * sizeof(__nv_bfloat16), stream));
+        }
+#endif
         int z = 0;
         int64_t one = 1;
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &z, sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -4254,7 +4265,7 @@ struct Qwen4IQEngine {
                     u[l] = (int)std::count_if(hh.begin() + l * NUM_EXPERTS, hh.begin() + (l + 1) * NUM_EXPERTS, [](uint32_t c) { return c != 0; });
                 amd_trace->ints("u", u, NUM_LAYERS);
                 amd_trace->str("u_path", "non_fused");
-            });
+            }, !is_tree_step);
             const double amd_c0 = now_sec();
 #endif
             if (is_tree_step) {
@@ -4684,12 +4695,12 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ERROR: --snap-save and --snap-at go together\n");
         return 1;
     }
-    q4amd::TraceWriter trace;
-    std::string amd_err;
-    if (!trace_dir.empty() && !trace.open(trace_dir, amd_err)) {
-        fprintf(stderr, "ERROR: %s\n", amd_err.c_str());
+    if (!snap_load.empty() && serve_stdin) {
+        fprintf(stderr, "ERROR: --snap-load does not work with --serve-stdin\n");
         return 1;
     }
+    q4amd::TraceWriter trace;
+    std::string amd_err;
     if (!snap_load.empty()) {
         q4amd::SnapHeader hdr;
         std::vector<q4amd::SnapEntry> ents;
@@ -4702,6 +4713,23 @@ int main(int argc, char** argv) {
                     hdr.kv_mode, (unsigned long long)hdr.max_seq, kv_mode, max_seq);
             return 1;
         }
+        // DFlash2 modes resume the drafter, so its context must reach cur_pos
+        const auto dce = std::find_if(ents.begin(), ents.end(), [](const q4amd::SnapEntry& e) { return std::strcmp(e.name, "df_ctx_len") == 0 && e.nbytes == 4; });
+        if (!dflash_path.empty() && mode != "nospec" && dce != ents.end()) {
+            FILE* f = std::fopen(snap_load.c_str(), "rb");
+            int32_t dcl = -1;
+            const bool got = f && q4amd::snapshot_read_section(f, *dce, &dcl, amd_err);
+            if (f) std::fclose(f);
+            if (!got) {
+                fprintf(stderr, "ERROR: %s: cannot read df_ctx_len\n", snap_load.c_str());
+                return 1;
+            }
+            if ((uint64_t)dcl != hdr.cur_pos) {
+                fprintf(stderr, "ERROR: %s: df_ctx_len %d does not match cur_pos %llu\n", snap_load.c_str(), dcl,
+                        (unsigned long long)hdr.cur_pos);
+                return 1;
+            }
+        }
     }
 #endif
 
@@ -4713,11 +4741,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 #ifdef Q4_AMD_HIP
+    if (model_path.empty() || ple_path.empty()) {
+        fprintf(stderr, "ERROR: %s needs a path\n", model_path.empty() ? "--model" : "--ple-gguf");
+        return 1;
+    }
     for (const std::string* path : {&model_path, &ple_path, &dflash_path}) {
         if (!path->empty() && !std::ifstream(*path, std::ios::binary)) {
             fprintf(stderr, "ERROR: file not found: %s\n", path->c_str());
             return 1;
         }
+    }
+    // last check, so a failed command never creates or truncates steps.jsonl
+    if (!trace_dir.empty() && !trace.open(trace_dir, amd_err)) {
+        fprintf(stderr, "ERROR: %s\n", amd_err.c_str());
+        return 1;
     }
 #endif
     Qwen4IQEngine eng;
@@ -4779,8 +4816,17 @@ int main(int argc, char** argv) {
         const auto default_sample = eng.sample_cfg;
         std::vector<int64_t> w_ids = {9707, 1879};
         double wp = 0.0, wd = 0.0, wa = 1.0;
+#ifdef Q4_AMD_HIP
+        // warmup prompts are neither traced nor snapshotted
+        q4amd::TraceWriter* const amd_tw = std::exchange(eng.amd_trace, nullptr);
+        const std::string amd_ss = std::exchange(eng.amd_snap_save, std::string());
+#endif
         eng.generate_nospec(w_ids, 4, stop_ids, wp, wd, false);
         if (eng.has_dflash) eng.generate_spec(w_ids, 8, stop_ids, true, wp, wd, wa, false);
+#ifdef Q4_AMD_HIP
+        eng.amd_trace = amd_tw;
+        eng.amd_snap_save = amd_ss;
+#endif
 #if defined(SIGUSR1)
         // Advertise cancellation + delta_prompt + sample_penalties IPC so tools/serve.py knows all are supported.
         std::signal(SIGUSR1, q4_on_cancel_signal);
@@ -5034,5 +5080,11 @@ int main(int argc, char** argv) {
         fflush(stdout);
     }
     if (!dump_prof.empty()) eng.dump_expert_profile(dump_prof);
+#ifdef Q4_AMD_HIP
+    if (!snap_save.empty() && !eng.amd_snap_done) {
+        fprintf(stderr, "ERROR: no snapshot written for --snap-at %d\n", snap_at);
+        return 1;
+    }
+#endif
     return 0;
 }

@@ -8,6 +8,8 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -429,6 +431,17 @@ struct Evt {
     ~Evt() { (void)hipEventDestroy(e); }
 };
 
+struct Graph {
+    hipGraph_t g{};
+    hipGraphExec_t ge{};
+    Graph() = default;
+    Graph(const Graph&) = delete;
+    ~Graph() {
+        if (ge) (void)hipGraphExecDestroy(ge);
+        if (g) (void)hipGraphDestroy(g);
+    }
+};
+
 static std::string jstr(const std::string& s) {
     std::string o = "\"";
     for (unsigned char ch : s) {
@@ -514,9 +527,8 @@ static float stream_sum(Ctx& x, const void* p, size_t bytes, bool& ok) {
     return ms;
 }
 
-static double slab_gbps(Ctx& x, const DMem& d) {
+static double slab_gbps(Ctx& x, const DMem& d, bool& ok) {
     HIPCK(hipMemset(d.p, 1, d.n));
-    bool ok = true;
     double ms = 0;
     for (int i = 0; i < 3; ++i) ms += stream_sum(x, d.p, d.n, ok);
     return 3.0 * (double)d.n / (ms * 1e6);
@@ -570,11 +582,16 @@ static Res probe(Ctx& x) {
     size_t fr = 0, tot = 0;
     (void)hipRuntimeGetVersion(&rt);
     (void)hipDriverGetVersion(&drv);
-    if (hipSetDevice(dev) == hipSuccess) (void)hipMemGetInfo(&fr, &tot);
+    const bool set = hipSetDevice(dev) == hipSuccess;
+    if (set) (void)hipMemGetInfo(&fr, &tot);
     r.m.i("device", dev).str("name", p.name).str("arch", p.gcnArchName).i("runtime_version", rt).i("driver_version", drv)
         .i("free_mib", (long long)(fr / MIB)).i("total_mib", (long long)(tot / MIB)).i("cu", p.multiProcessorCount);
     if (pick < 0) {
         r.note = "no gfx1100 device";
+        return r;
+    }
+    if (!set) {  // never run the checks on the default device, which may be the integrated GPU
+        r.note = "cannot select the gfx1100 device";
         return r;
     }
     try {
@@ -649,27 +666,31 @@ static Res r2(Ctx& x) {
     x.longest = chain_ms;  // upper bound: the whole chain
     const std::vector<uint32_t> direct = download<uint32_t>(o, n);
 
-    hipGraph_t g{};
-    hipGraphExec_t ge{};
+    Graph gr;
     HIPCK(hipStreamBeginCapture(s1.s, hipStreamCaptureModeGlobal));
-    chain();
-    HIPCK(hipStreamEndCapture(s1.s, &g));
-    HIPCK(hipGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+    try {
+        chain();
+    } catch (...) {  // end the capture, so later checks don't run inside it
+        hipGraph_t dead{};
+        (void)hipStreamEndCapture(s1.s, &dead);
+        if (dead) (void)hipGraphDestroy(dead);
+        throw;
+    }
+    HIPCK(hipStreamEndCapture(s1.s, &gr.g));
+    HIPCK(hipGraphInstantiate(&gr.ge, gr.g, nullptr, nullptr, 0));
     HIPCK(hipMemsetAsync(po, 0, n * 4, s1.s));
-    HIPCK(hipGraphLaunch(ge, s1.s));
+    HIPCK(hipGraphLaunch(gr.ge, s1.s));
     HIPCK(hipStreamSynchronize(s1.s));
     const std::vector<uint32_t> replay = download<uint32_t>(o, n);
 
     auto t0 = clk::now();
-    for (int i = 0; i < 100; ++i) HIPCK(hipGraphLaunch(ge, s1.s));
+    for (int i = 0; i < 100; ++i) HIPCK(hipGraphLaunch(gr.ge, s1.s));
     HIPCK(hipStreamSynchronize(s1.s));
     const double replay_us = since_us(t0) / 100;
     t0 = clk::now();
     for (int i = 0; i < 100; ++i) chain();
     HIPCK(hipStreamSynchronize(s1.s));
     const double direct_us = since_us(t0) / 100;
-    (void)hipGraphExecDestroy(ge);
-    (void)hipGraphDestroy(g);
 
     const bool equal = direct == replay;
     r.m.b("equal", equal).f("replay_us", replay_us).f("direct_us", direct_us);
@@ -695,43 +716,72 @@ static Res r3a(Ctx& x) {
     return r;
 }
 
-struct TmpPath {
-    std::string s;
-    ~TmpPath() { std::error_code ec; std::filesystem::remove(s, ec); }
-};
-
-// Read-only mapping of a whole file; p stays null on failure.
-struct RoMap {
-    void* p = nullptr;
+// Counter-pattern temp file: random name, created exclusively, written and mapped through one handle, gone on every exit path.
+struct TmpMap {
+    void* p = nullptr;  // read-only view; null on failure, with err set
+    const char* err = "temp file";
+    size_t n;
 #ifdef _WIN32
     HANDLE f = INVALID_HANDLE_VALUE, m = nullptr;
-    RoMap(const std::string& path, size_t bytes) {
-        f = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (f == INVALID_HANDLE_VALUE) return;
-        m = CreateFileMappingA(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (m) p = MapViewOfFile(m, FILE_MAP_READ, 0, 0, bytes);
-    }
-    ~RoMap() {
-        if (p) UnmapViewOfFile(p);
-        if (m) CloseHandle(m);
-        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-    }
 #else
     int fd = -1;
-    size_t n = 0;
-    RoMap(const std::string& path, size_t bytes) : n(bytes) {
-        fd = open(path.c_str(), O_RDONLY);
+#endif
+    explicit TmpMap(size_t bytes) : n(bytes) {
+        std::vector<uint32_t> buf(16 * MIB);
+        std::random_device rd;
+        char name[40];
+        std::snprintf(name, sizeof name, "q4amd_r3b_%08x%08x.bin", (unsigned)rd(), (unsigned)rd());
+        const std::filesystem::path path = std::filesystem::temp_directory_path() / name;
+#ifdef _WIN32
+        f = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return;
+#else
+        fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (fd < 0) return;
+        (void)unlink(path.c_str());  // the open handle keeps the data until close
+#endif
+        for (size_t i = 0; i < bytes / 4; i += buf.size()) {
+            for (size_t j = 0; j < buf.size(); ++j) buf[j] = (uint32_t)(i + j);
+            if (!put(buf.data(), buf.size() * 4)) return;
+        }
+        err = "file mapping";
+#ifdef _WIN32
+        m = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (m) p = MapViewOfFile(m, FILE_MAP_READ, 0, 0, bytes);
+#else
         void* q = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
         if (q != MAP_FAILED) p = q;
+#endif
     }
-    ~RoMap() {
+    bool put(const void* b, size_t k) {
+        const char* c = static_cast<const char*>(b);
+        while (k) {
+#ifdef _WIN32
+            DWORD w = 0;
+            if (!WriteFile(f, c, (DWORD)std::min<size_t>(k, 1u << 30), &w, nullptr) || w == 0) return false;
+#else
+            const ssize_t w = write(fd, c, k);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) return false;
+#endif
+            c += w;
+            k -= (size_t)w;
+        }
+        return true;
+    }
+    ~TmpMap() {
+#ifdef _WIN32
+        if (p) UnmapViewOfFile(p);
+        if (m) CloseHandle(m);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);  // last handle: FILE_FLAG_DELETE_ON_CLOSE deletes the file
+#else
         if (p) munmap(p, n);
         if (fd >= 0) close(fd);
-    }
 #endif
-    RoMap(const RoMap&) = delete;
-    RoMap& operator=(const RoMap&) = delete;
+    }
+    TmpMap(const TmpMap&) = delete;
+    TmpMap& operator=(const TmpMap&) = delete;
 };
 
 struct HostReg {
@@ -739,26 +789,11 @@ struct HostReg {
     ~HostReg() { if (p) (void)hipHostUnregister(p); }
 };
 
-static bool write_counter_file(const std::string& path, size_t bytes) {
-    std::FILE* w = std::fopen(path.c_str(), "wb");
-    if (!w) return false;
-    std::vector<uint32_t> buf(16 * MIB);
-    bool good = true;
-    for (size_t i = 0; good && i < bytes / 4; i += buf.size()) {
-        for (size_t j = 0; j < buf.size(); ++j) buf[j] = (uint32_t)(i + j);
-        good = std::fwrite(buf.data(), 4, buf.size(), w) == buf.size();
-    }
-    return std::fclose(w) == 0 && good;
-}
-
 static Res r3b(Ctx& x) {
     Res r;
     const size_t total = 1ull << 30, row = 16384, nrows = 1000;
-    const std::string name = "q4amd_r3b_" + std::to_string(clk::now().time_since_epoch().count()) + ".bin";
-    TmpPath tp{(std::filesystem::temp_directory_path() / name).string()};
-    if (!write_counter_file(tp.s, total)) throw Fail{"temp file"};
-    RoMap mp(tp.s, total);
-    if (!mp.p) throw Fail{"file mapping"};
+    TmpMap mp(total);
+    if (!mp.p) throw Fail{mp.err};
     HostReg reg;
     const hipError_t e = hipHostRegister(mp.p, total, hipHostRegisterMapped | hipHostRegisterReadOnly);
     r.m.b("registered", e == hipSuccess);
@@ -805,16 +840,17 @@ static Res r4(Ctx& x) {
                 got += sz;
             }
         };
+        bool sum_ok = true;
         grow(plan * 8 / 10);
-        const double g80 = slabs.empty() ? 0.0 : slab_gbps(x, slabs.back());
+        const double g80 = slabs.empty() ? 0.0 : slab_gbps(x, slabs.back(), sum_ok);
         grow(plan);
-        const double gfull = slabs.empty() ? 0.0 : slab_gbps(x, slabs.back());
+        const double gfull = slabs.empty() ? 0.0 : slab_gbps(x, slabs.back(), sum_ok);
         HIPCK(hipMemGetInfo(&fr, &tot));
         const bool fits = plan >= need && !stopped;
-        r.m.obj(band.name, J().b("fits", fits).i("shortfall_mib", (long long)(need > got ? (need - got) / MIB : 0))
+        r.m.obj(band.name, J().b("fits", fits).i("shortfall_mib", (long long)(need > got ? (need - got + MIB - 1) / MIB : 0))
                                .f("gbps_80", g80).f("gbps_full", gfull).i("free_after_mib", (long long)(fr / MIB))
-                               .i("alloc_mib", (long long)(got / MIB)));
-        all = all && fits && fr >= reserve;
+                               .i("alloc_mib", (long long)(got / MIB)).b("sum_ok", sum_ok));
+        all = all && fits && fr >= reserve && sum_ok;
     }
     r.pass = all;
     return r;
@@ -877,6 +913,15 @@ static void live_cols(J& m, const std::string& base, double tflops16) {
     for (int c : {4, 8, 16}) m.f((base + "_c" + std::to_string(c)).c_str(), tflops16 * c / 16);
 }
 
+// In-register WMMA cap: 200 ms at 128 GOPS per CU (a tenth of peak), 32 waves per CU, 4 x 8,192 ops per wave and iteration.
+constexpr double WMMA_MAX_IT = 0.2 * 128e9 / (32 * 4 * 8192.0);
+
+// Iterations for about 20 ms from a 256-iteration probe.
+static int wmma_iters(float probe_ms) {
+    if (!(probe_ms > 0)) throw Fail{"WMMA probe time 0"};
+    return (int)std::clamp(256.0 * 20.0 / probe_ms, 256.0, WMMA_MAX_IT);
+}
+
 // WMMA in registers (calibrated to about 20 ms per launch) and on 256 MiB of streamed weights; IU8 checked against q4amd::dp4a_ss.
 static bool wmma(Ctx& x, J& m) {
     const int blocks = x.cus * 4, threads = blocks * 256;
@@ -885,16 +930,14 @@ static bool wmma(Ctx& x, J& m) {
     {
         DMem out((size_t)threads * 4);
         auto run = [&](int it) { k_amd_wmma_f16_reg<<<blocks, 256>>>(it, out.as<float>()); };
-        const float t0 = timed(x, [&] { run(256); });
-        const int it = (int)std::clamp(256.0 * 20.0 / std::max(t0, 0.001f), 256.0, 4194304.0);
+        const int it = wmma_iters(timed(x, [&] { run(256); }));
         const float ms = timed(x, [&] { run(it); });
         live_cols(m, "tflops_wmma_f16_reg", waves * it * 4 * 8192.0 / (ms * 1e9));
     }
     {
         DMem out((size_t)threads * 8 * 4);
         auto run = [&](int it) { k_amd_wmma_iu8_reg<<<blocks, 256>>>(it, out.as<unsigned>()); };
-        const float t0 = timed(x, [&] { run(256); });
-        const int it = (int)std::clamp(256.0 * 20.0 / std::max(t0, 0.001f), 256.0, 4194304.0);
+        const int it = wmma_iters(timed(x, [&] { run(256); }));
         const float ms = timed(x, [&] { run(it); });
         live_cols(m, "tflops_wmma_iu8_reg", waves * it * 4 * 8192.0 / (ms * 1e9));
         uint32_t P[16][16];
@@ -1154,6 +1197,12 @@ static int usage() {
     return 2;
 }
 
+// Whole-string decimal integer from lo to hi; empty, spaces, '+' and suffixes fail.
+static bool parse_int(const std::string& s, int lo, int hi, int& out) {
+    const auto r = std::from_chars(s.data(), s.data() + s.size(), out);
+    return r.ec == std::errc{} && r.ptr == s.data() + s.size() && out >= lo && out <= hi;
+}
+
 static std::vector<std::string> split_commas(const std::string& v) {
     std::vector<std::string> out;
     for (size_t p = 0; p <= v.size();) {
@@ -1176,19 +1225,18 @@ int main(int argc, char** argv) {
         } else if (a == "--check" && i + 1 < argc) {
             for (const std::string& c : split_commas(argv[++i])) want.push_back(c);
         } else if (a == "--minutes" && i + 1 < argc) {
-            char* end = nullptr;
-            minutes = (int)std::strtol(argv[++i], &end, 10);
-            if (!end || *end) return usage();
-            if (minutes < 1) {
-                std::fprintf(stderr, "--minutes must be at least 1\n");
+            if (!parse_int(argv[++i], 1, 1440, minutes)) {
+                std::fprintf(stderr, "--minutes expects an integer from 1 to 1440\n");
                 return 2;
             }
         } else if (a == "--workgroups" && i + 1 < argc) {
             for (const std::string& w : split_commas(argv[++i])) {
-                char* end = nullptr;
-                const long n = std::strtol(w.c_str(), &end, 10);
-                if (w.empty() || *end || n < 1 || n > 1000000) return usage();
-                wgs.push_back((int)n);
+                int n = 0;
+                if (!parse_int(w, 1, 1000000, n)) {
+                    std::fprintf(stderr, "--workgroups expects integers from 1 to 1000000\n");
+                    return 2;
+                }
+                wgs.push_back(n);
             }
         } else {
             return usage();
