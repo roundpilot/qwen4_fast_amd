@@ -60,11 +60,13 @@ static void write_tree(const std::string& dir, std::string& err) {
     if (!t.open(dir, err, "tree.jsonl")) return;
     int64_t ci[112]; float cl[112];
     for (int i = 0; i < 112; ++i) { ci[i] = 1000 + i; cl[i] = (float)(16 - i % 16); }
+    std::vector<int> ex(8 * 320);
+    for (size_t k = 0; k < ex.size(); ++k) ex[k] = (int)(k % 256);
     const int8_t tr[8] = {-1, 0, 0, 2, 2, 0, 5, 5};
     const int64_t t0[8] = {100, 11, 12, 21, 22, 13, 31, 32}, v0[8] = {12, 7, 22, 7, 50, 7, 7, 7}, o0[3] = {12, 22, 50};
-    tree_record(t, "tree", 40, 0, 8, t0, tr, v0, ci, cl, o0, 3);
+    tree_record(t, "tree", 40, 0, 8, t0, tr, v0, ci, cl, o0, 3, ex.data());
     const int64_t t1[6] = {50, 60, 61, 62, 63, 64}, v1[6] = {60, 61, 62, 99, 1, 2}, o1[4] = {60, 61, 62, 99};
-    tree_record(t, "linear", 43, 0, 6, t1, nullptr, v1, ci, cl, o1, 4);
+    tree_record(t, "linear", 43, 0, 6, t1, nullptr, v1, ci, cl, o1, 4, ex.data());
     int64_t t2[16], v2[16];
     for (int i = 0; i < 16; ++i) { t2[i] = i ? 69 + i : 99; v2[i] = 70 + i; }
     v2[4] = 5;
@@ -196,6 +198,62 @@ int main(int argc, char** argv) {
         CHECK(n == 8 && hit == 4, "router recall: first token only");
         router_recall(act, act, 16, hit, n);
         CHECK(n == 12 && hit == 12, "router recall: exact prediction");
+    }
+    {
+        // engine slots: layer L at L * slot, node i at i * 8, slot of max_verify_T 3; node i, layer L, slot j holds 1000 * L + 10 * i + j
+        const size_t slot = 3 * 8;
+        std::vector<int> s(40 * slot, -1), ex(2 * 320, -2);
+        for (int L = 0; L < 40; ++L)
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 8; ++j) s[L * slot + i * 8 + j] = 1000 * L + 10 * i + j;
+        tree_experts(ex.data(), s.data(), 2, slot);
+        bool ok = true;
+        for (int i = 0; i < 2; ++i)
+            for (int L = 0; L < 40; ++L)
+                for (int j = 0; j < 8; ++j) ok = ok && ex[(i * 40 + L) * 8 + j] == 1000 * L + 10 * i + j;
+        CHECK(ok && ex[639] == 39017, "tree experts: node, layer, slot order");
+
+        TraceWriter a, b;
+        std::string err;
+        const int64_t tok[2] = {5, 6}, ver[2] = {6, 9};
+        int64_t ci[112]; float cl[112];
+        for (int k = 0; k < 112; ++k) { ci[k] = k; cl[k] = 0.5f; }
+        CHECK(a.open(dir, err, "ex.jsonl") && b.open(dir, err, "noex.jsonl"), "open ex files");
+        tree_record(a, "linear", 7, 0, 2, tok, nullptr, ver, ci, cl, ver, 2, ex.data());
+        tree_record(b, "linear", 7, 0, 2, tok, nullptr, ver, ci, cl, ver, 2);
+        std::string want = slurp(dir + "/noex.jsonl"), exs = ", \"ex\": [";
+        for (int k = 0; k < 640; ++k) exs += (k ? ", " : "") + std::to_string(ex[k]);
+        const size_t h = want.find(", \"hash\"");
+        CHECK(h != std::string::npos, "record has hash");
+        if (h != std::string::npos) want.insert(h, exs + "]");
+        CHECK(slurp(dir + "/ex.jsonl") == want, "ex after out_ids, record otherwise unchanged");
+    }
+    {
+        // 3 groups, 2 queries; the step at 12 dumped for position 10
+        int8_t k[3 * 128], q[2 * 512];
+        float ks[3] = {0.5f, 1.0f, 2.0f}, qs[8], sc[6];
+        int32_t sel[2 * 512];
+        for (int i = 0; i < 384; ++i) k[i] = (int8_t)(i - 128);
+        for (int i = 0; i < 1024; ++i) { q[i] = (int8_t)(i * 7); sel[i] = i; }
+        for (int i = 0; i < 8; ++i) qs[i] = 0.125f * (float)i;
+        for (int i = 0; i < 6; ++i) sc[i] = i < 3 ? (float)i : -1e30f;
+        std::string err;
+        CHECK(idx_dump_write(dir, 9, 10, 12, 3, 2, k, ks, q, qs, sc, sel, err), "idx dump write");
+        CHECK(slurp(dir + "/idx_q9_p10.json") ==
+                  "{\"groups\": 3, \"queries\": 2, \"pos\": 12, \"sections\": {"
+                  "\"keys\": {\"offset\": 0, \"length\": 384}, \"key_scales\": {\"offset\": 384, \"length\": 12}, "
+                  "\"queries\": {\"offset\": 396, \"length\": 1024}, \"query_scales\": {\"offset\": 1420, \"length\": 32}, "
+                  "\"scores\": {\"offset\": 1452, \"length\": 24}, \"selected\": {\"offset\": 1476, \"length\": 4096}}}\n",
+              "idx json exact");
+        const std::string bin = slurp(dir + "/idx_q9_p10.bin");
+        CHECK(bin.size() == 5572 && !std::memcmp(bin.data(), k, 384) && !std::memcmp(bin.data() + 384, ks, 12) &&
+                  !std::memcmp(bin.data() + 396, q, 1024) && !std::memcmp(bin.data() + 1420, qs, 32) &&
+                  !std::memcmp(bin.data() + 1452, sc, 24) && !std::memcmp(bin.data() + 1476, sel, 4096),
+              "idx bin sections in order");
+        CHECK(bin.size() == 5572 && (uint8_t)bin[387] == 0x3F && (uint8_t)bin[1480] == 1, "idx bin little-endian");
+        err.clear();
+        CHECK(!idx_dump_write(dir + "/nope", 0, 10, 12, 3, 2, k, ks, q, qs, sc, sel, err) && err.find("nope") != std::string::npos,
+              "idx dump to a missing dir fails and names it");
     }
     {
         TraceWriter t; std::string err;

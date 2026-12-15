@@ -109,9 +109,10 @@ inline void tree_parents(int* out, int n, const int8_t* tree_parent8) {
     for (int i = 0; i < n; ++i) out[i] = i == 0 ? -1 : (tree_parent8 && i < 8) ? (int)tree_parent8[i] : i - 1;
 }
 
-// One tree.jsonl record ("Tree log" in the plan); n is at most 128, cand_ids is null on a lookup round.
+// One tree.jsonl record ("Tree log" in the plan); n is at most 128, cand_ids is null on a lookup round, ex is n x 40 x 8 or null.
 inline void tree_record(TraceWriter& t, const char* kind, int pos, int prompt, int n, const int64_t* tok, const int8_t* tree_parent8,
-                        const int64_t* verify, const int64_t* cand_ids, const float* cand_logits, const int64_t* out_ids, int accepted) {
+                        const int64_t* verify, const int64_t* cand_ids, const float* cand_logits, const int64_t* out_ids, int accepted,
+                        const int* ex = nullptr) {
     int par[128];
     tree_parents(par, n, tree_parent8);
     t.begin(kind, pos, n);
@@ -124,7 +125,14 @@ inline void tree_record(TraceWriter& t, const char* kind, int pos, int prompt, i
         t.floats("cand_logits", cand_logits, 7 * 16);
     }
     t.ids("out_ids", out_ids, accepted);
+    if (ex) t.ints("ex", ex, n * 320);
     t.end(accepted, 0);
+}
+
+// "Per-node experts": out[(i * 40 + L) * 8 + j] for n nodes from the engine's slots, layer L at L * slot and node i at i * 8.
+inline void tree_experts(int* out, const int* slots, int n, size_t slot) {
+    for (int i = 0; i < n; ++i)
+        for (int L = 0; L < 40; ++L) std::memcpy(out + (i * 40 + L) * 8, slots + L * slot + i * 8, 8 * sizeof(int));
 }
 
 // One layer's rr_act (distinct ids in act[0..n)) and rr_hit (those also in pred[0..n)); ids are experts 0..255, others throw.
@@ -148,6 +156,36 @@ inline bool pad(FILE* f, uint64_t n) {
     return put(f, z, (size_t)n);
 }
 }  // namespace detail
+
+// One --dump-idx pair ("Indexer dump"): <dir>/idx_q<layer>_p<at>.bin, then the .json with the step's pos and each section's place.
+inline bool idx_dump_write(const std::string& dir, int layer, int at, int pos, int groups, int queries, const int8_t* keys,
+                           const float* key_scales, const int8_t* q, const float* q_scales, const float* scores,
+                           const int32_t* selected, std::string& err) {
+    const std::string base = dir + "/idx_q" + std::to_string(layer) + "_p" + std::to_string(at);
+    const uint64_t g = (uint64_t)groups, n = (uint64_t)queries;
+    const char* names[6] = {"keys", "key_scales", "queries", "query_scales", "scores", "selected"};
+    const void* data[6] = {keys, key_scales, q, q_scales, scores, selected};
+    const uint64_t len[6] = {g * 128, g * 4, n * 4 * 128, n * 4 * 4, n * g * 4, n * 512 * 4};
+    std::string js = "{\"groups\": " + std::to_string(groups) + ", \"queries\": " + std::to_string(queries) +
+                     ", \"pos\": " + std::to_string(pos) + ", \"sections\": {";
+    FILE* f = std::fopen((base + ".bin").c_str(), "wb");
+    bool ok = f != nullptr;
+    uint64_t off = 0;
+    for (int i = 0; i < 6; ++i) {
+        ok = ok && detail::put(f, data[i], (size_t)len[i]);
+        js += std::string(i ? ", \"" : "\"") + names[i] + "\": {\"offset\": " + std::to_string(off) + ", \"length\": " +
+              std::to_string(len[i]) + "}";
+        off += len[i];
+    }
+    if (f && std::fclose(f) != 0) ok = false;
+    if (!ok) { err = "cannot write " + base + ".bin"; return false; }
+    js += "}}\n";
+    f = std::fopen((base + ".json").c_str(), "wb");
+    ok = f && detail::put(f, js.data(), js.size());
+    if (f && std::fclose(f) != 0) ok = false;
+    if (!ok) err = "cannot write " + base + ".json";
+    return ok;
+}
 
 inline bool snapshot_write(const std::string& path, uint32_t kv_mode, uint64_t cur_pos, uint64_t max_seq,
                            const std::vector<SnapSection>& secs, std::string& err) {
