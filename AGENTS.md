@@ -6,7 +6,7 @@ This file gives coding agents (OpenCode, Claude Code, Codex, Antigravity, etc.) 
 
 ## 1. Repository Architecture Map
 
-`qwen4_fast` contains **three independent native C++17 inference engines** plus a lightweight zero-PyTorch Python CLI/server layer and a React/Vite benchmark site:
+`qwen4_fast` contains **three independent native C++17 inference engines**, an in-progress AMD port of the IQ engine, plus a lightweight zero-PyTorch Python CLI/server layer and a React/Vite benchmark site:
 
 | Path | Ownership & Purpose |
 |---|---|
@@ -19,6 +19,7 @@ This file gives coding agents (OpenCode, Claude Code, Codex, Antigravity, etc.) 
 | `tools/pack_weights.py`, `tools/pack_gguf_iq.py`, `tools/eval_*.py`, `tools/bench_iq_3090_4070.py` | Offline weight packers and benchmark/quality/KLD evaluation harnesses. |
 | `docs/`, `README.md`, `BENCHMARK_REPORT.md`, `MAC_METAL_SPEC.md` | User documentation, reconciled benchmarks, troubleshooting, safety, and Chinese translation. |
 | `web/` | Interactive benchmarks & GPU picker site (`qwen4-fast.vercel.app`, Vite + React + TypeScript). |
+| `csrc/amd/`, the `#ifdef Q4_AMD_HIP` blocks in the IQ engine files, `tools/amd/`, `scripts/amd/`, `.github/workflows/amd.yml` | **AMD RX 7900 XTX port of the IQ engine (`qwen4_fast_amd`, gfx1100, native Windows, in progress)**: `engine_iq.cu` compiled by `hipcc` through the compile-time compat header `csrc/amd/compat_hip.hpp` as the exact reference path; risk-check `selftest_amd`; one-command home runs (`python -m tools.amd.run`). Design: `docs/superpowers/specs/2026-12-14-amd-7900xtx-port-design.md`. |
 
 ---
 
@@ -47,6 +48,11 @@ bash -n install.sh deploy.sh && python3 -m py_compile tools/*.py
 
 # 5. Web dashboard (Node.js):
 cd web && npm ci && npm run build
+
+# 6. AMD gfx1100 reference engine (ROCm 7.x hipcc; on Windows use scripts/amd/build_home.ps1 or the amd.yml artifact):
+hipcc -x hip -std=c++17 -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP \
+  --offload-arch=gfx1100 -Icsrc -Werror=ignored-attributes \
+  csrc/engine_iq.cu -x none -lrocblas -o qwen4_fast_amd
 ```
 
 ---
@@ -71,3 +77,10 @@ cd web && npm ci && npm run build
 6. **Windows / MSVC Portability & CI Discipline:**
    - Watch for MSVC CUDA quirks in `csrc/engine.cu` and `csrc/engine_iq.cu` (e.g., nested-lambda `constexpr` captures and POSIX-only headers `#ifdef _WIN32`).
    - `.github/workflows/ci.yml` gates pushes/PRs with shell (`bash -n`), PowerShell AST parsing, Python compile/unit tests, and `macos-15` Metal builds; `.github/workflows/build-release.yml` builds Linux (`sm_80..120a`), Windows (`sm_80..120a`), and macOS (`arm64`) release archives with `SHA256SUMS.txt` and `release-manifest.json`.
+7. **AMD gfx1100 Port (`qwen4_fast_amd`):**
+   - Every AMD edit to an existing `csrc/` file goes inside `#ifdef Q4_AMD_HIP`. `python -m unittest tests.test_nvidia_isolation` must stay OK; regenerate its baseline (`python -m tools.amd.isolation --write`) only after an upstream merge, never to make a change pass.
+   - New AMD kernels are named `k_amd_*` and must show zero scratch in the gfx1100 spill report (`tools/amd/spill_check.py`, run by `amd.yml`). Translated reference kernels are reported, not enforced.
+   - AMD device code builds without fast-math reordering (`-fno-fast-math -ffp-contract=off`) and with `-Werror=ignored-attributes`, because HIP silently drops a `__shared__` written after a union body.
+   - Gate A holds within each AMD path; the fast path is compared with the reference by `python -m tools.amd.trace compare` tolerances, then Gate B.
+   - No kernel may run longer than 250 ms (Windows TDR). Never change `TdrDelay` or any registry or driver setting.
+   - AMD checks run in `.github/workflows/amd.yml` on `amd/**` branches; `ci.yml` and `build-release.yml` stay untouched.
