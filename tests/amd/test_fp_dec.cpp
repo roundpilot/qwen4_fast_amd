@@ -1,6 +1,7 @@
 // Host test for csrc/amd/fast/fp_dec.hpp (Task 48): integer decode per GGML type, bit for bit against the built dequantisers.
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>  // gguf_trunk.hpp uses std::atoi
 #include <cstring>
 #include <random>
 #include <vector>
@@ -52,7 +53,7 @@ static void test_each_type_matches_dequant_block() {
             const std::vector<uint8_t> row = rand_row(rng, t);
             std::vector<float> w(NB * bw);
             for (int s = 0; s < NB * bw / n; ++s) {
-                FpSub o;
+                FpSub o{};
                 if (fp_dec_sub(t, row.data(), s, &o) != 0) { ++bad; continue; }
                 for (int i = 0; i < n; ++i) {
                     const float v = (float)o.q[i] * o.dw;  // two statements: no contraction on any host compiler
@@ -88,7 +89,7 @@ static void test_iq3_codes_equal_iq3_unpack() {
             q4amd::iq3_unpack(row.data() + 98 * k, m, s2p1, &db);
             const float d = q4amd::f16_to_f32(db);
             for (int j = 0; j < 8; ++j) {
-                FpSub o;
+                FpSub o{};
                 bad += fp_dec_sub(GGML_TYPE_IQ3_XXS, row.data(), 8 * k + j, &o) != 0;
                 bad += std::memcmp(o.q, m + 32 * j, 32) != 0;
                 bad += bits(o.dw) != bits(d * (float)s2p1[j] / 4.0f);
@@ -104,7 +105,7 @@ static void test_iq3_codes_equal_iq3_unpack() {
         put_f16(blk, h);
         for (uint32_t s = 0; s < 16; ++s) {
             blk[2 + 64 + 3] = (uint8_t)(s << 4);  // top nibble of sub-block 0's aux word
-            FpSub o;
+            FpSub o{};
             fp_dec_sub(GGML_TYPE_IQ3_XXS, blk, 0, &o);
             bad_dw += bits(o.dw) != bits(q4amd::f16_to_f32((uint16_t)h) * (float)(2 * s + 1) / 4.0f);
         }
@@ -125,7 +126,7 @@ static void test_integer_ranges() {
         for (int it = 0; it < ROWS; ++it) {
             const std::vector<uint8_t> row = rand_row(rng, r.t);
             for (int s = 0; s < subs; ++s) {
-                FpSub o;
+                FpSub o{};
                 bad += fp_dec_sub(r.t, row.data(), s, &o) != 0;
                 bad += o.n != n || o.q_unsigned != (k_min ? 1 : 0);
                 if (!k_min) bad += bits(o.mw) != 0;
@@ -149,13 +150,13 @@ static void test_unknown_type_is_refused() {
     FpSub o, keep;
     std::memset(&keep, 0xA5, sizeof keep);
     for (uint32_t t : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_M}) {
-        o = keep;
+        std::memcpy(&o, &keep, sizeof o);
         CHECK(fp_dec_sub(t, row.data(), 0, &o) == -1);
         CHECK(std::memcmp(&o, &keep, sizeof o) == 0);
         CHECK(!fp_type_known(t) && !fp_type_float(t) && fp_sub_len(t) == 0);
     }
     for (uint32_t t : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
-        o = keep;
+        std::memcpy(&o, &keep, sizeof o);
         CHECK(fp_dec_sub(t, row.data(), 0, &o) == -1);
         CHECK(std::memcmp(&o, &keep, sizeof o) == 0);
         CHECK(fp_type_known(t) && fp_type_float(t) && fp_sub_len(t) == 0);
@@ -168,7 +169,7 @@ static void test_unknown_type_is_refused() {
         CHECK(fp_type_known(t) == (dec || flt));
         CHECK(fp_type_float(t) == flt);
         CHECK((fp_sub_len(t) > 0) == dec);
-        if (!dec) { o = keep; CHECK(fp_dec_sub(t, row.data(), 0, &o) == -1); }
+        if (!dec) { std::memcpy(&o, &keep, sizeof o); CHECK(fp_dec_sub(t, row.data(), 0, &o) == -1); }
     }
     CHECK(fp_sub_len(GGML_TYPE_Q6_K) == 16 && fp_sub_len(GGML_TYPE_Q8_0) == 32 && fp_sub_len(GGML_TYPE_IQ3_XXS) == 32);
     CHECK(!fp_type_known(0xFFFFFFFFu) && fp_dec_sub(0xFFFFFFFFu, row.data(), 0, &o) == -1);
