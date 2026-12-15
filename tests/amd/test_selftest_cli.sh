@@ -67,7 +67,6 @@ stubs=(
 
   r12
 
-  dot2
 
   cgemm
 
