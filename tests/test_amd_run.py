@@ -32,6 +32,29 @@ def make_exe(path, rc):
     return path
 
 
+class ServeArgv(unittest.TestCase):
+    def test_engine_cmd_round_trips_through_serve_parser(self):
+        from tests.test_serve_amd_greedy import run_main
+        for name in ("My Dir", "o'brien", "it's a 'dir", "'lead", "tr'ail'", "caf\u00e9 \u65e5\u672c's \u00fcber"):
+            base = os.path.join(tempfile.gettempdir(), name)
+            cfg = {"engine_exe": os.path.join(base, "q4 amd.exe"), "trunk_gguf": os.path.join(base, "m's.gguf"),
+                   "ple_gguf": os.path.join(base, "p.gguf"), "dflash": os.path.join(base, "d f.gguf"),
+                   "tokenizer_dir": base, "qwen4_url": "http://127.0.0.1:18080"}
+            argv = R._serve_argv(cfg, "trunk_gguf", 65536)(False)
+            line = argv[argv.index("--engine-cmd") + 1]
+            cmd, _ = run_main(["--engine-cmd", line])
+            self.assertEqual(cmd, R._engine(cfg) + ["--max-seq", "65536", "--kv", "int4", "--serve-stdin"], name)
+
+    def test_engine_cmd_round_trips_bare_apostrophe_args(self):
+        from tests.test_serve_amd_greedy import run_main
+        for exe in ("'ab'", "'ab", "ab'", "'a b'", "\u00e9'x'"):
+            cfg = {"engine_exe": exe, "trunk_gguf": "m.gguf", "ple_gguf": "p.gguf", "dflash": "d.gguf",
+                   "tokenizer_dir": ".", "qwen4_url": "http://127.0.0.1:18080"}
+            argv = R._serve_argv(cfg, "trunk_gguf", 65536)(False)
+            cmd, _ = run_main(["--engine-cmd", argv[argv.index("--engine-cmd") + 1]])
+            self.assertEqual(cmd[0], exe)
+
+
 class T(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()

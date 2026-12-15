@@ -411,7 +411,7 @@ def cmd_gate_a(run, cfg, args):
     for k, (res, n) in runs.items():
         lines = _grep(res.log_path, "[PARITY]")
         parity[k] = {"lines": lines, "expected": n, "source": k + ".log",
-                     "pass": len(lines) == n and all("0-DIFF PASS" in ln for ln in lines)}
+                     "pass": res.rc == 0 and len(lines) == n and all("0-DIFF PASS" in ln for ln in lines)}
     bad = [k for k, p in parity.items() if not p["pass"]]
     run.finish({"parity": parity}, failed=bad[0] if bad else None)
 
@@ -691,7 +691,10 @@ def _h2h_keys(a):
 
 def _serve_argv(cfg, model, max_seq):
     eng = _engine(cfg, model) + ["--max-seq", str(max_seq), "--kv", "int4", "--serve-stdin"]
-    line = subprocess.list2cmdline(eng) if os.name == "nt" else shlex.join(eng)
+    if os.name == "nt" and any('"' in x for x in eng):
+        raise ValueError("engine argument contains a double quote")
+    # serve.py parses on Windows with shlex posix=False and strips one outer quote pair, so quote every argument
+    line = " ".join(f'"{x}"' for x in eng) if os.name == "nt" else shlex.join(eng)
     base = _tool(cfg, "serve", "--host", "127.0.0.1", "--port", str(_local(cfg["qwen4_url"])), "--tokenizer",
                  cfg["tokenizer_dir"], "--track", "ud_iq4_xs", "--engine-cmd", line)
     return lambda no_guard: base + (["--no-thinking-loop-guard"] if no_guard else [])

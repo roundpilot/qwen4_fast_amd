@@ -219,6 +219,8 @@ for i in range(n):
         print("ALL_DFLASH2_IDS:5,5,5,5")
     if mode in ("both", "hybrid-both") and i < PARITY_LINES.get(mode, n):
         print("[PARITY]  4/4 exact match (%s)" % ("DIFF" if mode == DIFF_MODE else "0-DIFF PASS"))
+if mode == CRASH_MODE:
+    sys.exit(3)
 """
 
 LONGCTX = """\
@@ -236,9 +238,9 @@ print("Needle: %d/%d" % (len(lengths), len(lengths)))
 
 
 class EngineBase(Base):
-    def engine(self, mismatch=False, accept=None, parity_lines=None, diff_mode=None):
+    def engine(self, mismatch=False, accept=None, parity_lines=None, diff_mode=None, crash_mode="-"):
         return self.double("engine", ENGINE, MISMATCH=mismatch, ACCEPT=accept, PARITY_LINES=parity_lines or {},
-                           DIFF_MODE=diff_mode)
+                           DIFF_MODE=diff_mode, CRASH_MODE=crash_mode)
 
     def setUp(self):
         super().setUp()
@@ -308,6 +310,10 @@ class GateA(EngineBase):
 
     def test_gate_a_one_diff_fails(self):
         rc, s, _ = self.run_cmd("gate-a", engine_exe=self.engine(diff_mode="both"))
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "short_both"))
+
+    def test_gate_a_engine_crash_after_parity_fails(self):
+        rc, s, _ = self.run_cmd("gate-a", engine_exe=self.engine(crash_mode="both"))
         self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "short_both"))
 
     def test_gate_a_missing_parity_line_fails(self):
@@ -456,7 +462,7 @@ class H2H(Base):
             if llama is not None:
                 extra.append("--sanity-llama")
                 cfg["llama_server_exe"] = self.double("llama", LLAMA, TOKENS=llama)
-            engine = self.double("engine", ENGINE, MISMATCH=False, ACCEPT=None, PARITY_LINES={}, DIFF_MODE=None) \
+            engine = self.double("engine", ENGINE, MISMATCH=False, ACCEPT=None, PARITY_LINES={}, DIFF_MODE=None, CRASH_MODE="-") \
                 if llama is not None else self.double("engine", "")
             with mock.patch.object(R, "BENCH_DIR", self.root), mock.patch.object(R, "POLL_S", 0.05):
                 rc, s, d = self.run_cmd("h2h", "--track", track, *extra, engine_exe=engine,

@@ -20,6 +20,7 @@ TYPES = {
     29: ("IQ1_M", 256, 56), 30: ("BF16", 1, 2),
 }
 PLE_OK = {20, 8, 30}
+MAX_DEPTH = 8
 PLE_NAME = "per_layer_token_embd.weight"
 _SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 
@@ -43,8 +44,11 @@ def _u64(f):
     return struct.unpack("<Q", _read(f, 8))[0]
 
 
-def _str(f):
-    return _read(f, _u64(f)).decode("utf-8", "replace")
+def _str(f, size):
+    n = _u64(f)
+    if f.tell() + n > size:
+        raise GgufError("truncated header")
+    return _read(f, n).decode("utf-8", "replace")
 
 
 def _seek(f, n, size):
@@ -53,7 +57,9 @@ def _seek(f, n, size):
     f.seek(n, 1)
 
 
-def _skip(f, t, size):
+def _skip(f, t, size, depth=0):
+    if depth > MAX_DEPTH:
+        raise GgufError(f"array nesting depth exceeds {MAX_DEPTH}")
     if t == 8:
         _seek(f, _u64(f), size)
     elif t == 9:
@@ -62,7 +68,7 @@ def _skip(f, t, size):
             _seek(f, n * struct.calcsize(_SCALARS[et]), size)
         else:
             for _ in range(n):
-                _skip(f, et, size)
+                _skip(f, et, size, depth + 1)
     elif t in _SCALARS:
         _seek(f, struct.calcsize(_SCALARS[t]), size)
     else:
@@ -87,9 +93,9 @@ def read_gguf(path):
         n_tensors, n_kv = _u64(f), _u64(f)
         kv = {}
         for _ in range(n_kv):
-            key, t = _str(f), _u32(f)
+            key, t = _str(f, fsize), _u32(f)
             if t == 8:
-                kv[key] = _str(f)
+                kv[key] = _str(f, fsize)
             elif t in _SCALARS:
                 fmt = _SCALARS[t]
                 kv[key] = struct.unpack(fmt, _read(f, struct.calcsize(fmt)))[0]
@@ -97,7 +103,7 @@ def read_gguf(path):
                 _skip(f, t, fsize)
         tensors = []
         for _ in range(n_tensors):
-            name = _str(f)
+            name = _str(f, fsize)
             dims = [_u64(f) for _ in range(_u32(f))]
             type_id, offset = _u32(f), _u64(f)
             tensors.append({"name": name, "type": type_id,
@@ -108,6 +114,8 @@ def read_gguf(path):
             raise GgufError(f"invalid general.alignment {alignment}")
         data_start = -(-f.tell() // alignment) * alignment
     shards = kv.get("split.count", 1)
+    if not isinstance(shards, int) or isinstance(shards, bool):
+        raise GgufError(f"invalid split.count {shards!r}")
     if shards > 1:
         raise GgufError(f"split GGUF: {shards} shards")
     for t in tensors:
