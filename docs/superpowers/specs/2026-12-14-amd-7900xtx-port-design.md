@@ -49,6 +49,7 @@ What this revision adds, plainly: the owner's baseline sits at long context with
 
 - Blackwell engine (`csrc/engine.cu`) and Metal engine. Not touched.
 - Other AMD cards, RDNA2, RDNA4, Linux, WSL, multi-GPU. gfx1100 on Windows only. **[Owner]** for the platform.
+- **[Owner, 2026-12-15]** Supported cards: every gfx1100 card runs the same build; the RX 7900 XTX is the target and the only card measured. RX 7900 XT (20 GB, 84 CUs, 800 GB/s): 3-bit track only (the 4-bit file does not fit), shorter context held in VRAM, longer context only through the planned host-RAM KV tier and at lower speed; expect it slower than the XTX (not measured). Radeon PRO W7900 (48 GB): runs, with room for 1M in VRAM. RX 7900 GRE (16 GB): does not fit. The engine sizes the KV cache from free VRAM at startup and never relies on Windows (WDDM) paging, which would silently move memory to system RAM at a fraction of the speed.
 - **[Owner]** Vision. Strata runs the mmproj on the CPU, so it does not touch GPU speed. May be added later.
 - CPU execution of experts (the AVX2 pool and doorbell in `cpu_moe_iq.hpp`). **[Call]** Cold experts read by the GPU from page-locked host memory are a different thing and remain a fallback at 512K (9.3).
 - All 13 GGML formats on the fast path. It covers the formats in the owner's GGUF and in the `iq3_xxs` track, nothing else until asked.
