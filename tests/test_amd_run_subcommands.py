@@ -1160,6 +1160,8 @@ class DayOne(P1BBase):
         self.assertEqual((rc, s["status"], s["results"]["verdicts"]["handoff"]), (0, "ok", "no_data"))
         self.assertIn("blind", s["results"]["errors"]["handoff"])
         self.assertEqual(s["results"]["verdicts"]["fresh"], "keep")
+        rc, s, _ = self.day_one(metrics=met(handoff={"acq_clean": False, "sees_stale": False}))
+        self.assertEqual((rc, s["results"]["verdicts"]["handoff"]), (0, "no_data"))
 
     def test_day_one_handoff_stale_behind_acquire_is_drop(self):
         rc, s, _ = self.day_one(metrics=met(handoff={"acq_clean": False, "meets_acq_1p1x": True}))
@@ -1381,6 +1383,10 @@ class Preflight(Base):
     def test_mixed_verify_bad_layers_stop_before_run(self):
         for lay in (os.path.join(self.d, "none.json"), self.cfg["trunk_gguf"]):
             self.stops(["mixed-plan", "--verify", "--layers", lay], engine_exe=self.double("engine", ""))
+
+    def test_experiments_without_ple_path_stops_before_run(self):
+        self.stops(["experiments"], drop=("ple_gguf",), engine_exe=self.double("engine", ""),
+                   selftest_exe=self.double("selftest", ""))
 
     def test_replay_missing_trace_dir_stops_before_run(self):
         self.stops(["replay", os.path.join(self.d, "a"), os.path.join(self.d, "b")])

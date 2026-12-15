@@ -23,6 +23,8 @@ If no artifact is available, build at home with `scripts/amd/build_home.ps1 -Hip
 
 Steps 8 and 9 need an artifact built after the Phase 1b collectors addendum; an older build stops them at the `caps` step.
 
+Steps 10 and 11 need the CI artifact built after revision 3 of that addendum, and `probes.json` must stay next to the programs. A folder built at home with `build_home.ps1` has no `probes.json`, so `day-one` then fails at `probes`, with every other verdict still listed.
+
 ## Config
 
 Copy `tools/amd/home_config.example.json` to `home.json` and fill in your paths. Paths with spaces are fine. The `gate_b` numbers are the quality bar; the two agreement numbers are still a proposal.
@@ -37,7 +39,10 @@ Copy `tools/amd/home_config.example.json` to `home.json` and fill in your paths.
 6. `python -m tools.amd.run gate-a --config home.json`, then `python -m tools.amd.run gate-b --config home.json`. Exactness and quality on the reference. The first `gate-b` downloads HumanEval and GSM8K from GitHub.
 7. 3-bit track: set `mixed_trunk_gguf` to the v3 GSQ-RCO-IQ3_XXS trunk and run `python -m tools.amd.run gate-b --config home.json --track mixed --baseline <the step 6 gate-b folder>`. Only if that fails the quality bar, build a mixed track instead: `python -m tools.amd.run mixed-plan --config home.json --share 0.42 --profile <step 3 folder>\heretic_v3.q4ep`, run the `llama-quantize` command it prints, then `python -m tools.amd.run mixed-plan --config home.json --verify --layers <that plan folder>\layers.json`, then `python -m tools.amd.run gate-b --config home.json --track mixed --baseline <the step 6 gate-b folder>`.
 8. `python -m tools.amd.run experiments --config home.json`. Checks first that the build has the new flags and checks. Then new risk checks, the prefill equality test and router recall, then a 30-minute mailbox soak. Use the desktop normally during the soak. `--quick` shortens it to 2 minutes.
+   The mailbox soak now reads the PLE file and holds 8 GiB of RAM; use the desktop normally, with a browser and a video open, and the display on the XTX.
 9. `python -m tools.amd.run tree-log --config home.json`. Logs every speculative tree on HumanEval and the chat prompts, then scores them offline.
+10. `python -m tools.amd.run day-one --config home.json`. No model needed. About fifteen minutes. It ends with a memory sweep that fills the card on purpose, so the desktop may slow down for a few seconds. Run it once on an idle desktop and once with a browser and a 4K video playing, and send both folders. `--no-paging` skips the sweep.
+11. `python -m tools.amd.run offline --config home.json`. Logs HumanEval and the chat prompts with extra fields, runs one 250K-token prompt, then scores everything offline. No number from this run is a speed.
 
 ## Good to know
 

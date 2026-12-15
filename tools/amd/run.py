@@ -17,7 +17,7 @@ import urllib.request
 import uuid
 from collections import namedtuple
 
-from tools.amd import gguf_inspect, trace, tree_oracle
+from tools.amd import gguf_inspect, offline, trace, tree_oracle
 from tools.gpu_mem import query_gpu_mem_mib
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -526,10 +526,11 @@ def cmd_gate_b(run, cfg, args):
 
 
 def _caps(run, cfg, tokens, names):
-    # an old engine ignores --caps and stops on its default model path, so its exit status is not checked
-    log = run.step("caps_engine", _launch(cfg["engine_exe"]) + ["--caps"], 60).log_path
-    have = next((ln.split()[1:] for ln in _grep(log, "AMD_CAPS ")), [])
-    listed = []
+    have, listed = [], []
+    if tokens:
+        # an old engine ignores --caps and stops on its default model path, so its exit status is not checked
+        log = run.step("caps_engine", _launch(cfg["engine_exe"]) + ["--caps"], 60).log_path
+        have = next((ln.split()[1:] for ln in _grep(log, "AMD_CAPS ")), [])
     if names:
         with open(run.step("caps_selftest", _launch(cfg["selftest_exe"]) + ["--list"], 60).log_path,
                   encoding="utf-8", errors="replace") as f:
@@ -546,6 +547,23 @@ def _caps(run, cfg, tokens, names):
     run.call("caps", check)
 
 
+def _humaneval(run, cfg, args, eng):
+    return run.step("code", _tool(cfg, "eval_accuracy", "--suite", "humaneval", "--configs", "CUSTOM",
+                                  "--mode", "dflash2", "--bin", cfg["engine_exe"], "--tokenizer", cfg["tokenizer_dir"],
+                                  "--out-prefix", os.path.join(run.dir, "code"),
+                                  *(["--he-limit", "20"] if args.quick else []),
+                                  *_engine_args(_engine_files(cfg) + ["--max-seq", "65536", *eng])),
+                    LONG_S, required=True)
+
+
+def _chat(run, cfg, mode, extra):
+    prose = [p["prompt"] for p in _suite().build_16_prompts() if p["category"] == "prose"]
+    ids, stops = _tokenize(run, cfg, "chat_tok", prose)
+    return run.step("chat", _engine(cfg) + ["--max-seq", "65536", "--max-new", "1024", "--mode", mode,
+                                            "--ids-file", ids, "--stop-ids", ",".join(map(str, stops)), *extra],
+                    LONG_S, required=True)
+
+
 def cmd_tree_log(run, cfg, args):
     _caps(run, cfg, ["trace-tree"], [])
     d = {k: os.path.join(run.dir, "tree_" + k) for k in ("code", "chat")}
@@ -553,22 +571,13 @@ def cmd_tree_log(run, cfg, args):
         os.makedirs(p)
     tree = lambda k: os.path.join(d[k], "tree.jsonl")
     logged = lambda k: os.path.isfile(tree(k)) and os.path.getsize(tree(k)) > 0
-    eng = _engine_files(cfg) + ["--max-seq", "65536", "--trace-tree", d["code"]]
-    code = run.step("code", _tool(cfg, "eval_accuracy", "--suite", "humaneval", "--configs", "CUSTOM",
-                                  "--mode", "dflash2", "--bin", cfg["engine_exe"], "--tokenizer", cfg["tokenizer_dir"],
-                                  "--out-prefix", os.path.join(run.dir, "code"),
-                                  *(["--he-limit", "20"] if args.quick else []), *_engine_args(eng)),
-                    LONG_S, required=True)
+    code = _humaneval(run, cfg, args, ["--trace-tree", d["code"]])
     if not logged("code"):
         return run.finish({}, "code", "tree_code/tree.jsonl: missing or empty")
     m = next(filter(None, (re.search(r"pass@1 = (\d+)/(\d+)", ln) for ln in _grep(code.log_path, "=> CUSTOM:"))),
              None)
     res = {"humaneval_solved": {"solved": int(m[1]), "total": int(m[2]), "source": "code.log"} if m else None}
-    prose = [p["prompt"] for p in _suite().build_16_prompts() if p["category"] == "prose"]
-    ids, stops = _tokenize(run, cfg, "chat_tok", prose)
-    chat = run.step("chat", _engine(cfg) + ["--max-seq", "65536", "--max-new", "1024", "--mode", "both",
-                                            "--ids-file", ids, "--stop-ids", ",".join(map(str, stops)),
-                                            "--trace-tree", d["chat"]], LONG_S, required=True)
+    chat = _chat(run, cfg, "both", ["--trace-tree", d["chat"]])
     lines = _grep(chat.log_path, "[PARITY]")
     res["parity"] = {"lines": lines, "expected": 4, "source": "chat.log",
                      "pass": chat.rc == 0 and len(lines) == 4 and all("0-DIFF PASS" in ln for ln in lines)}
@@ -584,7 +593,7 @@ def cmd_tree_log(run, cfg, args):
 
 # verdict name, selftest check, its target metric; pass is correctness only, a missed target is a drop
 _TARGETS = (("n4", "r5n", "meets_15pct"), ("n8", "r11c", "within_rate"), ("n1_tape", "r12", "meets_25pct"),
-            ("n2", "r1m", "meets_100us"))
+            ("n1_touch", "r12", "meets_touch_1p3x"), ("n2", "r1m", "meets_100us"))
 
 
 def _target(c, metric):
@@ -592,6 +601,17 @@ def _target(c, metric):
     err = "no line" if c is None else "pass false" if c.get("pass") is not True else \
         None if isinstance(val, bool) else "no " + metric
     return ("no_data" if err else "keep" if val else "drop"), err
+
+
+def _attempt(run, errors, failed, name, fn):
+    # one part's failure is recorded and the next part still runs
+    try:
+        return fn()
+    except Exception as e:
+        step, msg = e.args if isinstance(e, StepFailed) else (run.current or name, f"{type(e).__name__}: {e}")
+        run.current, run.done = None, False
+        failed.append(step)
+        errors[name] = f"{step}: {msg}"
 
 
 def _n5_compare(d):
@@ -619,16 +639,7 @@ def cmd_experiments(run, cfg, args):
     if checks.get("r0", {}).get("pass") is not True:
         return run.finish({"checks": checks}, failed="r0")
     errors, failed = {}, []
-
-    def attempt(name, fn):
-        # one experiment's failure is recorded and the next one still runs
-        try:
-            return fn()
-        except Exception as e:
-            step, msg = e.args if isinstance(e, StepFailed) else (run.current or name, f"{type(e).__name__}: {e}")
-            run.current, run.done = None, False
-            failed.append(step)
-            errors[name] = f"{step}: {msg}"
+    attempt = lambda name, fn: _attempt(run, errors, failed, name, fn)
 
     def traced(k, extra):
         d = os.path.join(run.dir, k)
@@ -660,8 +671,9 @@ def cmd_experiments(run, cfg, args):
                 "rounds": sum(s["kind"] == "verify" and "rr_hit" in s for s in tr), "source": "router/steps.jsonl"}
 
     res = {"n5": attempt("n5", n5), "router": attempt("router", router)}
-    attempt("r1m", lambda: logs.append(_selftest(run, "selftest_r1m", exe + ["--check", "r1m", "--minutes", str(minutes)],
-                                                  minutes * 60 + 900)))
+    # the PLE file as the host table, and 8 GiB held so it competes for RAM
+    r1m = exe + ["--check", "r1m", "--minutes", str(minutes), "--table", cfg["ple_gguf"], "--hold-mib", "8192"]
+    attempt("r1m", lambda: logs.append(_selftest(run, "selftest_r1m", r1m, minutes * 60 + 900)))
     checks, verdicts = _checks(logs), {}
     for v, c, metric in _TARGETS:
         verdicts[v], err = _target(checks.get(c), metric)
@@ -677,6 +689,158 @@ def cmd_experiments(run, cfg, args):
         "keep" if n5["equal"] and n5["snapshot_equal"] and n5["first_token_equal"] else "drop"
     verdicts["n1_expert"] = "no_data" if rt is None else "keep" if rt["recall"] >= 0.80 else "drop"
     run.finish({"checks": checks, **res, "verdicts": verdicts, "errors": errors}, failed[0] if failed else None)
+
+
+# day-one verdict, selftest check, its target metric; handoff and ntload have their own rules
+_DAY_ONE = (("wmma_peak", "r5", "meets_93tflops"), ("gemm_go", "cgemm", "meets_79tflops"),
+            ("gemm_go_10", "cgemm", "meets_74tflops"), ("gemm_floor", "cgemm", "meets_68tflops"),
+            ("f16_arm", "cgemm", "meets_f16_1p10"), ("ring", "cgemm", "meets_ring_1p10"),
+            ("fewcol", "dot2", "meets_6p4"), ("lut", "dot2", "lut_beats_reg"), ("dot2acc", "dot2", "dot2_beats_sudot4"),
+            ("k9_f16", "primeq", "f16_exact"), ("k9_dot2", "primeq", "dot2_exact"),
+            ("fresh", "handoff", "fresh_beats_acq"), ("phase", "phase", "meets_5pct"),
+            ("affinity", "hwid", "meets_readable"), ("setprio", "hwid", "has_setprio"),
+            ("paging", "paging", "meets_512k"), ("paging_1m", "paging", "meets_1m"))
+
+
+def _probes(path):
+    if not os.path.isfile(path):
+        return {"source": "missing"}
+    with open(path, encoding="utf-8") as f:
+        p = json.load(f)
+    if not isinstance(p, dict):
+        raise ValueError("probes.json: not an object")
+    return p
+
+
+def cmd_day_one(run, cfg, args):
+    _caps(run, cfg, [], ["dot2", "cgemm", "primeq", "handoff", "ntload", "phase", "iu4ord", "hwid", "paging"])
+    exe = _launch(cfg["selftest_exe"])
+    logs = [_selftest(run, "selftest", exe + ["--check", "r0,r5,cgemm,primeq,dot2,handoff,ntload,phase,iu4ord,hwid"],
+                      STEP_S)]
+    checks = _checks(logs)
+    if checks.get("r0", {}).get("pass") is not True:
+        return run.finish({"checks": checks}, failed="r0")
+    errors, failed, bad, verdicts = {}, [], set(), {}
+    path = os.path.join(os.path.dirname(os.path.abspath(cfg["selftest_exe"])), "probes.json")
+    probes = _attempt(run, errors, failed, "probes", lambda: run.call("probes", lambda: _probes(path)))
+    if probes == {"source": "missing"}:
+        errors["probes"] = f"no probes.json beside selftest_exe: {path}"
+        failed.append("probes")
+    # paging fills the card past the VRAM reserve on purpose, so it runs last
+    if not args.no_paging:
+        _attempt(run, errors, failed, "paging", lambda: logs.append(
+            _selftest(run, "paging", exe + ["--check", "paging", "--allow-overcommit"], STEP_S)))
+    checks = _checks(logs)
+
+    def target(c, metric):
+        if c == "paging" and args.no_paging:
+            return "no_data"
+        v, err = _target(checks.get(c), metric)
+        if err:
+            errors.setdefault(c, err)
+            bad.add(c)
+        return v
+
+    for v, c, metric in _DAY_ONE:
+        verdicts[v] = target(c, metric)
+    acq, seen, clean = (target("handoff", m) for m in ("meets_acq_1p1x", "sees_stale", "acq_clean"))
+    verdicts["handoff"] = "no_data" if "no_data" in (acq, seen, clean) or seen == "drop" else \
+        "drop" if clean == "drop" else acq
+    if seen == "drop" and clean != "no_data" and acq != "no_data":
+        errors.setdefault("handoff", "sees_stale false: the control read no stale word, so the test was blind")
+    nt = [target("ntload", m) for m in ("meets_1p3x", "meets_weights_ok")]
+    bits = (probes or {}).get("nt_bits")
+    # nt_bits [] means the builtin set no policy, so both cases ran the same code
+    verdicts["ntload"] = "no_data" if bits is None else "drop" if bits == [] else \
+        "no_data" if "no_data" in nt else "keep" if nt == ["keep", "keep"] else "drop"
+    target("iu4ord", "pairs_same_position")
+    iu4, cg = checks.get("iu4ord"), checks.get("cgemm")
+    g = [verdicts[k] for k in ("wmma_peak", "gemm_go", "gemm_floor")]
+    goal = "no_data" if "no_data" in g else "stop" if "drop" in (g[0], g[2]) else \
+        "stretch" if g[1] == "keep" else "short"
+    if bad - {"paging"}:
+        failed.insert(0, "selftest")
+    if "paging" in bad:
+        failed.append("paging")
+    run.finish({"checks": checks, "probes": probes, "verdicts": verdicts, "exact_prefill_goal": goal,
+                "nongemm_budget_pct": {"value": (cg.get("metrics") or {}).get("nongemm_budget_pct"),
+                                       "source": cg["source"]} if cg else None,
+                "iu4_pairing": {**{k: (iu4.get("metrics") or {}).get(k) for k in ("pair_of", "pairs_same_position")},
+                                "source": iu4["source"]} if iu4 else None,
+                "errors": errors}, failed[0] if failed else None)
+
+
+IDX_TOKENS, IDX_TAIL, IDX_MODULES = 250000, 1024, 1300
+
+
+def _idx_ids(run, cfg):
+    # gate-a's long prompt, cut to 250,000 tokens; the tail keeps the question and the chat template's end
+    bench = _suite()
+    path, _ = _tokenize(run, cfg, "idx_tok",
+                        [bench._build_codebase_context(IDX_MODULES) + "\n\n" + bench._LONG_QUESTIONS["code"]])
+    with open(path, encoding="utf-8") as f:
+        ids = f.readline().strip().split(",")
+    if len(ids) < IDX_TOKENS:
+        raise ValueError(f"idx_tok.ids: {len(ids)} tokens, fewer than {IDX_TOKENS}")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(",".join(ids[:IDX_TOKENS - IDX_TAIL] + ids[-IDX_TAIL:]) + "\n")
+    return path
+
+
+def _union(d):
+    recs = tree_oracle.read_tree(d)
+    return offline.union_sim(recs, offline._folds(recs))
+
+
+def cmd_offline(run, cfg, args):
+    _caps(run, cfg, ["trace-tree", "tree-experts", "dump-idx"], [])
+    d = {k: os.path.join(run.dir, k) for k in ("trace_code", "trace_chat", "dump_idx")}
+    for p in d.values():
+        os.makedirs(p)
+    errors, failed, res, verdicts = {}, [], {}, {}
+    attempt = lambda name, fn: _attempt(run, errors, failed, name, fn)
+
+    def logged(k, files, fn):
+        # a run that leaves a log missing has failed, as one that exits non-zero has
+        fn()
+        for f in files:
+            p = os.path.join(d[k], f)
+            if not os.path.isfile(p) or not os.path.getsize(p):
+                raise ValueError(f"{k}/{f}: missing or empty")
+        return True
+
+    flags = lambda k: ["--trace-tree", d[k], "--trace", d[k], "--trace-u", "--trace-tree-experts"]
+    logs = ("tree.jsonl", "steps.jsonl")
+    ok = {"code": attempt("code", lambda: logged("trace_code", logs,
+                                                 lambda: _humaneval(run, cfg, args, flags("trace_code")))),
+          "chat": attempt("chat", lambda: logged("trace_chat", logs,
+                                                 lambda: _chat(run, cfg, "dflash2", flags("trace_chat"))))}
+    dumps = [f"idx_q{q}_p{p}.json" for p in (65536, 245760) for q in (0, 9)]
+    if not args.quick:
+        ok["idx"] = attempt("idx", lambda: logged("dump_idx", dumps, lambda: run.step(
+            "idx", _engine(cfg) + ["--max-seq", "262144", "--mode", "nospec", "--max-new", "8",
+                                   "--ids-file", _idx_ids(run, cfg), "--dump-idx", d["dump_idx"],
+                                   "--dump-idx-at", "65536,245760"], LONG_S, required=True)))
+
+    def analyse(name, src, ready, fn):
+        # an analysis of a failed or skipped run gives no_data and adds no error of its own
+        r = attempt(name, lambda: run.call(name, fn)) if ready else None
+        res[name] = {**r, "source": src} if r is not None else None
+        if name != "classes":
+            verdicts[name] = r["verdict"] if r else "no_data"
+
+    for k in ("code", "chat"):
+        t, src = d["trace_" + k], f"trace_{k}/tree.jsonl"
+        analyse("anchor_" + k, src, ok[k], lambda t=t, k=k: offline.anchor_hits(tree_oracle.read_tree(t), domain=k))
+        analyse("shortlist_" + k, [src, f"trace_{k}/steps.jsonl"], ok[k],
+                lambda t=t: offline.shortlist_coverage(tree_oracle.read_tree(t), trace.read_trace(t)))
+        analyse("union_" + k, src, ok[k], lambda t=t: _union(t))
+    for name, fn in (("pq", "pq_fraction"), ("overlap", "rule_overlap"), ("kvunion", "kv_union")):
+        analyse(name, "dump_idx", ok.get("idx"), lambda fn=fn: getattr(offline, fn)(d["dump_idx"]))
+    iq3 = cfg.get("iq3_gguf") or cfg["trunk_gguf"]
+    analyse("entropy", iq3, True, lambda: offline.iq3_entropy(iq3))
+    analyse("classes", cfg["trunk_gguf"], True, lambda: offline.tensor_classes(cfg["trunk_gguf"]))
+    run.finish({**res, "verdicts": verdicts, "errors": errors}, failed[0] if failed else None)
 
 
 def _mixed_keys(a):
@@ -1068,6 +1232,8 @@ SUBCOMMANDS = {
     "replay": (_replay_keys, cmd_replay),
     "tree-log": (ENGINE_KEYS + ["tokenizer_dir"], cmd_tree_log),
     "experiments": (ENGINE_KEYS + ["tokenizer_dir", "selftest_exe"], cmd_experiments),
+    "day-one": (["selftest_exe"], cmd_day_one),
+    "offline": (ENGINE_KEYS + ["tokenizer_dir"], cmd_offline),
 }
 
 
@@ -1077,7 +1243,9 @@ def main(argv=None):
     ap.add_argument("paths", nargs="*", help="replay: REF CAND trace directories")
     ap.add_argument("--config", required=True)
     ap.add_argument("--quick", action="store_true",
-                    help="risk, experiments: soak for 2 minutes; tree-log: 20 HumanEval problems")
+                    help="risk, experiments: soak for 2 minutes; tree-log, offline: 20 HumanEval problems; "
+                         "offline: no 250K-token run")
+    ap.add_argument("--no-paging", action="store_true", help="day-one: skip the memory sweep")
     ap.add_argument("--profile", help="mixed-plan: R10 expert profile")
     ap.add_argument("--share", type=float, help="mixed-plan: share of expert layers at 3 bits")
     ap.add_argument("--verify", action="store_true", help="mixed-plan: check the quantised file")
