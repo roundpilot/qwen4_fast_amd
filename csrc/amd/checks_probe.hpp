@@ -17,26 +17,29 @@ __global__ __launch_bounds__(256) void k_amd_iu4_probe(int* out) {
 }
 
 // hwid: thread 0 of each workgroup stores HW_REG_HW_ID1 and a stored marker; workgroup 0 also stores whether each builtin exists.
-__global__ __launch_bounds__(256) void k_amd_hwid(uint32_t* out, uint32_t* avail) {
-    if (threadIdx.x != 0) return;
+__global__ __launch_bounds__(256) void k_amd_hwid(uint32_t* out, uint32_t* avail, uint64_t hold_ticks) {
+    const uint64_t t0 = (uint64_t)wall_clock64();
+    if (threadIdx.x == 0) {
 #if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_s_getreg)
-    out[2 * blockIdx.x] = __builtin_amdgcn_s_getreg((31 << 11) | 23);  // HW_REG_HW_ID1 (id 23), offset 0, width 32
-    const uint32_t has_getreg = 1;
+        out[2 * blockIdx.x] = __builtin_amdgcn_s_getreg((31 << 11) | 23);  // HW_REG_HW_ID1 (id 23), offset 0, width 32
+        const uint32_t has_getreg = 1;
 #else
-    out[2 * blockIdx.x] = 0;
-    const uint32_t has_getreg = 0;
+        out[2 * blockIdx.x] = 0;
+        const uint32_t has_getreg = 0;
 #endif
 #if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_s_setprio)
-    __builtin_amdgcn_s_setprio(0);
-    const uint32_t has_setprio = 1;
+        __builtin_amdgcn_s_setprio(0);
+        const uint32_t has_setprio = 1;
 #else
-    const uint32_t has_setprio = 0;
+        const uint32_t has_setprio = 0;
 #endif
-    out[2 * blockIdx.x + 1] = 1;
-    if (blockIdx.x == 0) {
-        avail[0] = has_getreg;
-        avail[1] = has_setprio;
+        out[2 * blockIdx.x + 1] = 1;
+        if (blockIdx.x == 0) {
+            avail[0] = has_getreg;
+            avail[1] = has_setprio;
+        }
     }
+    while ((uint64_t)wall_clock64() - t0 < hold_ticks) {}  // every wave stays for the hold, so the whole grid is resident at once
 }
 
 static Res iu4ord(Ctx& x) {
@@ -63,9 +66,13 @@ static Res iu4ord(Ctx& x) {
 }
 
 static Res hwid(Ctx& x) {
-    constexpr int LAUNCHES = 1000, WINDOW = 100;
+    constexpr int LAUNCHES = 1000, WINDOW = 100, HOLD_US = 200;
     Res r;
     const int n = occ_grid(x, k_amd_hwid, 256);
+    int clock_khz = 0;
+    HIPCK(hipDeviceGetAttribute(&clock_khz, hipDeviceAttributeWallClockRate, x.dev));
+    if (clock_khz <= 0) throw Fail{"no wall clock rate"};
+    const uint64_t hold = (uint64_t)clock_khz * HOLD_US / 1000;
     const size_t words = (size_t)LAUNCHES * n * 2;
     size_t fr = 0, tot = 0;
     HIPCK(hipMemGetInfo(&fr, &tot));
@@ -73,7 +80,8 @@ static Res hwid(Ctx& x) {
     DMem out(words * 4), avail(8);
     HIPCK(hipMemset(out.p, 0, out.n));
     HIPCK(hipMemset(avail.p, 0xFF, avail.n));  // neither 0 nor 1 until the kernel writes it
-    for (int l = 0; l < LAUNCHES; ++l) timed(x, [&] { k_amd_hwid<<<n, 256>>>(out.as<uint32_t>() + (size_t)l * n * 2, avail.as<uint32_t>()); });
+    for (int l = 0; l < LAUNCHES; ++l)
+        timed(x, [&] { k_amd_hwid<<<n, 256>>>(out.as<uint32_t>() + (size_t)l * n * 2, avail.as<uint32_t>(), hold); });
     const std::vector<uint32_t> got = download<uint32_t>(out, words), av = download<uint32_t>(avail, 2);
     if (av[0] > 1 || av[1] > 1) throw Fail{"no builtin word"};
     std::vector<uint32_t> v((size_t)LAUNCHES * n);
@@ -87,7 +95,7 @@ static Res hwid(Ctx& x) {
     std::string runs;
     for (const q4amd::HwidRun& u : h.runs)
         runs += (runs.empty() ? "{" : ", {") + J().i("lo", u.lo).i("width", u.width).i("distinct", u.distinct).s + "}";
-    r.m.b("has_getreg", has_getreg).b("has_setprio", av[1] == 1).i("occ", x.occ).i("workgroups", n).i("launches", LAUNCHES)
+    r.m.b("has_getreg", has_getreg).b("has_setprio", av[1] == 1).i("occ", x.occ).i("workgroups", n).i("launches", LAUNCHES).i("hold_us", HOLD_US)
         .i("distinct_values", h.distinct_values).i("field_or", h.field_or).i("field_and", h.field_and).i("varying_mask", h.varying_mask)
         .raw("runs", "[" + runs + "]").b("stable", h.stable).b("meets_readable", has_getreg && h.varying_mask != 0 && h.stable);
     r.pass = (stored || !has_getreg) && x.longest <= 250;
