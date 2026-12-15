@@ -63,7 +63,6 @@ for x in d[1:]:
 # the registry's checks with no device: R0, then a stub's "not built" or a built check's refusal; r* names keep the R label
 # a task that builds a check deletes its own line from stubs (blank lines keep parallel deletions from conflicting)
 stubs=(
-  r1m
 
 
   dot2
@@ -135,6 +134,11 @@ bad table_mib_and_file "use --table or --table-mib, not both" --check r1m --tabl
 for v in '' abc -1 65537 4294967297 ' 5' +5 5m; do
   bad "--hold-mib '$v'" "--hold-mib expects an integer from 0 to 65536" --check r1m --hold-mib "$v"
 done
+
+# r1m: --minutes is checked as for r1b; with no device a missing --table is refused, never opened or created
+bad r1m_minutes_0 "--minutes expects an integer from 1 to 1440" --check r1m --minutes 0
+n=$((n + 1)); out=$("$exe" --check r1m --minutes 1 --table /nonexistent 2>/dev/null); rc=$?
+[ "$rc" -eq 1 ] && [ ! -e /nonexistent ] && case "$out" in '{"check": "R1m", "pass": false, "metrics": {}, "note": "refused: '*) ;; *) false ;; esac || fail "r1m with a missing table: rc $rc: $out"
 
 for v in '' abc 0 1441 4294967297 ' 5' +5 5m; do
   bad "--minutes '$v'" "--minutes expects an integer from 1 to 1440" --check r1b --minutes "$v"
