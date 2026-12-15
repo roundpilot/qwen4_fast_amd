@@ -71,7 +71,6 @@ stubs=(
 
   cgemm
 
-  primeq
 
   handoff
 
