@@ -166,11 +166,15 @@ class Risk(Base):
             line["metrics"].update(minutes=int(arg("--minutes")), aborts=R1B_ABORTS)
             line["pass"] = R1B_ABORTS == 0
         print(json.dumps(line))
+    for c in checks:
+        if c in TEARDOWN:
+            sys.exit(TEARDOWN[c])
     sys.exit(0 if all(c != "r1b" or R1B_ABORTS == 0 for c in checks) else 1)
     """
 
-    def selftest(self, no_r0=False, aborts=0, r0_pass=True):
+    def selftest(self, no_r0=False, aborts=0, r0_pass=True, teardown=None):
         return self.double("selftest", self.SELFTEST, NO_R0=no_r0, R1B_ABORTS=aborts, R0_PASS=r0_pass,
+                           TEARDOWN=teardown or {},
                            LONGEST={"r5": 12.5, "r1b": 40.0, "r11": 0.4})
 
     def test_risk_passes_and_records_metrics(self):
@@ -199,6 +203,13 @@ class Risk(Base):
             st = self.double("selftest_rc", RC_SELFTEST, RC=code)
             rc, s, _ = self.run_cmd("risk", "--quick", selftest_exe=st)
             self.assertEqual((rc, s["failed_step"]), (1, "selftest"))
+            self.assertIn(f"rc {code}", s["error"])
+
+    def test_risk_teardown_exit_with_all_checks_passing_fails_step(self):
+        for key, code, step in (("r0", 1, "selftest"), ("r1b", 1, "selftest_r1b"), ("r1b", 2, "selftest_r1b")):
+            st = self.selftest(teardown={key: code})
+            rc, s, _ = self.run_cmd("risk", "--quick", selftest_exe=st)
+            self.assertEqual((rc, s["failed_step"]), (1, step), (key, code))
             self.assertIn(f"rc {code}", s["error"])
 
     def test_risk_fails_when_r0_does_not_pass(self):
@@ -720,6 +731,9 @@ for c in checks:
     if c == "r1m":
         m["minutes"] = int(arg("--minutes"))
     print(json.dumps({"check": "R" + c[1:], "pass": PASS.get(c, True), "metrics": m, "note": ""}))
+for c in checks:
+    if c in TEARDOWN:
+        sys.exit(TEARDOWN[c])
 sys.exit(0 if all(PASS.get(c, True) for c in checks) else 1)
 """
 
@@ -838,9 +852,9 @@ class TreeLog(P1BBase):
 
 
 class Experiments(P1BBase):
-    def experiments(self, *argv, omit=(), no_line=(), passes=None, metrics=None, **eng):
+    def experiments(self, *argv, omit=(), no_line=(), passes=None, metrics=None, teardown=None, **eng):
         st = self.double("selftest_p1b", SELFTEST_P1B, OMIT=list(omit), NO_LINE=list(no_line), PASS=passes or {},
-                         METRICS=metrics or MET)
+                         METRICS=metrics or MET, TEARDOWN=teardown or {})
         return self.run_cmd("experiments", *argv, engine_exe=self.p1b_engine(**eng), selftest_exe=st)
 
     def test_experiments_records_checks_and_verdicts(self):
@@ -950,6 +964,18 @@ class Experiments(P1BBase):
             rc, s, _ = self.run_cmd("experiments", engine_exe=self.p1b_engine(), selftest_exe=st)
             self.assertEqual((rc, s["failed_step"]), (1, "selftest"))
             self.assertIn(f"rc {code}", s["error"])
+
+    def test_experiments_teardown_exit_with_all_checks_passing_fails_step(self):
+        rc, s, _ = self.experiments(teardown={"r0": 1})
+        self.assertEqual((rc, s["failed_step"]), (1, "selftest"))
+        self.assertIn("rc 1", s["error"])
+
+    def test_experiments_unexpected_r1m_exit_code_records_error(self):
+        for code in (1, 2):
+            rc, s, _ = self.experiments(teardown={"r1m": code})
+            self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "selftest_r1m"), code)
+            self.assertIn(f"rc {code}", s["results"]["errors"]["r1m"])
+            self.assertEqual(s["results"]["verdicts"]["n2"], "no_data")
 
     def test_experiments_continues_after_one_crash(self):
         rc, s, _ = self.experiments(crash="--trace-router")

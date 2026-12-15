@@ -60,14 +60,22 @@ class ServeArgvNt(unittest.TestCase):
            "dflash": "d f.gguf", "tokenizer_dir": ".", "qwen4_url": "http://127.0.0.1:18080"}
 
     def test_nt_quoting_round_trips_through_serve_nt_parser(self):
-        import shlex
+        from tests.test_serve_amd_greedy import run_main
+        from tools import serve
+
+        class NtOs:
+            name = "nt"
+
+            def __getattr__(self, k):
+                return getattr(os, k)
+
         with mock.patch.object(R.os, "name", "nt"):
             argv = R._serve_argv(self.CFG, "trunk_gguf", 65536)(False)
             want = R._engine(self.CFG, "trunk_gguf") + ["--max-seq", "65536", "--kv", "int4", "--serve-stdin"]
         line = argv[argv.index("--engine-cmd") + 1]
         self.assertTrue(line.startswith('"'))
-        parts = shlex.split(line, posix=False)
-        got = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a for a in parts]
+        with mock.patch.object(serve, "os", NtOs()):
+            got, _ = run_main(["--engine-cmd", line])
         self.assertEqual(got, want)
 
     def test_nt_double_quote_argument_rejected(self):

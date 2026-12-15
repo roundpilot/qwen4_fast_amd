@@ -310,6 +310,16 @@ def _checks(logs):
     return checks
 
 
+def _selftest(run, name, argv, timeout_s):
+    res = run.step(name, argv, timeout_s, ok_rc=SELFTEST_RC)
+    emitted = _checks([res])
+    # rc 1 means a check failed; all passing with rc 1 is a teardown failure
+    if res.rc == 1 and emitted and all(c.get("pass") is True for c in emitted.values()):
+        run._fail(name, "rc 1")
+        raise StepFailed(name, "rc 1")
+    return res
+
+
 def _risk_finish(run, checks, failed):
     kern = [(c["metrics"]["longest_kernel_ms"], k, c["source"]) for k, c in checks.items()
             if isinstance(c.get("metrics"), dict) and isinstance(c["metrics"].get("longest_kernel_ms"), (int, float))]
@@ -320,12 +330,11 @@ def _risk_finish(run, checks, failed):
 
 def cmd_risk(run, cfg, args):
     exe, minutes = _launch(cfg["selftest_exe"]), 2 if args.quick else 30
-    logs = [run.step("selftest", exe + ["--check", "r0,r1,r2,r3a,r3b,r4,r5,r11"], STEP_S, ok_rc=SELFTEST_RC)]
+    logs = [_selftest(run, "selftest", exe + ["--check", "r0,r1,r2,r3a,r3b,r4,r5,r11"], STEP_S)]
     checks = _checks(logs)
     if checks.get("r0", {}).get("pass") is not True:
         return _risk_finish(run, checks, "r0")
-    logs.append(run.step("selftest_r1b", exe + ["--check", "r1b", "--minutes", str(minutes)], minutes * 60 + 900,
-                        ok_rc=SELFTEST_RC))
+    logs.append(_selftest(run, "selftest_r1b", exe + ["--check", "r1b", "--minutes", str(minutes)], minutes * 60 + 900))
     checks = _checks(logs)
     bad = [k for k in ("r1b", "r3a", "r5", "r11") if checks.get(k, {}).get("pass") is not True]
     _risk_finish(run, checks, bad[0] if bad else None)
@@ -605,7 +614,7 @@ def _n5_compare(d):
 def cmd_experiments(run, cfg, args):
     _caps(run, cfg, ["trace-router", "pf-elide-last", "pf-head"], ["r5n", "r11c", "r12", "r1m"])
     exe, minutes, bench = _launch(cfg["selftest_exe"]), 2 if args.quick else 30, _suite()
-    logs = [run.step("selftest", exe + ["--check", "r0,r5n,r11c,r12"], STEP_S, ok_rc=SELFTEST_RC)]
+    logs = [_selftest(run, "selftest", exe + ["--check", "r0,r5n,r11c,r12"], STEP_S)]
     checks = _checks(logs)
     if checks.get("r0", {}).get("pass") is not True:
         return run.finish({"checks": checks}, failed="r0")
@@ -651,8 +660,8 @@ def cmd_experiments(run, cfg, args):
                 "rounds": sum(s["kind"] == "verify" and "rr_hit" in s for s in tr), "source": "router/steps.jsonl"}
 
     res = {"n5": attempt("n5", n5), "router": attempt("router", router)}
-    attempt("r1m", lambda: logs.append(run.step("selftest_r1m", exe + ["--check", "r1m", "--minutes", str(minutes)],
-                                                minutes * 60 + 900, ok_rc=SELFTEST_RC)))
+    attempt("r1m", lambda: logs.append(_selftest(run, "selftest_r1m", exe + ["--check", "r1m", "--minutes", str(minutes)],
+                                                  minutes * 60 + 900)))
     checks, verdicts = _checks(logs), {}
     for v, c, metric in _TARGETS:
         verdicts[v], err = _target(checks.get(c), metric)
