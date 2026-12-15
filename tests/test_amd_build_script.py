@@ -42,6 +42,13 @@ class BuildScriptTest(unittest.TestCase):
         self.assertNotIn("powershell -", job)
         self.assertEqual(job.count("LASTEXITCODE"), 4)
 
+    def test_probes_copied_before_hashing(self):
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertLess(text.index('"$out\\probes.json"'), text.index("SHA256SUMS.txt"))
+        job = WORKFLOW.read_text(encoding="utf-8").split("\n  hip-windows:")[1]
+        self.assertIn("-Probes probes\\probes.json", job)
+        self.assertLess(job.index("name: Probe report from the Windows build"), job.index("name: Build executables"))
+
     def test_hashes_recursive_and_script_hardened(self):
         text = SCRIPT.read_text(encoding="utf-8")
         self.assertRegex(text, r"Get-ChildItem \$out -File -Recurse")

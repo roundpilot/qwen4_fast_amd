@@ -286,19 +286,13 @@ jobs:
           Remove-Item rocm.tar.gz
           Get-ChildItem $env:HIP_PATH | Select-Object -ExpandProperty Name
 
-      - name: Build executables
-        shell: cmd
-        run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          pwsh -NoProfile -Command "& scripts\amd\build_home.ps1 -HipPath $env:HIP_PATH -BuildNote ('rocm: therock 7.10.0 gfx110X dgpu, ' + (Split-Path $env:ROCM_URL -Leaf) + ', sha256 ' + $env:ROCM_SHA256); exit $LASTEXITCODE"
-
       - name: Get the Linux probe report
         uses: actions/download-artifact@v4
         with:
           name: probes
-          path: build/amd
+          path: probes
 
-      # Overwrites it with this build's own facts when the SDK ships llvm-objdump beside its clang
+      # Overwrites it with the Windows compiler's own facts when the SDK ships llvm-objdump beside its clang
       - name: Probe report from the Windows build
         shell: cmd
         run: |
@@ -308,8 +302,14 @@ jobs:
           if not exist "%CLDIR%\llvm-objdump.exe" (echo No llvm-objdump.exe beside the SDK clang: probes.json stays the Linux one & exit /b 0)
           "%CLDIR%\clang++.exe" -x hip -O3 -fno-fast-math -ffp-contract=off -DQ4_AMD_HIP --offload-arch=gfx1100 -fhip-fp32-correctly-rounded-divide-sqrt -std=c++17 -Icsrc "-I%HIP_PATH%\include" -Werror=ignored-attributes --cuda-device-only --no-gpu-bundle-output -c csrc\amd\selftest_amd.cpp -o selftest_amd.co || exit /b 1
           "%CLDIR%\llvm-objdump.exe" -d -C --no-show-raw-insn --mcpu=gfx1100 selftest_amd.co > selftest_amd.s || exit /b 1
-          python -m tools.amd.probe_report selftest_amd.s --source windows --out build\amd\probes.json || exit /b 1
-          type build\amd\probes.json
+          python -m tools.amd.probe_report selftest_amd.s --source windows --out probes\probes.json || exit /b 1
+          type probes\probes.json
+
+      - name: Build executables
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          pwsh -NoProfile -Command "& scripts\amd\build_home.ps1 -HipPath $env:HIP_PATH -BuildNote ('rocm: therock 7.10.0 gfx110X dgpu, ' + (Split-Path $env:ROCM_URL -Leaf) + ', sha256 ' + $env:ROCM_SHA256) -Probes probes\probes.json; exit $LASTEXITCODE"
 
       - name: Run test_gguf_trunk self-test
         shell: pwsh

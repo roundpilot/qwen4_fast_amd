@@ -1,5 +1,5 @@
 # Builds the AMD executables into build\amd. Run from an x64 VS 2022 developer prompt; installs nothing.
-param([string]$HipPath, [string]$BuildNote)
+param([string]$HipPath, [string]$BuildNote, [string]$Probes)
 $ErrorActionPreference = 'Stop'
 
 if (-not $HipPath) { $HipPath = $env:HIP_PATH }
@@ -39,6 +39,12 @@ foreach ($name in 'rocblas', 'hipblaslt') {
     Get-ChildItem $src -File | Where-Object { $_.Name -notmatch 'gfx' -or $_.Name -match 'gfx1100' } |
         Copy-Item -Destination "$out\$name\library"
     if (-not (Get-ChildItem "$out\$name\library" -File -Filter '*gfx1100*')) { Write-Error "No gfx1100 files in $name library"; exit 1 }
+}
+
+# CI passes the probe report so the checksum list covers it; a home build has none
+if ($Probes) {
+    if (-not (Test-Path $Probes)) { Write-Error "Probe report not found: $Probes"; exit 1 }
+    Copy-Item $Probes "$out\probes.json"
 }
 
 $commit = 'unknown'
