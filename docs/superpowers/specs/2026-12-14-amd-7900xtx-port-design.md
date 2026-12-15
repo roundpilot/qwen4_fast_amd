@@ -23,6 +23,19 @@ What this revision adds, plainly: the owner's baseline sits at long context with
 
 ## 2. Goals
 
+0. **[Owner, non-negotiable, 2026-12-15]** Floor: the qwen4_fast RTX 4090 page (24 GB, sm_89), on the same 3-bit IQ3_XXS track and the same prompts:
+
+   | Metric | Floor on the 7900 XTX |
+   |---|---|
+   | HumanEval-164 average with DFlash2 | 780 tok/s |
+   | Raw decode (T=1) | 178 tok/s |
+   | Peak output | 1,230 tok/s |
+   | Prompt prefill (2K) | 12,069 tok/s |
+   | Max context | 1M (4-bit KV) |
+   | HumanEval-164 solved | 148/164 or better |
+   | Gate A | 164/164 0-diff |
+
+   The RTX 4080 page (151 / 615 / 780 tok/s, prefill 6,974, 256K) is the comparison below it, not a target. The owner asks for new techniques, designed by Fable and Gemini, to reach this floor. Prefill is the hardest item: the 4090 has about five times the XTX's INT8 matrix rate.
 1. **[Owner]** +100% to +200% over the owner's Strata setup (section 10.4 defines it exactly: decode 171 to 224 tok/s, prefill 2,000 to 2,430 tok/s). The multiple is computed against a Strata run in the same session with the owner's exact configuration. The absolute aim from the first brief stands beside it and is not lowered by a weak Strata run: decode 420 to 630 tok/s, prefill 4,800 to 7,200 tok/s.
 2. **[Owner]** The multiple must hold at 256K context and beyond; 512K must work.
 3. **[Owner]** The workload is coding and chat. The multiple is judged on those categories (mapping in 10.4); every category is still reported.
