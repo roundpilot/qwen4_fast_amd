@@ -18,6 +18,11 @@ inline uint64_t fnv1a64(const void* p, size_t n, uint64_t seed = 0xcbf29ce484222
     return seed;
 }
 
+// --snap-save: the first step at or past snap_at; with a drafter and snap_df its window must be complete and end at cur_pos.
+inline bool snap_due(bool armed, bool done, int cur_pos, int snap_at, bool has_dflash, bool snap_df, bool df_window, int df_ctx_len) {
+    return armed && !done && cur_pos >= snap_at && !(has_dflash && snap_df && (!df_window || df_ctx_len != cur_pos));
+}
+
 class TraceWriter {
 public:
     TraceWriter() = default;
