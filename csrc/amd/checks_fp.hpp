@@ -2,8 +2,28 @@
 #pragma once
 #include "amd/fast/fp_case.hpp"
 #include "amd/fast/fp_launch.hpp"
+#include "amd/fast/fp_prod.hpp"
 
 namespace fp = q4amd::fp;
+
+// Spill-report probes (Task 49), never launched: each product body with the runtime type switch, rows in tiles of 32.
+__global__ __launch_bounds__(fp::FP_BLOCK) void k_amd_fp_probe_c8(const fp::FpW* w, int T, const fp::FpQ8* x, float* y) {
+    __shared__ uint32_t lds[fp::FP_LDS_WORDS];
+    const int row0 = (int)blockIdx.x * 32, xs = (int)(w->k / 32);
+    float* yt = y + (size_t)row0 * 8;
+    switch (T) {
+        case 1: fp::fp_rows_c8<1>(*w, row0, 32, x, xs, yt, lds); break;
+        case 2: fp::fp_rows_c8<2>(*w, row0, 32, x, xs, yt, lds); break;
+        case 3: case 4: fp::fp_rows_c8<4>(*w, row0, 32, x, xs, yt, lds); break;
+        default: fp::fp_rows_c8<8>(*w, row0, 32, x, xs, yt, lds); break;
+    }
+}
+
+__global__ __launch_bounds__(fp::FP_BLOCK) void k_amd_fp_probe_w16(const fp::FpW* w, const int* tok, int n_tok, const fp::FpQ8* x, float* y) {
+    __shared__ uint32_t lds[fp::FP_LDS_WORDS];
+    const int row0 = (int)blockIdx.x * 32;
+    fp::fp_rows_w16(*w, row0, 32, tok, n_tok, x, (int)(w->k / 32), y + (size_t)row0 * n_tok, lds);
+}
 
 // One kind's fpk entry.
 struct FpKindInfo {
