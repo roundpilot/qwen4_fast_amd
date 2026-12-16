@@ -1625,7 +1625,7 @@ static Res not_built(Ctx&) { return Res{false, J(), "not built"}; }
 #include "amd/checks_probe.hpp"
 #include "amd/checks_paging.hpp"
 #include "amd/checks_fp.hpp"
-static constexpr auto frames = not_built;  // Task 61 replaces this line with #include "amd/checks_frames.hpp"
+#include "amd/checks_frames.hpp"
 
 // ---------------------------------------------------------------- main
 
