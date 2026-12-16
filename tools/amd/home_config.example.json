@@ -12,6 +12,7 @@
   "llama_server_exe": "C:/llama/llama-server.exe",
   "llama_quantize_exe": "C:/llama/llama-quantize.exe",
   "mixed_trunk_gguf": "C:/models/trunk_mixed.gguf",
+  "iq3_gguf": "C:/models/trunk_iq3_xxs.gguf",
   "standard_v1_corpus": "C:/strata/bench/prompts/standard-v1",
   "python": "python",
   "gate_b": {"max_fewer_fast": 2, "max_fewer_lighter": 4, "top1_min_pct": 96.0, "kld_max": 0.03}

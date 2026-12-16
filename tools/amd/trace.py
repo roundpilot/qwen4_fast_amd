@@ -46,6 +46,8 @@ def read_snapshot_header(path):
         ver, kv_mode, cur_pos, max_seq, n = struct.unpack_from("<IIQQI", hdr, 8)
         if ver != 1:
             raise ValueError("%s: unsupported snapshot version %d" % (path, ver))
+        if 64 + 48 * n > os.path.getsize(path):
+            raise ValueError("%s: section table of %d entries extends past end of file" % (path, n))
         ents = f.read(48 * n)
         if len(ents) < 48 * n:
             raise ValueError("%s: truncated section table" % path)
@@ -112,19 +114,28 @@ def compare(ref, cand, exact):
                 break
         return res
     per_step, missing, checked, adiff, hdiff, rowdiff, nonfinite = [], 0, 0, 0, {}, 0, 0
+    overlap, disjoint = [], 0
     for i in range(n):
         r, c = ref[i], cand[i]
         worst = None
         shape = [[len(x) for x in s.get(k, [])] for s in (r, c) for k in ("top64_ids", "top64_logits")]
-        if shape[0] != shape[2] or shape[1] != shape[3]:
+        if shape[0] != shape[2] or shape[1] != shape[3] or shape[0] != shape[1] or shape[2] != shape[3]:
             rowdiff += 1
+        ov = None
         for ri, rl, ci, cl in zip(r.get("top64_ids", []), r.get("top64_logits", []),
                                   c.get("top64_ids", []), c.get("top64_logits", [])):
+            if len(ri) != len(rl) or len(ci) != len(cl):
+                continue
             if not all(map(math.isfinite, rl + cl)):
                 nonfinite += 1
                 continue
             cmap = dict(zip(ci, cl))
             rmap = dict(zip(ri, rl))
+            top8 = sorted(rmap, key=rmap.get, reverse=True)[:8]
+            row_ov = len(set(rmap) & set(cmap))
+            ov = row_ov if ov is None else min(ov, row_ov)
+            if row_ov == 0 or 2 * sum(k in cmap for k in top8) < len(top8):
+                disjoint += 1
             missing += len(set(rmap) ^ set(cmap))
             both = [abs(rmap[k] - cmap[k]) for k in rmap if k in cmap]
             if both:
@@ -134,6 +145,7 @@ def compare(ref, cand, exact):
                 if top[0] - top[1] > MARGIN:
                     checked += 1
                     adiff += _argmax(ri, rl) != _argmax(ci, cl)
+        overlap.append(ov)
         if worst is not None:
             per_step.append(worst)
         rh, ch = r.get("hash", {}), c.get("hash", {})
@@ -142,9 +154,9 @@ def compare(ref, cand, exact):
                 hdiff[k] = hdiff.get(k, 0) + 1
     res["worst_abs"] = max(per_step, default=0.0)
     res["median_abs"] = statistics.median(per_step) if per_step else 0.0
-    res.update({"row_mismatch": rowdiff, "nonfinite": nonfinite, "missing_ids": missing, "argmax_checked": checked, "argmax_diff": adiff,
+    res.update({"row_mismatch": rowdiff, "nonfinite": nonfinite, "missing_ids": missing, "overlap": overlap, "disjoint_rows": disjoint, "argmax_checked": checked, "argmax_diff": adiff,
                 "hash_diffs": hdiff})
-    if res["worst_abs"] > WORST or res["median_abs"] > MEDIAN or adiff or rowdiff or nonfinite:
+    if res["worst_abs"] > WORST or res["median_abs"] > MEDIAN or adiff or rowdiff or nonfinite or disjoint:
         res["pass"] = False
     return res
 
@@ -160,9 +172,14 @@ def round_stats(tr):
                     hist[min(9, max(0, int(v * 10)))] += 1
                 else:
                     nonfinite += 1
+    rr = [s for s in tr if s.get("kind") == "verify" and "rr_hit" in s and "rr_act" in s]
+    hit = [sum(col) for col in zip(*(s["rr_hit"] for s in rr))]
+    act = [sum(col) for col in zip(*(s["rr_act"] for s in rr))]
     return {"tokens_per_round": statistics.mean(acc) if acc else None,
             "u_mean": [statistics.mean(col) for col in zip(*us)],
-            "conf_hist": hist, "conf_nonfinite": nonfinite}
+            "conf_hist": hist, "conf_nonfinite": nonfinite,
+            "router_recall": sum(hit) / sum(act) if sum(act) else None,
+            "router_recall_per_layer": [h / a if a else None for h, a in zip(hit, act)]}
 
 
 def main(argv=None):

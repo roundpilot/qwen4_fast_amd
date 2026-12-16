@@ -33,10 +33,18 @@ inline const BandPlan BANDS[3] = {
     {"512k_mixed", 524288, 2, 22.3},
 };
 
+constexpr uint64_t ALLOC_GRANULE = 64 << 10;  // selftest r4 allocates in multiples of this
+
+// A band's need in bytes, rounded up to ALLOC_GRANULE.
+inline uint64_t band_need_bytes(double need_gib) {
+    const uint64_t n = (uint64_t)(need_gib * (double)(1ull << 30));
+    return (n + ALLOC_GRANULE - 1) & ~(ALLOC_GRANULE - 1);
+}
+
 inline uint64_t plan_alloc_bytes(uint64_t free_bytes, double need_gib) {
     const uint64_t reserve = (uint64_t)VRAM_RESERVE_MIB << 20;
     if (free_bytes <= reserve) return 0;
-    const uint64_t need = (uint64_t)(need_gib * (double)(1ull << 30));
+    const uint64_t need = band_need_bytes(need_gib);
     const uint64_t avail = free_bytes - reserve;
     return need < avail ? need : avail;
 }

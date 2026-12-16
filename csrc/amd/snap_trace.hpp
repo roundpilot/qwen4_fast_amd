@@ -1,5 +1,6 @@
 // Host-only step-trace and snapshot writers; formats are in the AMD plan's "Shared formats".
 #pragma once
+#include <bitset>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -24,8 +25,8 @@ public:
     TraceWriter& operator=(const TraceWriter&) = delete;
     ~TraceWriter() { if (fp_) std::fclose(fp_); }
 
-    bool open(const std::string& dir, std::string& err) {
-        const std::string path = dir + "/steps.jsonl";
+    bool open(const std::string& dir, std::string& err, const char* name = "steps.jsonl") {
+        const std::string path = dir + "/" + name;
         if (fp_) std::fclose(fp_);
         fp_ = std::fopen(path.c_str(), "wb");
         if (!fp_) { err = "cannot open " + path; return false; }
@@ -63,14 +64,19 @@ public:
     void hash(const char* name, uint64_t h) {
         char b[24];
         std::snprintf(b, sizeof b, "%016llx", (unsigned long long)h);
+        hash_text(name, b);
+    }
+    // A "hash" entry that is plain text needing no JSON escaping, such as a reason the hash was skipped.
+    void hash_text(const char* name, const char* text) {
         if (!hashes_.empty()) hashes_ += ", ";
-        hashes_ += std::string("\"") + name + "\": \"" + b + "\"";
+        hashes_ += std::string("\"") + name + "\": \"" + text + "\"";
     }
     void ints(const char* key, const int* v, int n) {
         key_(key); line_ += '[';
         for (int i = 0; i < n; ++i) { if (i) line_ += ", "; line_ += std::to_string(v[i]); }
         line_ += ']';
     }
+    void num(const char* key, long long v) { key_(key); line_ += std::to_string(v); }
     // v must be plain text that needs no JSON escaping
     void str(const char* key, const char* v) { key_(key); line_ += '"'; line_ += v; line_ += '"'; }
     void floats(const char* key, const float* v, int n) {
@@ -98,6 +104,45 @@ private:
     std::string line_, hashes_;
 };
 
+// Parent of each verify node: the drafter tree's below 8 when given, else the chain; never reads past tree_parent8[7].
+inline void tree_parents(int* out, int n, const int8_t* tree_parent8) {
+    for (int i = 0; i < n; ++i) out[i] = i == 0 ? -1 : (tree_parent8 && i < 8) ? (int)tree_parent8[i] : i - 1;
+}
+
+// One tree.jsonl record ("Tree log" in the plan); n is at most 128, cand_ids is null on a lookup round, ex is n x 40 x 8 or null.
+inline void tree_record(TraceWriter& t, const char* kind, int pos, int prompt, int n, const int64_t* tok, const int8_t* tree_parent8,
+                        const int64_t* verify, const int64_t* cand_ids, const float* cand_logits, const int64_t* out_ids, int accepted,
+                        const int* ex = nullptr) {
+    int par[128];
+    tree_parents(par, n, tree_parent8);
+    t.begin(kind, pos, n);
+    t.num("prompt", prompt);
+    t.ids("tok", tok, n);
+    t.ints("parent", par, n);
+    t.ids("verify", verify, n);
+    if (cand_ids) {
+        t.ids("cand_ids", cand_ids, 7 * 16);
+        t.floats("cand_logits", cand_logits, 7 * 16);
+    }
+    t.ids("out_ids", out_ids, accepted);
+    if (ex) t.ints("ex", ex, n * 320);
+    t.end(accepted, 0);
+}
+
+// "Per-node experts": out[(i * 40 + L) * 8 + j] for n nodes from the engine's slots, layer L at L * slot and node i at i * 8.
+inline void tree_experts(int* out, const int* slots, int n, size_t slot) {
+    for (int i = 0; i < n; ++i)
+        for (int L = 0; L < 40; ++L) std::memcpy(out + (i * 40 + L) * 8, slots + L * slot + i * 8, 8 * sizeof(int));
+}
+
+// One layer's rr_act (distinct ids in act[0..n)) and rr_hit (those also in pred[0..n)); ids are experts 0..255, others throw.
+inline void router_recall(const int* act, const int* pred, int n, int& hit, int& act_n) {
+    std::bitset<256> a, p;
+    for (int i = 0; i < n; ++i) { a.set((size_t)act[i]); p.set((size_t)pred[i]); }
+    act_n = (int)a.count();
+    hit = (int)(a & p).count();
+}
+
 struct SnapSection { std::string name; const void* data; uint64_t nbytes; };
 struct SnapHeader { uint32_t version = 0, kv_mode = 0; uint64_t cur_pos = 0, max_seq = 0; uint32_t n_sections = 0; };
 struct SnapEntry { char name[24]; uint64_t offset, nbytes, fnv; };
@@ -111,6 +156,36 @@ inline bool pad(FILE* f, uint64_t n) {
     return put(f, z, (size_t)n);
 }
 }  // namespace detail
+
+// One --dump-idx pair ("Indexer dump"): <dir>/idx_q<layer>_p<at>.bin, then the .json with the step's pos and each section's place.
+inline bool idx_dump_write(const std::string& dir, int layer, int at, int pos, int groups, int queries, const int8_t* keys,
+                           const float* key_scales, const int8_t* q, const float* q_scales, const float* scores,
+                           const int32_t* selected, std::string& err) {
+    const std::string base = dir + "/idx_q" + std::to_string(layer) + "_p" + std::to_string(at);
+    const uint64_t g = (uint64_t)groups, n = (uint64_t)queries;
+    const char* names[6] = {"keys", "key_scales", "queries", "query_scales", "scores", "selected"};
+    const void* data[6] = {keys, key_scales, q, q_scales, scores, selected};
+    const uint64_t len[6] = {g * 128, g * 4, n * 4 * 128, n * 4 * 4, n * g * 4, n * 512 * 4};
+    std::string js = "{\"groups\": " + std::to_string(groups) + ", \"queries\": " + std::to_string(queries) +
+                     ", \"pos\": " + std::to_string(pos) + ", \"sections\": {";
+    FILE* f = std::fopen((base + ".bin").c_str(), "wb");
+    bool ok = f != nullptr;
+    uint64_t off = 0;
+    for (int i = 0; i < 6; ++i) {
+        ok = ok && detail::put(f, data[i], (size_t)len[i]);
+        js += std::string(i ? ", \"" : "\"") + names[i] + "\": {\"offset\": " + std::to_string(off) + ", \"length\": " +
+              std::to_string(len[i]) + "}";
+        off += len[i];
+    }
+    if (f && std::fclose(f) != 0) ok = false;
+    if (!ok) { err = "cannot write " + base + ".bin"; return false; }
+    js += "}}\n";
+    f = std::fopen((base + ".json").c_str(), "wb");
+    ok = f && detail::put(f, js.data(), js.size());
+    if (f && std::fclose(f) != 0) ok = false;
+    if (!ok) err = "cannot write " + base + ".json";
+    return ok;
+}
 
 inline bool snapshot_write(const std::string& path, uint32_t kv_mode, uint64_t cur_pos, uint64_t max_seq,
                            const std::vector<SnapSection>& secs, std::string& err) {

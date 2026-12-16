@@ -64,6 +64,29 @@ class T(unittest.TestCase):
         self.assertEqual(r["status"], "unsupported")
         self.assertIn("Q6_K", r["errors"][0])
 
+    def raw(self, body):
+        with open(self.p, "wb") as f:
+            f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + body)
+
+    def test_huge_string_length_is_gguf_error(self):
+        self.raw(struct.pack("<Q", 1 << 62) + b"k")
+        with self.assertRaises(g.GgufError):
+            g.read_gguf(self.p)
+
+    def test_split_count_wrong_type_is_gguf_error(self):
+        for body in (_s("split.count") + struct.pack("<I", 8) + _s("2"),
+                     _s("split.count") + struct.pack("<I", 7) + b"\x01",
+                     _s("split.count") + struct.pack("<If", 6, 2.0)):
+            self.raw(body)
+            with self.assertRaises(g.GgufError):
+                g.read_gguf(self.p)
+
+    def test_nested_array_depth_is_bounded(self):
+        arr = struct.pack("<IQ", 9, 1) * 40 + struct.pack("<IQ", 4, 0)
+        self.raw(_s("a") + struct.pack("<I", 9) + arr)
+        with self.assertRaisesRegex(g.GgufError, "depth"):
+            g.read_gguf(self.p)
+
     def test_blk40_listed_not_rejected(self):
         make_gguf(self.p, [("blk.40.attn_q.weight", 0, [4], 16)])
         self.assertEqual(g.read_gguf(self.p)["tensors"][0]["name"], "blk.40.attn_q.weight")

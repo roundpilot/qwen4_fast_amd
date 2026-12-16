@@ -32,6 +32,59 @@ def make_exe(path, rc):
     return path
 
 
+class ServeArgv(unittest.TestCase):
+    def test_engine_cmd_round_trips_through_serve_parser(self):
+        from tests.test_serve_amd_greedy import run_main
+        for name in ("My Dir", "o'brien", "it's a 'dir", "'lead", "tr'ail'", "caf\u00e9 \u65e5\u672c's \u00fcber"):
+            base = os.path.join(tempfile.gettempdir(), name)
+            cfg = {"engine_exe": os.path.join(base, "q4 amd.exe"), "trunk_gguf": os.path.join(base, "m's.gguf"),
+                   "ple_gguf": os.path.join(base, "p.gguf"), "dflash": os.path.join(base, "d f.gguf"),
+                   "tokenizer_dir": base, "qwen4_url": "http://127.0.0.1:18080"}
+            argv = R._serve_argv(cfg, "trunk_gguf", 65536)(False)
+            line = argv[argv.index("--engine-cmd") + 1]
+            cmd, _ = run_main(["--engine-cmd", line])
+            self.assertEqual(cmd, R._engine(cfg) + ["--max-seq", "65536", "--kv", "int4", "--serve-stdin"], name)
+
+    def test_engine_cmd_round_trips_bare_apostrophe_args(self):
+        from tests.test_serve_amd_greedy import run_main
+        for exe in ("'ab'", "'ab", "ab'", "'a b'", "\u00e9'x'"):
+            cfg = {"engine_exe": exe, "trunk_gguf": "m.gguf", "ple_gguf": "p.gguf", "dflash": "d.gguf",
+                   "tokenizer_dir": ".", "qwen4_url": "http://127.0.0.1:18080"}
+            argv = R._serve_argv(cfg, "trunk_gguf", 65536)(False)
+            cmd, _ = run_main(["--engine-cmd", argv[argv.index("--engine-cmd") + 1]])
+            self.assertEqual(cmd[0], exe)
+
+
+class ServeArgvNt(unittest.TestCase):
+    CFG = {"engine_exe": "C:\\My Dir\\q4 amd.exe", "trunk_gguf": "C:\\m's\\t.gguf", "ple_gguf": "p.gguf",
+           "dflash": "d f.gguf", "tokenizer_dir": ".", "qwen4_url": "http://127.0.0.1:18080"}
+
+    def test_nt_quoting_round_trips_through_serve_nt_parser(self):
+        from tests.test_serve_amd_greedy import run_main
+        from tools import serve
+
+        class NtOs:
+            name = "nt"
+
+            def __getattr__(self, k):
+                return getattr(os, k)
+
+        with mock.patch.object(R.os, "name", "nt"):
+            argv = R._serve_argv(self.CFG, "trunk_gguf", 65536)(False)
+            want = R._engine(self.CFG, "trunk_gguf") + ["--max-seq", "65536", "--kv", "int4", "--serve-stdin"]
+        line = argv[argv.index("--engine-cmd") + 1]
+        self.assertTrue(line.startswith('"'))
+        with mock.patch.object(serve, "os", NtOs()):
+            got, _ = run_main(["--engine-cmd", line])
+        self.assertEqual(got, want)
+
+    def test_nt_double_quote_argument_rejected(self):
+        cfg = {**self.CFG, "engine_exe": 'C:\\a"b.exe'}
+        with mock.patch.object(R.os, "name", "nt"):
+            with self.assertRaises(ValueError):
+                R._serve_argv(cfg, "trunk_gguf", 65536)
+
+
 class T(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
@@ -270,6 +323,16 @@ class T(unittest.TestCase):
         self.assertEqual(env["files"]["engine_exe"]["sha256"],
                          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         self.assertEqual((env["gpu_mem_mib_idle"], env["gpus"][0]["name"]), (512, "RX"))
+
+    def test_env_hashes_iq3_gguf(self):
+        iq3 = os.path.join(self.d, "iq3.gguf")
+        with open(iq3, "wb") as f:
+            f.write(b"abc")
+        with mock.patch.object(R, "_ps_json", return_value=None), mock.patch.object(R, "_git_head", return_value=None), \
+                mock.patch.object(R, "query_gpu_mem_mib", return_value=None):
+            env = ORIG_COLLECT_ENV({"iq3_gguf": iq3})
+        self.assertEqual(env["files"]["iq3_gguf"], {"path": iq3, "size": 3,
+                                                    "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"})
 
 
 if __name__ == "__main__":

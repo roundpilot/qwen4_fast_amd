@@ -1,4 +1,4 @@
-// CPU-only test for csrc/amd/snap_trace.hpp; with --emit <dir> it writes steps.jsonl and s.q4snap for tools.amd.trace.
+// CPU-only test for csrc/amd/snap_trace.hpp; with --emit <dir> it writes steps.jsonl, tree.jsonl and s.q4snap for tools.amd.
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
@@ -8,6 +8,10 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#if defined(__unix__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "amd/snap_trace.hpp"
 
@@ -41,6 +45,7 @@ static void write_trace(const std::string& dir, std::string& err) {
     t.ids("in_ids", nullptr, 0);
     t.ints("u", u, 3);
     t.str("u_path", "non_fused");
+    t.hash_text("idx_keys_rows", "skipped on tree verify");
     t.end(2, 2.0);
     const float nf[3] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
     t.begin("nospec", 26, 0);
@@ -48,6 +53,36 @@ static void write_trace(const std::string& dir, std::string& err) {
     t.floats("dbg", nf, 3);
     t.end(0, 1.0);
 }
+
+// tree, linear and lookup rounds of one prompt; out_ids follow tools.amd.tree_oracle's walk
+static void write_tree(const std::string& dir, std::string& err) {
+    TraceWriter t;
+    if (!t.open(dir, err, "tree.jsonl")) return;
+    int64_t ci[112]; float cl[112];
+    for (int i = 0; i < 112; ++i) { ci[i] = 1000 + i; cl[i] = (float)(16 - i % 16); }
+    std::vector<int> ex(8 * 320);
+    for (size_t k = 0; k < ex.size(); ++k) ex[k] = (int)(k % 256);
+    const int8_t tr[8] = {-1, 0, 0, 2, 2, 0, 5, 5};
+    const int64_t t0[8] = {100, 11, 12, 21, 22, 13, 31, 32}, v0[8] = {12, 7, 22, 7, 50, 7, 7, 7}, o0[3] = {12, 22, 50};
+    tree_record(t, "tree", 40, 0, 8, t0, tr, v0, ci, cl, o0, 3, ex.data());
+    const int64_t t1[6] = {50, 60, 61, 62, 63, 64}, v1[6] = {60, 61, 62, 99, 1, 2}, o1[4] = {60, 61, 62, 99};
+    tree_record(t, "linear", 43, 0, 6, t1, nullptr, v1, ci, cl, o1, 4, ex.data());
+    int64_t t2[16], v2[16];
+    for (int i = 0; i < 16; ++i) { t2[i] = i ? 69 + i : 99; v2[i] = 70 + i; }
+    v2[4] = 5;
+    const int64_t o2[5] = {70, 71, 72, 73, 5};
+    tree_record(t, "lookup", 47, 0, 16, t2, nullptr, v2, nullptr, nullptr, o2, 5);
+}
+
+#if defined(__unix__)
+// Eight bytes that end where a PROT_NONE page starts, so reading a ninth faults.
+static int8_t* guarded8() {
+    const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    void* m = mmap(nullptr, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED || mprotect((uint8_t*)m + pg, pg, PROT_NONE) != 0) return nullptr;
+    return (int8_t*)m + pg - 8;
+}
+#endif
 
 static std::string slurp(const std::string& p) {
     std::ifstream f(p, std::ios::binary);
@@ -74,6 +109,7 @@ int main(int argc, char** argv) {
         fs::create_directories(argv[2], mk);
         std::string err;
         write_trace(argv[2], err);
+        if (err.empty()) write_tree(argv[2], err);
         std::vector<std::vector<uint8_t>> b;
         if (err.empty() && !snapshot_write(std::string(argv[2]) + "/s.q4snap", 1, 25, 4096, sample_sections(b), err)) {}
         if (!err.empty()) { std::fprintf(stderr, "emit failed: %s\n", err.c_str()); return 1; }
@@ -101,9 +137,123 @@ int main(int argc, char** argv) {
         for (int i = 1; i < 64; ++i) exp += ", " + std::to_string(64 - i);
         exp += "]], \"hash\": {\"gdn_state\": \"0123456789abcdef\", \"kv_rows\": \"0000000000000001\"}, \"accepted\": 1, \"ms\": 5.31}\n";
         exp += "{\"step\": 1, \"kind\": \"draft\", \"pos\": 25, \"n\": 2, \"in_ids\": [5, 6], \"conf\": [0.5, 0.25], \"hash\": {}, \"accepted\": 0, \"ms\": 1.5}\n";
-        exp += "{\"step\": 2, \"kind\": \"verify\", \"pos\": 25, \"n\": 0, \"in_ids\": [], \"u\": [7, 8, 9], \"u_path\": \"non_fused\", \"hash\": {}, \"accepted\": 2, \"ms\": 2}\n";
+        exp += "{\"step\": 2, \"kind\": \"verify\", \"pos\": 25, \"n\": 0, \"in_ids\": [], \"u\": [7, 8, 9], \"u_path\": \"non_fused\", \"hash\": {\"idx_keys_rows\": \"skipped on tree verify\"}, \"accepted\": 2, \"ms\": 2}\n";
         exp += "{\"step\": 3, \"kind\": \"nospec\", \"pos\": 26, \"n\": 0, \"in_ids\": [], \"dbg\": [NaN, Infinity, -Infinity], \"hash\": {}, \"accepted\": 0, \"ms\": 1}\n";
         CHECK(slurp(dir + "/steps.jsonl") == exp, "trace text exact");
+
+        TraceWriter t;
+        CHECK(t.open(dir, err, "tree.jsonl"), "open tree.jsonl");
+        const int64_t tok[2] = {5, 6}, ver[2] = {6, 9};
+        tree_record(t, "lookup", 7, 3, 2, tok, nullptr, ver, nullptr, nullptr, ver, 2);
+        t.begin("tree", 9, 0);
+        t.num("prompt", -4);
+        t.end(0, 0);
+        CHECK(slurp(dir + "/tree.jsonl") ==
+                  "{\"step\": 0, \"kind\": \"lookup\", \"pos\": 7, \"n\": 2, \"prompt\": 3, \"tok\": [5, 6], \"parent\": [-1, 0], "
+                  "\"verify\": [6, 9], \"out_ids\": [6, 9], \"hash\": {}, \"accepted\": 2, \"ms\": 0}\n"
+                  "{\"step\": 1, \"kind\": \"tree\", \"pos\": 9, \"n\": 0, \"prompt\": -4, \"hash\": {}, \"accepted\": 0, \"ms\": 0}\n",
+              "tree text exact");
+        CHECK(slurp(dir + "/steps.jsonl") == exp, "named open leaves steps.jsonl alone");
+    }
+    {
+        int out[128];
+        bool ok = true;
+        tree_parents(out, 8, nullptr);
+        for (int i = 0; i < 8; ++i) ok = ok && out[i] == i - 1;
+        CHECK(ok, "no tree, n 8: chain");
+        tree_parents(out, 128, nullptr);
+        CHECK(out[0] == -1 && out[1] == 0 && out[127] == 126, "no tree, n 128: chain");
+
+        const int8_t tr[8] = {-1, 0, 0, 2, 2, 0, 5, 5};
+        int8_t plain[8];
+        int8_t* p8 = plain;
+#if defined(__unix__)
+        p8 = guarded8();
+        CHECK(p8 != nullptr, "guard page");
+        if (!p8) p8 = plain;
+#endif
+        std::memcpy(p8, tr, 8);
+        tree_parents(out, 8, p8);
+        ok = true;
+        for (int i = 0; i < 8; ++i) ok = ok && out[i] == tr[i];
+        CHECK(ok, "tree, n 8: unchanged");
+        for (int& v : out) v = 77;
+        tree_parents(out, 6, p8);
+        ok = out[6] == 77;
+        for (int i = 0; i < 6; ++i) ok = ok && out[i] == tr[i];
+        CHECK(ok, "tree, n 6: its first six");
+        tree_parents(out, 16, p8);  // on the guard page a read past element 7 faults
+        ok = true;
+        for (int i = 0; i < 16; ++i) ok = ok && out[i] == (i < 8 ? tr[i] : i - 1);
+        CHECK(ok, "tree, n 16: tree below 8, chain from 8");
+    }
+    {
+        // two tokens: actual union {0..11}, predicted union {0..3, 8, 9, 20..23, 30..35}
+        const int act[16] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 8, 9, 10, 11};
+        const int pred[16] = {0, 1, 2, 3, 20, 21, 22, 23, 8, 9, 30, 31, 32, 33, 34, 35};
+        int hit = -1, n = -1;
+        router_recall(act, pred, 16, hit, n);
+        CHECK(n == 12 && hit == 6, "router recall: unions over two tokens");
+        router_recall(act, pred, 8, hit, n);
+        CHECK(n == 8 && hit == 4, "router recall: first token only");
+        router_recall(act, act, 16, hit, n);
+        CHECK(n == 12 && hit == 12, "router recall: exact prediction");
+    }
+    {
+        // engine slots: layer L at L * slot, node i at i * 8, slot of max_verify_T 3; node i, layer L, slot j holds 1000 * L + 10 * i + j
+        const size_t slot = 3 * 8;
+        std::vector<int> s(40 * slot, -1), ex(2 * 320, -2);
+        for (int L = 0; L < 40; ++L)
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 8; ++j) s[L * slot + i * 8 + j] = 1000 * L + 10 * i + j;
+        tree_experts(ex.data(), s.data(), 2, slot);
+        bool ok = true;
+        for (int i = 0; i < 2; ++i)
+            for (int L = 0; L < 40; ++L)
+                for (int j = 0; j < 8; ++j) ok = ok && ex[(i * 40 + L) * 8 + j] == 1000 * L + 10 * i + j;
+        CHECK(ok && ex[639] == 39017, "tree experts: node, layer, slot order");
+
+        TraceWriter a, b;
+        std::string err;
+        const int64_t tok[2] = {5, 6}, ver[2] = {6, 9};
+        int64_t ci[112]; float cl[112];
+        for (int k = 0; k < 112; ++k) { ci[k] = k; cl[k] = 0.5f; }
+        CHECK(a.open(dir, err, "ex.jsonl") && b.open(dir, err, "noex.jsonl"), "open ex files");
+        tree_record(a, "linear", 7, 0, 2, tok, nullptr, ver, ci, cl, ver, 2, ex.data());
+        tree_record(b, "linear", 7, 0, 2, tok, nullptr, ver, ci, cl, ver, 2);
+        std::string want = slurp(dir + "/noex.jsonl"), exs = ", \"ex\": [";
+        for (int k = 0; k < 640; ++k) exs += (k ? ", " : "") + std::to_string(ex[k]);
+        const size_t h = want.find(", \"hash\"");
+        CHECK(h != std::string::npos, "record has hash");
+        if (h != std::string::npos) want.insert(h, exs + "]");
+        CHECK(slurp(dir + "/ex.jsonl") == want, "ex after out_ids, record otherwise unchanged");
+    }
+    {
+        // 3 groups, 2 queries; the step at 12 dumped for position 10
+        int8_t k[3 * 128], q[2 * 512];
+        float ks[3] = {0.5f, 1.0f, 2.0f}, qs[8], sc[6];
+        int32_t sel[2 * 512];
+        for (int i = 0; i < 384; ++i) k[i] = (int8_t)(i - 128);
+        for (int i = 0; i < 1024; ++i) { q[i] = (int8_t)(i * 7); sel[i] = i; }
+        for (int i = 0; i < 8; ++i) qs[i] = 0.125f * (float)i;
+        for (int i = 0; i < 6; ++i) sc[i] = i < 3 ? (float)i : -1e30f;
+        std::string err;
+        CHECK(idx_dump_write(dir, 9, 10, 12, 3, 2, k, ks, q, qs, sc, sel, err), "idx dump write");
+        CHECK(slurp(dir + "/idx_q9_p10.json") ==
+                  "{\"groups\": 3, \"queries\": 2, \"pos\": 12, \"sections\": {"
+                  "\"keys\": {\"offset\": 0, \"length\": 384}, \"key_scales\": {\"offset\": 384, \"length\": 12}, "
+                  "\"queries\": {\"offset\": 396, \"length\": 1024}, \"query_scales\": {\"offset\": 1420, \"length\": 32}, "
+                  "\"scores\": {\"offset\": 1452, \"length\": 24}, \"selected\": {\"offset\": 1476, \"length\": 4096}}}\n",
+              "idx json exact");
+        const std::string bin = slurp(dir + "/idx_q9_p10.bin");
+        CHECK(bin.size() == 5572 && !std::memcmp(bin.data(), k, 384) && !std::memcmp(bin.data() + 384, ks, 12) &&
+                  !std::memcmp(bin.data() + 396, q, 1024) && !std::memcmp(bin.data() + 1420, qs, 32) &&
+                  !std::memcmp(bin.data() + 1452, sc, 24) && !std::memcmp(bin.data() + 1476, sel, 4096),
+              "idx bin sections in order");
+        CHECK(bin.size() == 5572 && (uint8_t)bin[387] == 0x3F && (uint8_t)bin[1480] == 1, "idx bin little-endian");
+        err.clear();
+        CHECK(!idx_dump_write(dir + "/nope", 0, 10, 12, 3, 2, k, ks, q, qs, sc, sel, err) && err.find("nope") != std::string::npos,
+              "idx dump to a missing dir fails and names it");
     }
     {
         TraceWriter t; std::string err;

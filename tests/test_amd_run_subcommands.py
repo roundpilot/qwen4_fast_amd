@@ -10,6 +10,8 @@ from unittest import mock
 
 from tests.test_amd_gguf_inspect import make_gguf
 from tests.test_amd_run import make_exe
+from tests.test_amd_tree_oracle import prompt_recs, write
+from tools.amd import offline as O
 from tools.amd import run as R
 
 SAME_FILE = R.SAME
@@ -143,6 +145,15 @@ class Tokenize(Base):
         self.assertEqual(stops, [7])
 
 
+RC_SELFTEST = """\
+if "--list" in argv:
+    print("r0 r1 r1b r1m r2 r3a r3b r4 r5 r5n r11 r11c r12")
+    sys.exit(0)
+print(json.dumps({"check": "R0", "pass": True, "metrics": {}, "note": ""}))
+sys.exit(RC)
+"""
+
+
 class Risk(Base):
     SELFTEST = """\
     checks = arg("--check").split(",")
@@ -156,11 +167,15 @@ class Risk(Base):
             line["metrics"].update(minutes=int(arg("--minutes")), aborts=R1B_ABORTS)
             line["pass"] = R1B_ABORTS == 0
         print(json.dumps(line))
+    for c in checks:
+        if c in TEARDOWN:
+            sys.exit(TEARDOWN[c])
     sys.exit(0 if all(c != "r1b" or R1B_ABORTS == 0 for c in checks) else 1)
     """
 
-    def selftest(self, no_r0=False, aborts=0, r0_pass=True):
+    def selftest(self, no_r0=False, aborts=0, r0_pass=True, teardown=None):
         return self.double("selftest", self.SELFTEST, NO_R0=no_r0, R1B_ABORTS=aborts, R0_PASS=r0_pass,
+                           TEARDOWN=teardown or {},
                            LONGEST={"r5": 12.5, "r1b": 40.0, "r11": 0.4})
 
     def test_risk_passes_and_records_metrics(self):
@@ -183,6 +198,20 @@ class Risk(Base):
         self.assertNotIn("r0", s["results"]["checks"])
         self.assertEqual(s["failed_step"], "r0")
         self.assertEqual([x["name"] for x in s["steps"]], ["selftest"])
+
+    def test_risk_unexpected_selftest_exit_code_fails_step(self):
+        for code in (2, 3, 139):
+            st = self.double("selftest_rc", RC_SELFTEST, RC=code)
+            rc, s, _ = self.run_cmd("risk", "--quick", selftest_exe=st)
+            self.assertEqual((rc, s["failed_step"]), (1, "selftest"))
+            self.assertIn(f"rc {code}", s["error"])
+
+    def test_risk_teardown_exit_with_all_checks_passing_fails_step(self):
+        for key, code, step in (("r0", 1, "selftest"), ("r1b", 1, "selftest_r1b"), ("r1b", 2, "selftest_r1b")):
+            st = self.selftest(teardown={key: code})
+            rc, s, _ = self.run_cmd("risk", "--quick", selftest_exe=st)
+            self.assertEqual((rc, s["failed_step"]), (1, step), (key, code))
+            self.assertIn(f"rc {code}", s["error"])
 
     def test_risk_fails_when_r0_does_not_pass(self):
         rc, s, _ = self.run_cmd("risk", "--quick", selftest_exe=self.selftest(r0_pass=False))
@@ -219,6 +248,8 @@ for i in range(n):
         print("ALL_DFLASH2_IDS:5,5,5,5")
     if mode in ("both", "hybrid-both") and i < PARITY_LINES.get(mode, n):
         print("[PARITY]  4/4 exact match (%s)" % ("DIFF" if mode == DIFF_MODE else "0-DIFF PASS"))
+if mode == CRASH_MODE:
+    sys.exit(3)
 """
 
 LONGCTX = """\
@@ -236,9 +267,9 @@ print("Needle: %d/%d" % (len(lengths), len(lengths)))
 
 
 class EngineBase(Base):
-    def engine(self, mismatch=False, accept=None, parity_lines=None, diff_mode=None):
+    def engine(self, mismatch=False, accept=None, parity_lines=None, diff_mode=None, crash_mode="-"):
         return self.double("engine", ENGINE, MISMATCH=mismatch, ACCEPT=accept, PARITY_LINES=parity_lines or {},
-                           DIFF_MODE=diff_mode)
+                           DIFF_MODE=diff_mode, CRASH_MODE=crash_mode)
 
     def setUp(self):
         super().setUp()
@@ -308,6 +339,10 @@ class GateA(EngineBase):
 
     def test_gate_a_one_diff_fails(self):
         rc, s, _ = self.run_cmd("gate-a", engine_exe=self.engine(diff_mode="both"))
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "short_both"))
+
+    def test_gate_a_engine_crash_after_parity_fails(self):
+        rc, s, _ = self.run_cmd("gate-a", engine_exe=self.engine(crash_mode="both"))
         self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "short_both"))
 
     def test_gate_a_missing_parity_line_fails(self):
@@ -456,7 +491,7 @@ class H2H(Base):
             if llama is not None:
                 extra.append("--sanity-llama")
                 cfg["llama_server_exe"] = self.double("llama", LLAMA, TOKENS=llama)
-            engine = self.double("engine", ENGINE, MISMATCH=False, ACCEPT=None, PARITY_LINES={}, DIFF_MODE=None) \
+            engine = self.double("engine", ENGINE, MISMATCH=False, ACCEPT=None, PARITY_LINES={}, DIFF_MODE=None, CRASH_MODE="-") \
                 if llama is not None else self.double("engine", "")
             with mock.patch.object(R, "BENCH_DIR", self.root), mock.patch.object(R, "POLL_S", 0.05):
                 rc, s, d = self.run_cmd("h2h", "--track", track, *extra, engine_exe=engine,
@@ -628,6 +663,699 @@ class Replay(Base):
         self.assertFalse(s["results"]["pass"])
 
 
+CAPS = ["trace-tree", "trace-router", "pf-elide-last", "pf-head", "tree-experts", "dump-idx"]
+
+P1B_ENGINE = """\
+import shutil, struct
+if "--caps" in argv:
+    if CAPS is None:
+        print("ERROR: cannot open model")
+        sys.exit(1)
+    print("AMD_CAPS " + " ".join(CAPS))
+    sys.exit(0)
+print("ARGV " + json.dumps(argv))
+mode, tree, trace = arg("--mode"), arg("--trace-tree"), arg("--trace")
+if tree and TREE:
+    shutil.copy(TREE, os.path.join(tree, "tree.jsonl"))
+if trace:
+    o = N5.get(os.path.basename(trace), {})
+    if "--trace-router" in argv:
+        steps = [{"step": i, "kind": "verify", "pos": 3, "n": 2, "in_ids": [1, 5], "hash": {}, **RR} for i in range(3)]
+    else:
+        last = {"step": 1, "kind": "prefill", "pos": 2048, "n": 3, "in_ids": [1, 2, 3], "hash": {"kv": "bb"}}
+        if o.get("head", True):
+            last.update(out_ids=[5], top64_ids=[[5, 9]], top64_logits=o.get("logits", [[2.0, 1.0]]))
+        steps = [{"step": 0, "kind": "prefill", "pos": 0, "n": 2048, "in_ids": [1], "hash": {"kv": "aa"}}, last,
+                 {"step": 2, "kind": "nospec", "pos": 2051, "n": 1, "in_ids": [5], "out_ids": [o.get("out", 5)],
+                  "hash": {}}]
+    with open(os.path.join(trace, "steps.jsonl"), "w") as f:
+        f.writelines(json.dumps(s) + "\\n" for s in steps)
+    if arg("--snap-save"):
+        prompt = open(arg("--ids-file")).readline().strip().split(",")
+        if int(arg("--snap-at")) != len(prompt):
+            print("snap-at %s is not the prompt length %d" % (arg("--snap-at"), len(prompt)))
+            sys.exit(4)
+        with open(arg("--snap-save"), "wb") as f:
+            f.write((b"Q4SNAP01" + struct.pack("<IIQQI", 1, 0, 2051, 65536, 1)).ljust(64, b"\\0"))
+            f.write(struct.pack("<24sQQQ", b"kv", 112, 0, o.get("snap", 1)))
+if arg("--dump-idx") and DUMP:
+    for q in (0, 9):
+        for p in arg("--dump-idx-at").split(","):
+            with open(os.path.join(arg("--dump-idx"), "idx_q%d_p%s.json" % (q, p)), "w") as f:
+                f.write("{}")
+n = sum(1 for l in open(arg("--ids-file")) if l.strip()) if arg("--ids-file") else 1
+for i in range(n):
+    if mode == "both" and i < PARITY:
+        print("[PARITY]  4/4 exact match (%s)" % ("DIFF" if DIFF else "0-DIFF PASS"))
+if CRASH in argv:
+    sys.exit(3)
+"""
+
+TREE_ACC = """\
+import shutil
+print("ARGV " + json.dumps(argv))
+eng, it = [], iter(argv)
+for x in it:
+    if x.startswith("--engine-arg="):
+        eng.append(x.split("=", 1)[1])
+    elif x == "--engine-arg":
+        eng.append(next(it))
+if TREE:
+    shutil.copy(TREE, os.path.join(eng[eng.index("--trace-tree") + 1], "tree.jsonl"))
+if "--trace" in eng:
+    with open(os.path.join(eng[eng.index("--trace") + 1], "steps.jsonl"), "w") as f:
+        f.write(json.dumps({"step": 0, "kind": "prefill", "pos": 0, "n": 1, "in_ids": [1], "hash": {}}) + "\\n")
+print("  => CUSTOM: pass@1 = %d/%s | exact_vs_ref = 1/1 | avg_tps = 1.0 tok/s" % (SOLVED, arg("--he-limit", "164")))
+"""
+
+SELFTEST_P1B = """\
+if "--list" in argv:
+    print(" ".join(c for c in "r0 r1 r1b r1m r2 r3a r3b r4 r5 r5n r11 r11c r12".split() if c not in OMIT))
+    sys.exit(0)
+print("ARGV " + json.dumps(argv))
+checks = arg("--check").split(",")
+for c in checks:
+    if c in NO_LINE:
+        continue
+    m = {"longest_kernel_ms": 1.0, **METRICS.get(c, {})}
+    if c == "r1m":
+        m["minutes"] = int(arg("--minutes"))
+    print(json.dumps({"check": "R" + c[1:], "pass": PASS.get(c, True), "metrics": m, "note": ""}))
+for c in checks:
+    if c in TEARDOWN:
+        sys.exit(TEARDOWN[c])
+sys.exit(0 if all(PASS.get(c, True) for c in checks) else 1)
+"""
+
+MET = {"r5n": {"meets_1p6x": False, "meets_15pct": True}, "r11c": {"within_rate": True},
+       "r12": {"meets_25pct": True, "meets_touch_1p3x": True}, "r1m": {"meets_100us": True}}
+RR = {"rr_hit": [9] * 39, "rr_act": [10] * 39}
+
+
+def has_run(seq, sub):
+    return any(seq[i:i + len(sub)] == sub for i in range(len(seq)))
+
+
+class P1BBase(EngineBase):
+    def p1b_engine(self, caps=CAPS, tree=None, parity=4, diff=False, n5=None, rr=RR, crash="-", dump=True):
+        return self.double("p1b_engine", P1B_ENGINE, CAPS=caps, TREE=tree, PARITY=parity, DIFF=diff, N5=n5 or {},
+                           RR=rr, CRASH=crash, DUMP=dump)
+
+    @staticmethod
+    def argv(run_dir, step):
+        (ln,) = R._grep(os.path.join(run_dir, step + ".log"), "ARGV ")
+        return json.loads(ln[5:])
+
+    @staticmethod
+    def names(s):
+        return [x["name"] for x in s["steps"]]
+
+
+class TreeLog(P1BBase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp, cls.fix = tempfile.TemporaryDirectory(), {}
+        keep = [1] * 25 + [0] * 475
+        for name, recs, raw in (("keep", prompt_recs(0, keep) + prompt_recs(1, keep), None),
+                                ("drop", prompt_recs(0, [0] * 500) + prompt_recs(1, [0] * 500), None),
+                                ("short", prompt_recs(0, [0] * 3), None), ("corrupt", None, "not json\n")):
+            d = os.path.join(cls.tmp.name, name)
+            os.makedirs(d)
+            write(d, recs, raw)
+            cls.fix[name] = os.path.join(d, "tree.jsonl")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def tree_log(self, *argv, code="keep", chat="short", **eng):
+        R.TOOLS["eval_accuracy"] = self.double("acc_tree", TREE_ACC, TREE=self.fix.get(code), SOLVED=17)
+        return self.run_cmd("tree-log", *argv, engine_exe=self.p1b_engine(tree=self.fix.get(chat), **eng))
+
+    def test_tree_log_reports_both_sets(self):
+        rc, s, d = self.tree_log()
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        res = s["results"]
+        self.assertEqual((res["code"]["verdict"], res["verdict"]), ("keep", "keep"))
+        self.assertEqual(res["code"]["source"], "tree_code/tree.jsonl")
+        self.assertEqual(res["chat"]["source"], "tree_chat/tree.jsonl")
+        self.assertEqual(res["humaneval_solved"], {"solved": 17, "total": 164, "source": "code.log"})
+        self.assertEqual((res["parity"]["expected"], len(res["parity"]["lines"]), res["parity"]["pass"]), (4, 4, True))
+        self.assertEqual(self.names(s), ["caps_engine", "caps", "code", "chat", "oracle_code", "oracle_chat"])
+        chat = self.argv(d, "chat")
+        for sub in (["--max-new", "1024"], ["--mode", "both"], ["--max-seq", "65536"], ["--stop-ids", "0"],
+                    ["--trace-tree", os.path.join(d, "tree_chat")]):
+            self.assertTrue(has_run(chat, sub), sub)
+        code = self.argv(d, "code")
+        for sub in (["--suite", "humaneval"], ["--mode", "dflash2"], ["--engine-arg=--trace-tree"]):
+            self.assertTrue(has_run(code, sub), sub)
+        self.assertNotIn("--he-limit", code)
+
+    def test_tree_log_drop_is_not_a_failure(self):
+        rc, s, _ = self.tree_log(code="drop")
+        self.assertEqual((rc, s["status"], s["results"]["verdict"]), (0, "ok", "drop"))
+
+    def test_tree_log_no_data_is_not_a_failure(self):
+        rc, s, _ = self.tree_log(chat="short")
+        self.assertEqual((rc, s["status"], s["results"]["chat"]["verdict"]), (0, "ok", "no_data"))
+        self.assertEqual(s["results"]["chat"]["rounds"], 3)
+
+    def test_tree_log_old_engine_fails_at_caps(self):
+        for caps in (None, ["trace-router"]):
+            rc, s, _ = self.tree_log(caps=caps)
+            self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "caps"))
+            self.assertIn("engine_exe", s["error"])
+            self.assertIn("trace-tree", s["error"])
+            self.assertNotIn("code", self.names(s))
+
+    def test_tree_log_missing_tree_file_fails_at_code(self):
+        rc, s, _ = self.tree_log(code=None)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "code"))
+        self.assertNotIn("chat", self.names(s))
+
+    def test_tree_log_replay_error_fails_oracle(self):
+        rc, s, _ = self.tree_log(code="corrupt")
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "oracle_code"))
+        self.assertIn("line 1", s["error"])
+
+    def test_tree_log_chat_parity_diff_fails(self):
+        rc, s, _ = self.tree_log(diff=True)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "chat"))
+        self.assertFalse(s["results"]["parity"]["pass"])
+
+    def test_tree_log_three_parity_lines_fail(self):
+        rc, s, _ = self.tree_log(parity=3)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "chat"))
+        self.assertEqual(len(s["results"]["parity"]["lines"]), 3)
+
+    def test_tree_log_quick_limits_humaneval(self):
+        rc, s, d = self.tree_log("--quick")
+        self.assertEqual(rc, 0)
+        self.assertTrue(has_run(self.argv(d, "code"), ["--he-limit", "20"]))
+        self.assertEqual(s["results"]["humaneval_solved"]["total"], 20)
+
+    def test_tree_log_eval_output_stays_in_run_dir(self):
+        rc, s, d = self.tree_log()
+        code = self.argv(d, "code")
+        out = code[code.index("--out-prefix") + 1]
+        self.assertEqual(os.path.dirname(os.path.abspath(out)), os.path.abspath(d))
+
+
+class Experiments(P1BBase):
+    def experiments(self, *argv, omit=(), no_line=(), passes=None, metrics=None, teardown=None, **eng):
+        st = self.double("selftest_p1b", SELFTEST_P1B, OMIT=list(omit), NO_LINE=list(no_line), PASS=passes or {},
+                         METRICS=metrics or MET, TEARDOWN=teardown or {})
+        return self.run_cmd("experiments", *argv, engine_exe=self.p1b_engine(**eng), selftest_exe=st)
+
+    def test_experiments_records_checks_and_verdicts(self):
+        rc, s, d = self.experiments()
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        res = s["results"]
+        self.assertEqual(res["verdicts"], {k: "keep" for k in ("n5", "n1_expert", "n1_tape", "n1_touch", "n2", "n4", "n8")})
+        self.assertEqual(res["errors"], {})
+        self.assertEqual(sorted(res["checks"]), ["r0", "r11c", "r12", "r1m", "r5n"])
+        self.assertEqual(res["checks"]["r1m"]["source"], "selftest_r1m.log")
+        self.assertEqual(res["checks"]["r1m"]["metrics"]["minutes"], 30)
+        n5 = {k: res["n5"][k] for k in ("equal", "first_diff", "snapshot_equal", "first_token_equal")}
+        self.assertEqual(n5, {"equal": True, "first_diff": None, "snapshot_equal": True, "first_token_equal": True})
+        self.assertEqual((res["router"]["recall"], res["router"]["rounds"]), (0.9, 3))
+        self.assertEqual(res["router"]["per_layer"], [0.9] * 39)
+        self.assertEqual(self.names(s)[:4], ["caps_engine", "caps_selftest", "caps", "selftest"])
+        self.assertEqual(self.names(s)[-1], "selftest_r1m")
+        ref, elide, router = (self.argv(d, k) for k in ("n5_ref", "n5_elide", "router"))
+        for sub in (["--mode", "nospec"], ["--max-new", "8"], ["--pf-chunk", "2048"], ["--snap-at", "3"],
+                    ["--max-seq", "65536"]):
+            self.assertTrue(has_run(ref, sub) and has_run(elide, sub), sub)
+        self.assertEqual(("--pf-elide-last" in ref, "--pf-elide-last" in elide), (False, True))
+        for sub in (["--mode", "dflash2"], ["--max-new", "128"], ["--trace-u", "--trace-router"]):
+            self.assertTrue(has_run(router, sub), sub)
+
+    def test_experiments_old_selftest_fails_at_caps(self):
+        rc, s, _ = self.experiments(omit=("r12", "r1m"))
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "caps"))
+        for word in ("selftest_exe", "r12", "r1m"):
+            self.assertIn(word, s["error"])
+        self.assertNotIn("engine_exe", s["error"])
+        self.assertNotIn("selftest", self.names(s))
+
+    def test_experiments_old_engine_fails_at_caps(self):
+        rc, s, _ = self.experiments(caps=CAPS[:3])
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "caps"))
+        self.assertIn("pf-head", s["error"])
+        self.assertNotIn("pf-elide-last", s["error"])
+        self.assertNotIn("n5_ref", self.names(s))
+
+    def test_experiments_both_old_binaries_named(self):
+        rc, s, _ = self.experiments(caps=None, omit=("r1m",))
+        self.assertEqual(s["failed_step"], "caps")
+        for word in ("engine_exe", "trace-router", "pf-head", "selftest_exe", "r1m"):
+            self.assertIn(word, s["error"])
+
+    def test_experiments_stops_without_r0(self):
+        rc, s, _ = self.experiments(no_line=("r0",))
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "r0"))
+        self.assertNotIn("n5_ref", self.names(s))
+
+    def test_experiments_r0_false_stops(self):
+        rc, s, _ = self.experiments(passes={"r0": False})
+        self.assertEqual((rc, s["failed_step"]), (1, "r0"))
+        self.assertEqual(self.names(s)[-1], "selftest")
+
+    def test_experiments_n5_mismatch_is_a_drop(self):
+        rc, s, _ = self.experiments(n5={"n5_elide": {"out": 7}})
+        self.assertEqual((rc, s["status"], s["results"]["verdicts"]["n5"]), (0, "ok", "drop"))
+        n5 = s["results"]["n5"]
+        self.assertEqual((n5["equal"], n5["first_diff"], n5["snapshot_equal"]),
+                         (False, {"step": 2, "field": "out_ids"}, True))
+        rc, s, _ = self.experiments(n5={"n5_elide": {"snap": 2}})
+        self.assertEqual((rc, s["status"], s["results"]["verdicts"]["n5"]), (0, "ok", "drop"))
+        self.assertEqual((s["results"]["n5"]["equal"], s["results"]["n5"]["snapshot_equal"]), (True, False))
+
+    def test_experiments_n5_first_token_diff_is_a_drop(self):
+        rc, s, _ = self.experiments(n5={"n5_elide": {"logits": [[2.0, 0.5]]}})
+        n5 = s["results"]["n5"]
+        self.assertEqual((n5["snapshot_equal"], n5["first_token_equal"]), (True, False))
+        self.assertEqual((rc, s["status"], s["results"]["verdicts"]["n5"]), (0, "ok", "drop"))
+
+    def test_experiments_n5_without_head_rows_is_an_error(self):
+        rc, s, _ = self.experiments(n5={"n5_elide": {"head": False}})
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "n5_compare"))
+        self.assertIn("no first-token rows in n5_elide/steps.jsonl", s["results"]["errors"]["n5"])
+        self.assertEqual(s["results"]["verdicts"]["n5"], "no_data")
+        self.assertEqual(s["results"]["verdicts"]["n1_expert"], "keep")
+
+    def test_experiments_router_below_80_is_a_drop(self):
+        rc, s, _ = self.experiments(rr={"rr_hit": [7] * 39, "rr_act": [10] * 39})
+        self.assertEqual((rc, s["status"], s["results"]["verdicts"]["n1_expert"]), (0, "ok", "drop"))
+        self.assertEqual(s["results"]["router"]["recall"], 0.7)
+
+    def test_experiments_router_fields_missing_is_no_data(self):
+        rc, s, _ = self.experiments(rr={})
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "router"))
+        self.assertIn("rr_hit", s["results"]["errors"]["router"])
+        self.assertEqual(s["results"]["verdicts"]["n1_expert"], "no_data")
+
+    def test_experiments_missed_targets_are_drops(self):
+        met = {c: {k: False for k in m} for c, m in MET.items()}
+        rc, s, _ = self.experiments(metrics=met)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        v = s["results"]["verdicts"]
+        self.assertEqual([v[k] for k in ("n1_tape", "n2", "n4", "n8")], ["drop"] * 4)
+        self.assertEqual((v["n5"], v["n1_expert"]), ("keep", "keep"))
+
+    def test_experiments_missing_target_metric_is_no_data(self):
+        rc, s, _ = self.experiments(metrics={**MET, "r5n": {}})
+        self.assertEqual((rc, s["failed_step"], s["results"]["verdicts"]["n4"]), (1, "selftest", "no_data"))
+        self.assertIn("no meets_15pct", s["results"]["errors"]["r5n"])
+
+    def test_experiments_n4_reads_meets_15pct(self):
+        rc, s, _ = self.experiments(metrics={**MET, "r5n": {"meets_1p6x": False, "meets_15pct": True}})
+        self.assertEqual((rc, s["results"]["verdicts"]["n4"]), (0, "keep"))
+
+    def test_experiments_n4_old_selftest_is_no_data(self):
+        rc, s, _ = self.experiments(metrics={**MET, "r5n": {"meets_1p6x": True}})
+        self.assertEqual((rc, s["results"]["verdicts"]["n4"]), (1, "no_data"))
+        self.assertIn("no meets_15pct", s["results"]["errors"]["r5n"])
+
+    def test_experiments_unexpected_selftest_exit_code_fails_step(self):
+        for code in (2, 3):
+            st = self.double("selftest_rc", RC_SELFTEST, RC=code)
+            rc, s, _ = self.run_cmd("experiments", engine_exe=self.p1b_engine(), selftest_exe=st)
+            self.assertEqual((rc, s["failed_step"]), (1, "selftest"))
+            self.assertIn(f"rc {code}", s["error"])
+
+    def test_experiments_teardown_exit_with_all_checks_passing_fails_step(self):
+        rc, s, _ = self.experiments(teardown={"r0": 1})
+        self.assertEqual((rc, s["failed_step"]), (1, "selftest"))
+        self.assertIn("rc 1", s["error"])
+
+    def test_experiments_unexpected_r1m_exit_code_records_error(self):
+        for code in (1, 2):
+            rc, s, _ = self.experiments(teardown={"r1m": code})
+            self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "selftest_r1m"), code)
+            self.assertIn(f"rc {code}", s["results"]["errors"]["r1m"])
+            self.assertEqual(s["results"]["verdicts"]["n2"], "no_data")
+
+    def test_experiments_continues_after_one_crash(self):
+        rc, s, _ = self.experiments(crash="--trace-router")
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "router"))
+        self.assertIn("rc 3", s["results"]["errors"]["router"])
+        self.assertIn("selftest_r1m", self.names(s))
+        v = s["results"]["verdicts"]
+        self.assertEqual((v["n1_expert"], v["n5"], v["n2"]), ("no_data", "keep", "keep"))
+
+    def test_experiments_quick_runs_r1m_two_minutes(self):
+        rc, s, d = self.experiments("--quick")
+        self.assertEqual(rc, 0)
+        self.assertEqual(s["results"]["checks"]["r1m"]["metrics"]["minutes"], 2)
+
+    def test_experiments_check_false_fails(self):
+        rc, s, _ = self.experiments(passes={"r12": False})
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "selftest"))
+        v = s["results"]["verdicts"]
+        self.assertEqual((v["n1_tape"], v["n5"], v["n2"]), ("no_data", "keep", "keep"))
+
+    def test_experiments_r1m_missing_fails_at_its_step(self):
+        rc, s, _ = self.experiments(no_line=("r1m",))
+        self.assertEqual((rc, s["failed_step"], s["results"]["verdicts"]["n2"]), (1, "selftest_r1m", "no_data"))
+
+    def test_experiments_r1m_gets_the_ple_table(self):
+        rc, s, d = self.experiments()
+        r1m = self.argv(d, "selftest_r1m")
+        self.assertTrue(has_run(r1m, ["--table", self.cfg["ple_gguf"]]), r1m)
+        self.assertTrue(has_run(r1m, ["--hold-mib", "8192"]), r1m)
+
+    def test_experiments_reads_touch_target(self):
+        rc, s, _ = self.experiments(metrics={**MET, "r12": {"meets_25pct": True, "meets_touch_1p3x": False}})
+        v = s["results"]["verdicts"]
+        self.assertEqual((rc, v["n1_touch"], v["n1_tape"]), (0, "drop", "keep"))
+        rc, s, _ = self.experiments(metrics={**MET, "r12": {"meets_25pct": True}})
+        self.assertEqual((rc, s["failed_step"], s["results"]["verdicts"]["n1_touch"]), (1, "selftest", "no_data"))
+        self.assertIn("no meets_touch_1p3x", s["results"]["errors"]["r12"])
+
+
+SELFTEST_DAY1 = """\
+NAMES = "r0 r1 r1b r1m r2 r3a r3b r4 r5 r5n r11 r11c r12 dot2 cgemm primeq handoff ntload phase iu4ord hwid paging"
+if "--list" in argv:
+    print(" ".join(c for c in NAMES.split() if c not in OMIT))
+    sys.exit(0)
+print("ARGV " + json.dumps(argv))
+checks = arg("--check").split(",")
+for c in checks:
+    if c in NO_LINE:
+        continue
+    ok, note = PASS.get(c, True), NOTE.get(c, "")
+    if c == "paging" and "--allow-overcommit" not in argv:
+        ok, note = False, "needs --allow-overcommit"
+    m = {"longest_kernel_ms": 1.0, **METRICS.get(c, {})}
+    print(json.dumps({"check": "R" + c[1:] if c[0] == "r" else c, "pass": ok, "metrics": m, "note": note}))
+sys.exit(0 if all(PASS.get(c, True) for c in checks) else 1)
+"""
+
+DAY1_MET = {
+    "r5": {"meets_93tflops": True},
+    "cgemm": {"meets_79tflops": True, "meets_74tflops": True, "meets_68tflops": True, "meets_f16_1p10": True,
+              "meets_ring_1p10": True, "nongemm_budget_pct": 15.04},
+    "dot2": {"has_fdot2": True, "meets_6p4": True, "lut_beats_reg": True, "dot2_beats_sudot4": True},
+    "primeq": {"has_fdot2": True, "f16_exact": True, "dot2_exact": True},
+    "handoff": {"acq_clean": True, "sees_stale": True, "meets_acq_1p1x": True, "fresh_beats_acq": True},
+    "ntload": {"meets_1p3x": True, "meets_weights_ok": True},
+    "phase": {"meets_5pct": True},
+    "iu4ord": {"pair_of": list(range(16)), "pairs_same_position": True},
+    "hwid": {"meets_readable": True, "has_setprio": True},
+    "paging": {"meets_512k": True, "meets_1m": True},
+}
+PROBES = {"source": "linux", "kernels": {"k_amd_fc_dot2<4>": {"dual_dot2acc_both": 6, "dual_dot2acc_one": 0,
+                                                              "dot2acc": 0, "dual_any": 14}},
+          "nt_bits": ["slc"], "nt_loads": 4, "handoff_inv": True, "hwid_reg": True}
+DAY1_VERDICTS = ("wmma_peak", "gemm_go", "gemm_go_10", "gemm_floor", "f16_arm", "ring", "fewcol", "lut", "dot2acc",
+                 "k9_f16", "k9_dot2", "handoff", "fresh", "ntload", "phase", "affinity", "setprio", "paging",
+                 "paging_1m")
+
+
+def met(**over):
+    return {c: {**m, **over.get(c, {})} for c, m in DAY1_MET.items()}
+
+
+class DayOne(P1BBase):
+    def day_one(self, *argv, metrics=None, passes=None, notes=None, omit=(), no_line=(), probes=PROBES):
+        if probes is not None:
+            with open(os.path.join(self.d, "probes.json"), "w") as f:
+                json.dump(probes, f)
+        st = self.double("selftest_day1", SELFTEST_DAY1, OMIT=list(omit), NO_LINE=list(no_line), PASS=passes or {},
+                         NOTE=notes or {}, METRICS=metrics or DAY1_MET)
+        return self.run_cmd("day-one", *argv, selftest_exe=st)
+
+    def test_day_one_all_keep(self):
+        rc, s, d = self.day_one()
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        res = s["results"]
+        self.assertEqual(res["verdicts"], {v: "keep" for v in DAY1_VERDICTS})
+        self.assertEqual(res["exact_prefill_goal"], "stretch")
+        self.assertEqual(res["nongemm_budget_pct"], {"value": 15.04, "source": "selftest.log"})
+        self.assertEqual(res["iu4_pairing"], {"pair_of": list(range(16)), "pairs_same_position": True,
+                                              "source": "selftest.log"})
+        self.assertEqual((res["probes"], res["errors"]), (PROBES, {}))
+        self.assertEqual((res["checks"]["cgemm"]["source"], res["checks"]["paging"]["source"]),
+                         ("selftest.log", "paging.log"))
+        self.assertTrue(has_run(self.argv(d, "selftest"),
+                                ["--check", "r0,r5,cgemm,primeq,dot2,handoff,ntload,phase,iu4ord,hwid"]))
+
+    def test_day_one_old_selftest_fails_at_caps(self):
+        rc, s, _ = self.day_one(omit=("primeq",))
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "caps"))
+        for word in ("selftest_exe", "primeq"):
+            self.assertIn(word, s["error"])
+        self.assertNotIn("selftest", self.names(s))
+
+    def test_day_one_r0_false_stops_before_paging(self):
+        for kw in ({"passes": {"r0": False}}, {"no_line": ("r0",)}):
+            rc, s, _ = self.day_one(**kw)
+            self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "r0"), kw)
+            self.assertNotIn("paging", self.names(s))
+
+    def test_day_one_stub_is_no_data(self):
+        rc, s, _ = self.day_one(passes={"cgemm": False}, notes={"cgemm": "not built"}, metrics={**DAY1_MET, "cgemm": {}})
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "selftest"))
+        v = s["results"]["verdicts"]
+        self.assertEqual([v[k] for k in ("gemm_go", "gemm_go_10", "gemm_floor", "f16_arm", "ring")], ["no_data"] * 5)
+        self.assertEqual((v["wmma_peak"], v["paging"]), ("keep", "keep"))
+        self.assertEqual(s["results"]["exact_prefill_goal"], "no_data")
+        self.assertIn("cgemm", s["results"]["errors"])
+        self.assertIn("paging", self.names(s))
+
+    def test_day_one_missed_targets_are_drops(self):
+        off = {c: {k: False for k, x in m.items() if x is True} for c, m in DAY1_MET.items()}
+        off["handoff"].update(acq_clean=True, sees_stale=True)
+        off["dot2"]["has_fdot2"] = off["primeq"]["has_fdot2"] = True
+        rc, s, _ = self.day_one(metrics=met(**off))
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        self.assertEqual(s["results"]["verdicts"], {v: "drop" for v in DAY1_VERDICTS})
+        self.assertEqual((s["results"]["exact_prefill_goal"], s["results"]["errors"]), ("stop", {}))
+
+    def test_day_one_goal_short_between_68_and_79(self):
+        rc, s, _ = self.day_one(metrics=met(cgemm={"meets_79tflops": False, "meets_74tflops": False}))
+        v = s["results"]["verdicts"]
+        self.assertEqual((rc, v["gemm_go"], v["gemm_go_10"], v["gemm_floor"]), (0, "drop", "drop", "keep"))
+        self.assertEqual(s["results"]["exact_prefill_goal"], "short")
+        self.assertEqual(s["results"]["errors"], {"exact_prefill_goal": "cgemm is a lower bound (untuned decode)"})
+
+    def test_day_one_goal_under_68_is_short_not_stop(self):
+        off = {"meets_79tflops": False, "meets_74tflops": False, "meets_68tflops": False}
+        rc, s, _ = self.day_one(metrics=met(cgemm=off))
+        self.assertEqual((rc, s["status"], s["results"]["verdicts"]["gemm_floor"]), (0, "ok", "drop"))
+        self.assertEqual(s["results"]["exact_prefill_goal"], "short")
+        self.assertIn("lower bound", s["results"]["errors"]["exact_prefill_goal"])
+
+    def test_day_one_goal_stop_on_wmma_peak(self):
+        for cg in ({}, {"meets_79tflops": False, "meets_74tflops": False, "meets_68tflops": False}):
+            rc, s, _ = self.day_one(metrics=met(r5={"meets_93tflops": False}, cgemm=cg))
+            self.assertEqual((rc, s["results"]["verdicts"]["wmma_peak"]), (0, "drop"))
+            self.assertEqual(s["results"]["exact_prefill_goal"], "stop")
+            self.assertNotIn("exact_prefill_goal", s["results"]["errors"])
+
+    def test_day_one_missing_target_metric_is_no_data(self):
+        rc, s, _ = self.day_one(metrics=met(r5={"meets_93tflops": None}))
+        self.assertEqual((rc, s["failed_step"], s["results"]["verdicts"]["wmma_peak"]), (1, "selftest", "no_data"))
+        self.assertEqual(s["results"]["exact_prefill_goal"], "no_data")
+        self.assertIn("no meets_93tflops", s["results"]["errors"]["r5"])
+
+    def test_day_one_handoff_blind_is_no_data(self):
+        rc, s, _ = self.day_one(metrics=met(handoff={"acq_clean": True, "sees_stale": False}))
+        self.assertEqual((rc, s["status"], s["results"]["verdicts"]["handoff"]), (0, "ok", "no_data"))
+        self.assertIn("blind", s["results"]["errors"]["handoff"])
+        self.assertEqual((s["results"]["verdicts"]["fresh"], s["results"]["verdicts"]["ntload"]), ("no_data", "keep"))
+        rc, s, _ = self.day_one(metrics=met(handoff={"acq_clean": False, "sees_stale": False}))
+        v = s["results"]["verdicts"]
+        self.assertEqual((rc, v["handoff"], v["fresh"]), (0, "no_data", "no_data"))
+
+    def test_day_one_handoff_stale_behind_acquire_is_drop(self):
+        rc, s, _ = self.day_one(metrics=met(handoff={"acq_clean": False, "meets_acq_1p1x": True}))
+        self.assertEqual((rc, s["status"], s["results"]["verdicts"]["handoff"]), (0, "ok", "drop"))
+        self.assertEqual(s["results"]["verdicts"]["fresh"], "keep")
+
+    def test_day_one_ntload_without_policy_is_drop(self):
+        rc, s, _ = self.day_one(probes={**PROBES, "nt_bits": []})
+        self.assertEqual((rc, s["results"]["verdicts"]["ntload"]), (0, "drop"))
+        rc, s, _ = self.day_one(probes={**PROBES, "nt_bits": None})
+        self.assertEqual((rc, s["results"]["verdicts"]["ntload"]), (0, "no_data"))
+
+    def test_day_one_ntload_needs_weights_ok(self):
+        rc, s, _ = self.day_one(metrics=met(ntload={"meets_1p3x": True, "meets_weights_ok": False}))
+        self.assertEqual((rc, s["results"]["verdicts"]["ntload"]), (0, "drop"))
+
+    def test_day_one_pair_count_zero_does_not_kill_dot2acc(self):
+        probes = {**PROBES, "kernels": {"k_amd_fc_dot2<4>": {**PROBES["kernels"]["k_amd_fc_dot2<4>"],
+                                                             "dual_dot2acc_both": 0}}}
+        rc, s, _ = self.day_one(probes=probes)
+        self.assertEqual((rc, s["results"]["verdicts"]["dot2acc"]), (0, "keep"))
+        self.assertEqual(s["results"]["probes"], probes)
+
+    def test_day_one_missing_probes_fails_at_probes(self):
+        rc, s, _ = self.day_one(probes=None)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "probes"))
+        res = s["results"]
+        self.assertEqual(res["probes"], {"source": "missing"})
+        self.assertEqual(res["verdicts"], {v: "no_data" if v == "ntload" else "keep" for v in DAY1_VERDICTS})
+        self.assertEqual(res["exact_prefill_goal"], "stretch")
+        self.assertIn("paging", self.names(s))
+
+    def test_day_one_missing_builtin_is_a_drop(self):
+        rc, s, _ = self.day_one(metrics=met(dot2={"has_fdot2": False, "dot2_beats_sudot4": False},
+                                            primeq={"has_fdot2": False, "dot2_exact": False}))
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        v = s["results"]["verdicts"]
+        self.assertEqual((v["dot2acc"], v["k9_dot2"], v["k9_f16"], v["fewcol"]), ("drop", "drop", "keep", "keep"))
+
+    def test_day_one_paging_runs_last_with_flag(self):
+        rc, s, d = self.day_one()
+        self.assertEqual(self.names(s)[-1], "paging")
+        self.assertTrue(has_run(self.argv(d, "paging"), ["--check", "paging", "--allow-overcommit"]))
+        rc, s, _ = self.day_one(passes={"paging": False})
+        self.assertEqual((rc, s["failed_step"], s["results"]["verdicts"]["paging"]), (1, "paging", "no_data"))
+
+    def test_day_one_no_paging_skips_it(self):
+        rc, s, _ = self.day_one("--no-paging")
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        self.assertNotIn("paging", self.names(s))
+        v = s["results"]["verdicts"]
+        self.assertEqual((v["paging"], v["paging_1m"], v["gemm_go"]), ("no_data", "no_data", "keep"))
+
+    def test_day_one_loads_no_model(self):
+        rc, s, _ = self.day_one()
+        self.assertEqual(self.names(s), ["caps_selftest", "caps", "selftest", "probes", "paging"])
+
+
+class Offline(P1BBase):
+    FNS = ("anchor_hits", "shortlist_coverage", "union_sim", "pq_fraction", "rule_overlap", "kv_union", "iq3_entropy",
+           "tensor_classes")
+    SETS = [a + "_" + k for k in ("code", "chat") for a in ("anchor", "shortlist", "union")]
+
+    @staticmethod
+    def fake_tokenize(run, cfg, name, texts):
+        if name != "idx_tok":
+            return Base.fake_tokenize(run, cfg, name, texts)
+        path = os.path.join(run.dir, name + ".ids")
+        with open(path, "w") as f:
+            f.write(",".join(map(str, range(260000))) + "\n")
+        return path, [0]
+
+    def offline(self, *argv, verdicts=None, raises=(), code=True, iq3=None, **eng):
+        tree = os.path.join(self.d, "fixture", "tree.jsonl")
+        os.makedirs(os.path.dirname(tree), exist_ok=True)
+        write(os.path.dirname(tree), prompt_recs(0, [0] * 3))
+        R.TOOLS["eval_accuracy"] = self.double("acc_tree", TREE_ACC, TREE=tree if code else None, SOLVED=17)
+        self.calls = {}
+        for n in self.FNS:
+            p = mock.patch.object(O, n, self.fake(n, (verdicts or {}).get(n, "keep"), n in raises))
+            p.start()
+            self.addCleanup(p.stop)
+        cfg = {"iq3_gguf": iq3} if iq3 else {}
+        return self.run_cmd("offline", *argv, engine_exe=self.p1b_engine(tree=tree, **eng), **cfg)
+
+    def fake(self, name, verdict, boom):
+        def f(*a, **k):
+            self.calls.setdefault(name, []).append((a, k))
+            if boom:
+                raise ValueError(name + " broke")
+            return {"classes": {}} if name == "tensor_classes" else {"verdict": verdict}
+        return f
+
+    def test_offline_reports_all_analyses(self):
+        rc, s, d = self.offline()
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        res = s["results"]
+        self.assertEqual(res["verdicts"], {n: "keep" for n in self.SETS + ["pq", "overlap", "kvunion", "entropy"]})
+        self.assertEqual(res["errors"], {})
+        self.assertEqual((res["anchor_code"]["source"], res["union_chat"]["source"]),
+                         ("trace_code/tree.jsonl", "trace_chat/tree.jsonl"))
+        self.assertEqual(res["shortlist_code"]["source"], ["trace_code/tree.jsonl", "trace_code/steps.jsonl"])
+        self.assertEqual((res["pq"]["source"], res["kvunion"]["source"]), ("dump_idx", "dump_idx"))
+        self.assertEqual((res["entropy"]["source"], res["classes"]["source"]), (self.cfg["trunk_gguf"],) * 2)
+        self.assertEqual(res["classes"]["classes"], {})
+        self.assertEqual([k["domain"] for _, k in self.calls["anchor_hits"]], ["code", "chat"])
+        self.assertEqual(len(self.calls["shortlist_coverage"][0][0][0]), 4)
+        self.assertEqual(self.calls["pq_fraction"][0][0], (os.path.join(d, "dump_idx"),))
+        self.assertEqual(self.calls["iq3_entropy"][0][0], (self.cfg["trunk_gguf"],))
+        code = self.argv(d, "code")
+        for sub in (["--suite", "humaneval"], ["--mode", "dflash2"], ["--engine-arg", "65536"],
+                    ["--engine-arg=--trace-tree", "--engine-arg", os.path.join(d, "trace_code"),
+                     "--engine-arg=--trace", "--engine-arg", os.path.join(d, "trace_code"),
+                     "--engine-arg=--trace-u", "--engine-arg=--trace-tree-experts"]):
+            self.assertTrue(has_run(code, sub), sub)
+        self.assertNotIn("--he-limit", code)
+
+    def test_offline_entropy_reads_iq3_gguf_when_set(self):
+        rc, s, _ = self.offline(iq3=self.cfg["mixed_trunk_gguf"])
+        self.assertEqual(self.calls["iq3_entropy"][0][0], (self.cfg["mixed_trunk_gguf"],))
+        self.assertEqual(self.calls["tensor_classes"][0][0], (self.cfg["trunk_gguf"],))
+
+    def test_offline_old_engine_fails_at_caps(self):
+        rc, s, _ = self.offline(caps=[c for c in CAPS if c != "dump-idx"])
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "caps"))
+        self.assertIn("dump-idx", s["error"])
+        self.assertNotIn("tree-experts", s["error"])
+        self.assertNotIn("code", self.names(s))
+
+    def test_offline_chat_runs_dflash2(self):
+        rc, s, d = self.offline()
+        chat, t = self.argv(d, "chat"), os.path.join(d, "trace_chat")
+        for sub in (["--mode", "dflash2"], ["--max-seq", "65536"], ["--max-new", "1024"], ["--stop-ids", "0"],
+                    ["--trace-tree", t, "--trace", t, "--trace-u", "--trace-tree-experts"]):
+            self.assertTrue(has_run(chat, sub), sub)
+
+    def test_offline_idx_prompt_fits_256k(self):
+        rc, s, d = self.offline()
+        idx = self.argv(d, "idx")
+        for sub in (["--max-seq", "262144"], ["--mode", "nospec"], ["--max-new", "8"],
+                    ["--dump-idx", os.path.join(d, "dump_idx"), "--dump-idx-at", "65536,245760"]):
+            self.assertTrue(has_run(idx, sub), sub)
+        with open(idx[idx.index("--ids-file") + 1]) as f:
+            ids = f.read().split(",")
+        self.assertEqual((len(ids), ids[0], ids[-1].strip()), (250000, "0", "259999"))
+
+    def test_offline_quick_skips_idx(self):
+        rc, s, d = self.offline("--quick")
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        self.assertNotIn("idx", self.names(s))
+        res = s["results"]
+        self.assertEqual([res["verdicts"][k] for k in ("pq", "overlap", "kvunion")], ["no_data"] * 3)
+        self.assertEqual((res["pq"], res["errors"]), (None, {}))
+        self.assertTrue(has_run(self.argv(d, "code"), ["--he-limit", "20"]))
+
+    def test_offline_idx_failure_keeps_other_results(self):
+        for eng in ({"crash": "--dump-idx"}, {"dump": False}):
+            rc, s, _ = self.offline(**eng)
+            self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "idx"), eng)
+            res = s["results"]
+            self.assertEqual([res["verdicts"][k] for k in ("pq", "overlap", "kvunion")], ["no_data"] * 3)
+            self.assertEqual([res["verdicts"][k] for k in self.SETS + ["entropy"]], ["keep"] * 7)
+            self.assertIn("idx", res["errors"])
+        self.assertIn("dump_idx/idx_q0_p65536.json", res["errors"]["idx"])
+
+    def test_offline_drop_is_not_a_failure(self):
+        rc, s, _ = self.offline(verdicts={"anchor_hits": "drop", "pq_fraction": "no_data", "iq3_entropy": "drop"})
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        v = s["results"]["verdicts"]
+        self.assertEqual((v["anchor_code"], v["anchor_chat"], v["pq"], v["entropy"]), ("drop", "drop", "no_data", "drop"))
+
+    def test_offline_analyser_error_fails_and_others_run(self):
+        rc, s, _ = self.offline(raises=("union_sim",))
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "union_code"))
+        res = s["results"]
+        self.assertIn("union_sim broke", res["errors"]["union_code"])
+        self.assertEqual((res["verdicts"]["union_code"], res["verdicts"]["union_chat"], res["verdicts"]["pq"]),
+                         ("no_data", "no_data", "keep"))
+
+    def test_offline_missing_tree_log_fails_at_code(self):
+        rc, s, _ = self.offline(code=False)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "code"))
+        res = s["results"]
+        self.assertIn("trace_code/tree.jsonl", res["errors"]["code"])
+        self.assertEqual([res["verdicts"][k] for k in self.SETS], ["no_data"] * 3 + ["keep"] * 3)
+        self.assertEqual([k["domain"] for _, k in self.calls["anchor_hits"]], ["chat"])
+
+
 class Preflight(Base):
     def stops(self, argv, drop=(), **cfg):
         path = os.path.join(self.d, "home.json")
@@ -662,6 +1390,10 @@ class Preflight(Base):
     def test_mixed_verify_bad_layers_stop_before_run(self):
         for lay in (os.path.join(self.d, "none.json"), self.cfg["trunk_gguf"]):
             self.stops(["mixed-plan", "--verify", "--layers", lay], engine_exe=self.double("engine", ""))
+
+    def test_experiments_without_ple_path_stops_before_run(self):
+        self.stops(["experiments"], drop=("ple_gguf",), engine_exe=self.double("engine", ""),
+                   selftest_exe=self.double("selftest", ""))
 
     def test_replay_missing_trace_dir_stops_before_run(self):
         self.stops(["replay", os.path.join(self.d, "a"), os.path.join(self.d, "b")])

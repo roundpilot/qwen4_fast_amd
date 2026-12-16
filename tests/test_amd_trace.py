@@ -111,6 +111,40 @@ class Compare(unittest.TestCase):
         self.assertFalse(r["pass"])
         self.assertEqual(r["row_mismatch"], 1)
 
+    def test_ids_logits_length_mismatch_fails(self):
+        for side in (0, 1):
+            for cut in ("row", "rows"):
+                ref, c = trace(), trace()
+                s = (ref, c)[side][3]
+                if cut == "row":
+                    s["top64_logits"][0] = s["top64_logits"][0][:-1]
+                else:
+                    s["top64_logits"] = []
+                r = t.compare(ref, c, False)
+                self.assertFalse(r["pass"])
+                self.assertGreaterEqual(r["row_mismatch"], 1)
+
+    def test_disjoint_top64_fails_and_reports_overlap(self):
+        c = trace()
+        c[2]["top64_ids"] = [list(range(500, 564))]
+        r = t.compare(trace(), c, False)
+        self.assertFalse(r["pass"])
+        self.assertEqual(r["overlap"][2], 0)
+        self.assertEqual(r["overlap"][0], 64)
+
+    def test_ref_top8_mostly_absent_fails(self):
+        c = trace()
+        ref = dict(zip(c[1]["top64_ids"][0], c[1]["top64_logits"][0]))
+
+        def swap(drop):
+            ids = [100] + list(range(101 + drop, 164)) + list(range(900, 900 + drop))
+            c[1]["top64_ids"] = [ids]
+            c[1]["top64_logits"] = [[ref.get(i, 0.0) for i in ids]]
+        swap(5)
+        self.assertFalse(t.compare(trace(), c, False)["pass"])
+        swap(3)
+        self.assertTrue(t.compare(trace(), c, False)["pass"])
+
     def test_nonfinite_logit_fails(self):
         for side in (0, 1):
             for bad in (float("nan"), float("inf")):
@@ -157,6 +191,21 @@ class Stats(unittest.TestCase):
         self.assertEqual(r["conf_hist"][0], 1)
         self.assertEqual(r["conf_hist"][9], 2)
 
+    def test_router_recall(self):
+        tr = [{"kind": "verify", "rr_hit": [8] * 39, "rr_act": [10] * 39},
+              {"kind": "verify", "rr_hit": [4] * 39, "rr_act": [10] * 39},
+              {"kind": "commit", "accepted": 2}]
+        r = t.round_stats(tr)
+        self.assertAlmostEqual(r["router_recall"], 0.6)
+        self.assertEqual(len(r["router_recall_per_layer"]), 39)
+        for v in r["router_recall_per_layer"]:
+            self.assertAlmostEqual(v, 0.6)
+
+    def test_router_recall_absent(self):
+        r = t.round_stats([{"kind": "verify", "u": [2] * 40}, {"kind": "commit", "accepted": 1}])
+        self.assertIsNone(r["router_recall"])
+        self.assertEqual(r["router_recall_per_layer"], [])
+
     def test_round_stats_nonfinite_conf(self):
         r = t.round_stats([{"kind": "draft", "conf": [float("nan"), float("inf"), float("-inf"), 0.5]}])
         self.assertEqual(r["conf_nonfinite"], 3)
@@ -194,6 +243,14 @@ class Files(unittest.TestCase):
         errs = t.verify_snapshot(self.p)
         self.assertEqual(len(errs), 1)
         self.assertIn("ids", errs[0])
+
+    def test_snapshot_huge_section_count_is_value_error(self):
+        snap(self.p, [("ids", b"b" * 64)])
+        with open(self.p, "r+b") as f:
+            f.seek(8 + 4 + 4 + 8 + 8)
+            f.write(struct.pack("<I", 1 << 30))
+        with self.assertRaisesRegex(ValueError, "section"):
+            t.read_snapshot_header(self.p)
 
     def test_snapshot_bad_magic(self):
         snap(self.p, [("ids", b"b" * 64)], magic=b"BADMAGIC")
