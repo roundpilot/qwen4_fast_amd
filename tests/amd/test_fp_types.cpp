@@ -23,7 +23,7 @@ static int g_fail = 0;
 
 namespace t47 {
 using namespace q4amd::fp;
-FP_STUB(pf_qsa)  // a stub of the test's own, so this test outlives the real stub lines
+FP_STUB(pf_gdn_out)  // a stub of the test's own, so this test outlives the real stub lines
 }  // namespace t47
 
 static size_t block_of(const FpCase& cs, const void* p) {
@@ -33,31 +33,31 @@ static size_t block_of(const FpCase& cs, const void* p) {
 }
 
 static void test_scratch_offsets_are_64bit_and_disjoint() {
-    static_assert(std::is_same<decltype(fp_buf_off(0)), size_t>::value, "offsets are size_t");
-    static_assert(std::is_same<decltype(fp_buf_bytes(0)), size_t>::value, "sizes are size_t");
+    static_assert(std::is_same<decltype(fp_buf_off(0, FpDims{})), size_t>::value, "offsets are size_t");
+    static_assert(std::is_same<decltype(fp_buf_bytes(0, FpDims{})), size_t>::value, "sizes are size_t");
+    const FpDims d{16, 32, 1024};
     for (uint32_t b = 0; b < FB_COUNT; ++b) {
-        CHECK(fp_buf_bytes(b) > 0);
-        CHECK(fp_buf_off(b) % 256 == 0);
-        CHECK(fp_buf_off(b) + fp_buf_bytes(b) <= fp_buf_off(b + 1));
-        if (b != FB_pend_kv && b != FB_pend_ba) CHECK(fp_buf_bytes(b) % FP_MAX_T == 0);
+        CHECK(fp_buf_bytes(b, d) > 0);
+        CHECK(fp_buf_off(b, d) % 256 == 0);
+        CHECK(fp_buf_off(b, d) + fp_buf_bytes(b, d) <= fp_buf_off(b + 1, d));
     }
-    CHECK(FP_SCRATCH_BYTES == fp_buf_off(FB_COUNT));
-    CHECK(fp_buf_bytes(FB_hyp) == (size_t)FP_MAX_T * 8192 * 2);
-    CHECK(fp_buf_bytes(FB_slot) == (size_t)FP_MAX_T * 8 * 2048 * 4);
-    CHECK(fp_buf_bytes(FB_sel) == (size_t)FP_MAX_T * 512 * 4);
-    CHECK(fp_buf_bytes(FB_pend_kv) == (size_t)30 * 8 * 6144 * 2);
-    CHECK(fp_buf_bytes(FB_pend_ba) == (size_t)30 * 8 * 64 * 4);
+    CHECK(fp_scratch_bytes(d) == fp_buf_off(FB_COUNT, d));
+    CHECK(fp_buf_bytes(FB_hyp, d) == (size_t)32 * 8192 * 2);
+    CHECK(fp_buf_bytes(FB_act, d) == (size_t)32 * 8 * 16 * sizeof(FpQ8));
+    CHECK(fp_buf_bytes(FB_sel, d) == (size_t)32 * 512 * 4);
+    CHECK(fp_buf_bytes(FB_win_kv, d) == (size_t)2 * 30 * 8 * 6144 * 2);
+    CHECK(fp_buf_bytes(FB_win_ba, d) == (size_t)2 * 30 * 8 * 64 * 4);
 
-    std::vector<uint8_t> arena(FP_SCRATCH_BYTES);
+    std::vector<uint8_t> arena(fp_scratch_bytes(d));
     FpScratch s{};
-    fp_scratch_bind(s, arena.data());
-    CHECK((uint8_t*)s.hyp == arena.data() + fp_buf_off(FB_hyp));
-    CHECK((uint8_t*)s.slot == arena.data() + fp_buf_off(FB_slot));
-    CHECK((uint8_t*)s.pend_ba == arena.data() + fp_buf_off(FB_pend_ba));
+    fp_scratch_bind(s, arena.data(), d);
+    CHECK((uint8_t*)s.hyp == arena.data() + fp_buf_off(FB_hyp, d));
+    CHECK((uint8_t*)s.act == arena.data() + fp_buf_off(FB_act, d));
+    CHECK((uint8_t*)s.win_ba == arena.data() + fp_buf_off(FB_win_ba, d));
     std::vector<uintptr_t> seen;
     fp_each_ptr(s, [&](auto& p) { seen.push_back((uintptr_t)p); });
     CHECK(seen.size() == FB_COUNT);
-    for (uint32_t b = 0; b < FB_COUNT && b < seen.size(); ++b) CHECK(seen[b] == (uintptr_t)arena.data() + fp_buf_off(b));
+    for (uint32_t b = 0; b < FB_COUNT && b < seen.size(); ++b) CHECK(seen[b] == (uintptr_t)arena.data() + fp_buf_off(b, d));
 }
 
 // Bytes of each scratch buffer at d, written out from the plan's table; 0 for a buffer the test does not know.
@@ -263,7 +263,7 @@ static void test_grid_matches_contract() {
         CHECK(fp_grid(QSA_MERGE, T, W, tile) == nq * 16);
         CHECK(fp_grid(BLOCK_OUT, T, W, none) == 64 * segs);
         CHECK(fp_grid(MOE_GATE, T, W, none) == 32 * segs + (t + 7) / 8);
-        CHECK(fp_grid(MOE_GU, T, W, none) == (t * 8 <= 256 ? t * 8 * 4 : 0));  // by slot only while T x 8 <= 256
+        CHECK(fp_grid(MOE_GU, T, W, none) == (t * 8 <= 256 ? t * 8 * 4 : 0u));  // by slot only while T x 8 <= 256
         CHECK(fp_grid(MOE_GU, T, W, by_expert) == 256 * 4);
         CHECK(fp_grid(MOE_OUT, T, W, none) == 64 * segs);
         CHECK(fp_grid(HEAD, T, W, rows) == 512 * ((t + 15) / 16));
@@ -303,8 +303,8 @@ static void test_q_bound_is_separate() {
     const FpDiff d = fp_diff(FpOut{want, FP_I8, 2, 2}, got);
     CHECK(d.q == 1 && d.q_flips == 1 && d.ulp == 0);
     CHECK(!d.within(0, 0) && d.within(0, 1) && !d.within(UINT32_MAX, 0));  // the ULP bound never covers codes
-    const int8_t far[4] = {7, -128, 1, 127};
-    const FpDiff e = fp_diff(FpOut{want, FP_I8, 2, 2}, far);
+    const int8_t two_off[4] = {7, -128, 1, 127};
+    const FpDiff e = fp_diff(FpOut{want, FP_I8, 2, 2}, two_off);
     CHECK(e.q == 2 && e.q_flips == 2 && !e.within(0, 1) && e.within(0, 2));
     const float f[2] = {1.0f, 2.0f}, g[2] = {std::nextafter(1.0f, 2.0f), 2.0f};
     const FpDiff u = fp_diff(FpOut{f, FP_F32, 1, 2}, g);
@@ -321,9 +321,9 @@ static void test_stub_sets_abort() {
     for (const FpBlock& b : cs.blk) before.emplace_back(b.p, b.p + b.n);
     const FpState st0 = cs.st;
     const FpIo io0 = cs.io;
-    FpStage st{EMBED, 0, q4amd::TAPE_NO_DEP, 1, {}};  // the stub writes its own kind, not the stage's
-    t47::fp_ref_pf_qsa(&cs.c, &st);
-    CHECK(cs.io.abort == 1u + PF_QSA);
+    FpStage st{EMBED, 0, 1};  // the stub writes its own kind, not the stage's
+    t47::fp_ref_pf_gdn_out(&cs.c, &st);
+    CHECK(cs.io.abort == 1u + PF_GDN_OUT);
     for (size_t i = 0; i < cs.blk.size(); ++i) CHECK(std::memcmp(cs.blk[i].p, before[i].data(), cs.blk[i].n) == 0);
     CHECK(std::memcmp(&cs.st, &st0, sizeof st0) == 0);
     CHECK(std::memcmp(&cs.io, &io0, offsetof(FpIo, abort)) == 0);  // every member before abort, no padding
@@ -335,8 +335,9 @@ static void test_stub_sets_abort() {
 }
 
 static void test_standalone_order_is_program_order() {
-    const FpStage prog[5] = {{EMBED, 0, q4amd::TAPE_NO_DEP, 16, {}}, {HC_DOWN, 0, 0, 17, {}}, {HC_UP, 0, 1, 18, {}},
-                             {GDN_IN, 0, 2, 19, {}}, {HEAD, 39, 3, 20, {}}};
+    const FpStage prog[5] = {{EMBED, 0, 16}, {HC_DOWN, 0, 17, {0, FP_NO_DEP, FP_NO_DEP, FP_NO_DEP}},
+                             {HC_UP, 0, 18, {1, FP_NO_DEP, FP_NO_DEP, FP_NO_DEP}}, {GDN_IN, 0, 19, {2, FP_NO_DEP, FP_NO_DEP, FP_NO_DEP}},
+                             {HEAD, 39, 20, {3, FP_NO_DEP, FP_NO_DEP, FP_NO_DEP}}};
     FpCtx c{};
     c.step.T = 3;
     std::vector<int> seen;
@@ -363,7 +364,7 @@ static void test_width_choice() {
     for (int T : {1, 8, 16, 64}) {
         FpCtx c{};
         c.step.T = T;
-        const FpStage one{EMBED, 0, q4amd::TAPE_NO_DEP, 1, {}};
+        const FpStage one{EMBED, 0, 1};
         int got = 0;
         fp_run_program(c, &one, 1, [&](const FpStage&, int, int w) { got = w; return 0; });
         CHECK(got == (T <= 8 ? 8 : 16));
@@ -380,7 +381,7 @@ static void test_head_mode() {
 
 static void test_layouts() {
     CHECK(sizeof(FpW) == 24 && sizeof(FpStage) == 32);
-    CHECK(offsetof(FpStep, parent) == 12 && sizeof(FpStep) == 12 + FP_MAX_T);
+    CHECK(offsetof(FpStep, parent) == 22 && sizeof(FpStep) == 22 + 2 * FP_MAX_T + 2);
     CHECK(FP_LDS_WORDS * 4 == 28 * 1024);
 }
 
@@ -388,11 +389,15 @@ static void test_case_setup() {
     FpCase chain(4, false), flat(3, true);
     CHECK(chain.c.m == chain.m.get() && chain.c.s == &chain.s && chain.c.st == &chain.st && chain.c.io == &chain.io);
     CHECK(chain.c.step.T == 4 && chain.c.step.pos0 == 0);
-    CHECK(chain.c.step.parent[0] == -1 && chain.c.step.parent[1] == 0 && chain.c.step.parent[3] == 2);
-    for (int i = 0; i < 3; ++i) CHECK(flat.c.step.parent[i] == -1);
+    CHECK(chain.c.step.parent[0] == -1 && chain.c.step.parent[1] == 0 && chain.c.step.parent[3] == 2 && chain.c.step.chain == 0);
+    for (int i = 0; i < 4; ++i) CHECK(chain.c.step.depth[i] == i);
+    for (int i = 0; i < 3; ++i) CHECK(flat.c.step.parent[i] == -1 && flat.c.step.depth[i] == 0);
     CHECK(chain.io.tok_ids == chain.tok && chain.tok[0] == 0 && chain.tok[3] == 3);
-    CHECK(block_of(chain, chain.s.hyp) == 0 && block_of(chain, chain.s.pend_ba) == 0);
-    CHECK(chain.blk[0].n == FP_SCRATCH_BYTES);
+    CHECK(block_of(chain, chain.s.hyp) == 0 && block_of(chain, chain.s.win_ba) == 0);
+    CHECK(chain.s.dims.max_t == 4 && chain.s.dims.pf_chunk == 4 && chain.s.dims.max_groups == 4096);
+    CHECK(chain.blk[0].n == fp_scratch_bytes(chain.s.dims) && block_of(chain, chain.tok) == 1 && chain.blk[1].n == 4 * sizeof(int64_t));
+    FpCase burst(130, false);  // past FP_MAX_T: a chain step, scratch rows for all 130
+    CHECK(burst.c.step.chain == 1 && burst.s.dims.max_t == FP_MAX_T && burst.s.dims.pf_chunk == 130 && burst.tok[129] == 129);
     const uint8_t* p = chain.alloc(10);
     CHECK((uintptr_t)p % 256 == 0 && p[0] == 0 && p[9] == 0);
     FpW w{};
@@ -448,7 +453,8 @@ static void test_case_relocation() {
     const size_t iw = block_of(cs, w);
     CHECK(iw < dev.size() && (uintptr_t)m->layer[3].attn_q.p == dev[iw]);
     CHECK(m->layer[3].attn_q.n == 4 && m->layer[3].attn_q.row_bytes == 68 && m->layer[2].attn_q.p == nullptr);
-    CHECK((uintptr_t)s.hyp == dev[0] + fp_buf_off(FB_hyp) && (uintptr_t)s.pend_ba == dev[0] + fp_buf_off(FB_pend_ba));
+    CHECK((uintptr_t)s.hyp == dev[0] + fp_buf_off(FB_hyp, cs.s.dims) && (uintptr_t)s.win_ba == dev[0] + fp_buf_off(FB_win_ba, cs.s.dims));
+    CHECK(s.dims.max_t == 2 && s.dims.max_groups == cs.s.dims.max_groups);
     CHECK((uintptr_t)io.tok_ids == dev[block_of(cs, cs.tok)] && (uintptr_t)io.emb == dev[block_of(cs, cs.io.emb)]);
     CHECK((uintptr_t)st.gdn_state[0] == dev[block_of(cs, cs.st.gdn_state[0])] && st.gdn_state[1] == nullptr);
     CHECK(cs.m->layer[3].attn_q.p == w && cs.s.hyp != s.hyp);  // the case itself keeps host pointers

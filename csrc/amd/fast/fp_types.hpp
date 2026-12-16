@@ -3,28 +3,35 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 #include "amd/compat_int.hpp"
-#include "amd/tape.hpp"
 #include "model_format_iq.hpp"
 
 namespace q4amd::fp {
 
 constexpr int FP_LDS_WORDS = 7168;                     // 28 KiB per workgroup
-constexpr int FP_MAX_T = 128;                          // tokens in one step: windows, bursts and prefill chunks
+constexpr int FP_MAX_T = 128;                          // nodes of a window, tree or burst; bounds only FpStep::parent and depth
+constexpr int FP_SEL_Q = 64;                           // queries per QSA tile
+constexpr int FP_SEG = 64;                             // tokens per w16 task segment
 constexpr int FP_BLOCK = 256;                          // threads per workgroup in every stage
 constexpr int FP_PEND_T = 8;                           // pending GDN rows per layer (rule K5)
 constexpr int FP_GDN_LAYERS = q4iq::NUM_LAYERS - q4iq::NUM_QSA_LAYERS;
 constexpr int FP_HEAD_PARTS = 512;                     // vocabulary slices HEAD writes and HEAD_MERGE reduces
+constexpr uint16_t FP_NO_DEP = 0xFFFF;                 // an unused FpStage::dep
 
-enum Kind : uint32_t { EMBED, HC_DOWN, HC_UP, PLE, GDN_IN, GDN_CORE, QSA_IN, QSA_SEL, QSA_ATT, BLOCK_OUT,
-                       MOE_GATE, MOE_EXP, MOE_SUM, HEAD, HEAD_MERGE, DF_BODY, DF_HEAD, DF_SELECT, DF_CTX,
-                       CM_GDN, CM_CONV, CM_KV, CM_IDX, PF_MOE, PF_GDN, PF_QSA, KIND_COUNT };
+enum Kind : uint32_t { EMBED, HC_DOWN, HC_UP, HC_CVEC, PLE_KV, PLE_GATE, PLE_CONV, GDN_IN, GDN_CORE,
+                       QSA_IN, QSA_SCORE, QSA_PICK, QSA_ATT, QSA_MERGE, BLOCK_OUT, MOE_GATE, MOE_GU, MOE_OUT,
+                       HEAD, HEAD_MERGE, DF_EMBED, DF_COEF, DF_QKV, DF_ATT, DF_MERGE, DF_O, DF_GU, DF_DN,
+                       DF_HEAD, DF_SELECT, DF_CTX, CM_GDN, CM_CONV, CM_KV, CM_IDX, PF_GDN_PREP, PF_GDN_OUT, KIND_COUNT };
 
 // The <kind> of fp_ref_<kind>, fp_<kind>_wg, k_amd_fp_<kind>, FP_STUB and fpk's lines, in enum order.
-constexpr const char* FP_KIND_NAMES[] = {"embed", "hc_down", "hc_up", "ple", "gdn_in", "gdn_core", "qsa_in", "qsa_sel", "qsa_att",
-                                         "block_out", "moe_gate", "moe_exp", "moe_sum", "head", "head_merge", "df_body", "df_head",
-                                         "df_select", "df_ctx", "cm_gdn", "cm_conv", "cm_kv", "cm_idx", "pf_moe", "pf_gdn", "pf_qsa"};
+constexpr const char* FP_KIND_NAMES[] = {"embed", "hc_down", "hc_up", "hc_cvec", "ple_kv", "ple_gate", "ple_conv", "gdn_in",
+                                         "gdn_core", "qsa_in", "qsa_score", "qsa_pick", "qsa_att", "qsa_merge", "block_out",
+                                         "moe_gate", "moe_gu", "moe_out", "head", "head_merge", "df_embed", "df_coef", "df_qkv",
+                                         "df_att", "df_merge", "df_o", "df_gu", "df_dn", "df_head", "df_select", "df_ctx", "cm_gdn",
+                                         "cm_conv", "cm_kv", "cm_idx", "pf_gdn_prep", "pf_gdn_out"};
 static_assert(sizeof(FP_KIND_NAMES) / sizeof(FP_KIND_NAMES[0]) == KIND_COUNT, "one name per kind");
 
 // Kind of a name, or KIND_COUNT; constexpr, so a stub knows its own kind at compile time.
@@ -38,11 +45,59 @@ Q4AMD_FN constexpr uint32_t fp_kind_index(const char* name) {
     return KIND_COUNT;
 }
 
-struct FpW { const uint8_t* p; uint32_t type, n, k, row_bytes; };  // one repacked tensor, rows of n by k
-struct FpStage { uint32_t kind, layer, dep, n_tasks, arg[4]; };    // dep: index of the stage waited on, or TAPE_NO_DEP
-// T tokens from position pos0; parent[i] is the slot token i follows in this step, -1 for the committed state (a chain is i - 1).
-struct FpStep { int T, pos0; uint8_t sparse, writes_state, head_mode, n_pending; int8_t parent[FP_MAX_T]; };
-static_assert(sizeof(FpW) == 24 && sizeof(FpStage) == 32 && sizeof(FpStep) == 12 + FP_MAX_T, "plan layouts");
+struct FpW { const uint8_t* p; uint32_t type, n, k, row_bytes; };  // one tensor, tile-major (decision 9), rows of n by k
+// dep: indices of the stages waited on; an unnamed dep is FP_NO_DEP (write FpStage{kind, layer, n_tasks}, not {..., {}}).
+struct FpStage { uint16_t kind, layer; uint32_t n_tasks; uint16_t dep[4] = {FP_NO_DEP, FP_NO_DEP, FP_NO_DEP, FP_NO_DEP}; uint32_t arg[4] = {}; };
+// T nodes from pos0: a tree (chain 0, T <= FP_MAX_T, parent[i] < i or -1 for the committed state), or chain 1 (any T, depth i, no parent read).
+struct FpStep { int T, pos0; uint8_t sparse, writes_state, head_mode, n_pending, chain, pend_buf;
+                int8_t pend_path[8]; int8_t parent[FP_MAX_T]; uint8_t depth[FP_MAX_T]; };  // pend_*: decision 10's lazy commit
+struct FpDims { int max_t, pf_chunk, max_groups; };  // scratch sizes, chosen at load (decision 8)
+struct FpQ8 { float d; int32_t sum; int8_t q[32]; };  // a block of 32 quantised activations: scale and code sum
+static_assert(sizeof(FpW) == 24 && sizeof(FpStage) == 32 && sizeof(FpStep) == 280 && sizeof(FpQ8) == 40, "plan layouts");
+
+// Fills depth from parent; throws std::invalid_argument on T out of range, or on parent[i] >= i or below -1. A chain step is left as it is.
+inline void fp_step_fill(FpStep& s) {
+    if (s.T < 1 || (!s.chain && s.T > FP_MAX_T)) throw std::invalid_argument("FpStep: T " + std::to_string(s.T) + " out of range");
+    if (s.chain) return;
+    for (int i = 0; i < s.T; ++i) {
+        const int p = s.parent[i];
+        if (p >= i || p < -1) throw std::invalid_argument("FpStep: parent of slot " + std::to_string(i) + " is not an earlier slot");
+        s.depth[i] = (uint8_t)(p < 0 ? 0 : s.depth[p] + 1);
+    }
+}
+
+// Slot of node i's ancestor (or i itself) at depth d, or -1 when it has none there; an item at position pos0 + d is in KV slot pos0 + this.
+Q4AMD_FN int fp_anc(const FpStep& s, int i, int d) {
+    if (s.chain) return d >= 0 && d <= i ? d : -1;
+    while (i >= 0 && s.depth[i] > d) i = s.parent[i];
+    return i >= 0 && s.depth[i] == d ? i : -1;
+}
+
+// n_tasks by the per-kind contract (segments: one at W = 8, FP_SEG tokens at W = 16); 0 for no row yet, QSA_SCORE (occ_grid's) or bad args.
+Q4AMD_FN uint32_t fp_grid(uint32_t kind, int T, int W, const uint32_t arg[4]) {
+    if (T < 1 || (W != 8 && W != 16) || (W == 8 && T > 8)) return 0;
+    const uint32_t t = (uint32_t)T, segs = W == 8 ? 1u : (t + FP_SEG - 1) / FP_SEG;
+    const bool rows_in = arg[0] <= t && arg[1] <= t - arg[0];  // arg[0] first, arg[1] count: inside the step
+    const bool tile_in = rows_in && arg[1] <= (uint32_t)FP_SEL_Q;
+    switch (kind) {
+        case EMBED: case HC_UP: case BLOCK_OUT: case MOE_OUT: return 64 * segs;
+        case HC_DOWN: return 17 * segs;                                    // 16-row tiles of 260
+        case HC_CVEC: case PLE_GATE: return 4 * t;
+        case PLE_KV: return 320 * segs;                                    // 256 key tiles, 64 value tiles
+        case PLE_CONV: return 32;
+        case GDN_IN: return 386 * segs;
+        case GDN_CORE: return 512;                                         // 32 heads x 16 stripes of 8 rows
+        case QSA_IN: return 24 * segs + 1;                                 // the last task builds every token's group keys
+        case QSA_PICK: return tile_in ? arg[1] : 0u;
+        case QSA_ATT: return tile_in ? arg[1] * 2 * 16 : 0u;                // 2 KV heads x 16 splits
+        case QSA_MERGE: return tile_in ? arg[1] * 16 : 0u;                  // 16 heads
+        case MOE_GATE: return 32 * segs + (t + 7) / 8;                     // then the router tasks
+        case MOE_GU: return arg[2] == 1 ? 256u * 4 : arg[2] == 0 && t * 8 <= 256 ? t * 8 * 4 : 0u;  // by expert, or by slot
+        case HEAD: return rows_in ? (uint32_t)FP_HEAD_PARTS * ((arg[1] + 15) / 16) : 0u;
+        case HEAD_MERGE: return rows_in ? arg[1] : 0u;
+        default: return 0;
+    }
+}
 
 enum : uint8_t { FP_HEAD_ARGMAX = 0, FP_HEAD_TOP64 = 1 };  // FpStep::head_mode
 // Top-64 rows when a trace records them or sampling needs top-k; otherwise the fused argmax (rule K12).
@@ -158,94 +213,121 @@ template <class F> void fp_each_ptr(FpIo& io, F&& f) {
     f(io.df_top16_v);
 }
 
-// ---------------------------------------------------------------- scratch: one arena, a buffer per stage boundary of decision 7
+// ---------------------------------------------------------------- scratch: one arena sized at load from FpDims (decision 8)
 
-// Member, element type and count, sized for FP_MAX_T unless the count says otherwise; groups by writer, a stage task adds rows in its own.
-#define FP_SCRATCH_LIST(X)                                                                                 \
-    /* hyper-connections: EMBED, HC_DOWN, HC_UP, BLOCK_OUT, MOE_SUM */                                     \
-    X(hyp, uint16_t, FP_MAX_T * 8192)              /* BF16 [T, 8192], hyper (a Windows macro): the 4 streams */ \
-    X(normed, uint16_t, FP_MAX_T * 8192)           /* BF16 [T, 8192], grouped RMSNorm of hyp */            \
-    X(down, uint16_t, FP_MAX_T * 256)              /* BF16 [T, 256], as k_hc_down_silu_q8_inj's down_bf */ \
-    X(inj, float, FP_MAX_T * 4)                    /* [T, 4], as its inj_out */                            \
-    X(mixed, uint16_t, FP_MAX_T * 2048)            /* BF16 [T, 2048] */                                    \
-    X(taps, uint16_t, FP_MAX_T * 5 * 2048)         /* BF16 [T, 5, 2048], mixed at the drafter's taps */    \
-                                                                                                           \
-    /* PLE */                                                                                              \
-                                                                                                           \
-    /* GDN: GDN_IN, GDN_CORE */                                                                            \
-    X(qkvz, uint16_t, FP_MAX_T * 12288)            /* BF16 [T, 12288], post-conv q, k, v, then z */        \
-    X(ba, float, FP_MAX_T * 64)                    /* [T, 64], beta 0..31 and alpha 32..63, raw */         \
-                                                                                                           \
-    /* block core: GDN_CORE or QSA_ATT, read by BLOCK_OUT */                                               \
-    X(core, uint16_t, FP_MAX_T * 4096)             /* BF16 [T, 4096] */                                    \
-                                                                                                           \
-    /* QSA: QSA_IN, QSA_SEL, QSA_ATT */                                                                    \
-    X(q, uint16_t, FP_MAX_T * 4096)                /* BF16 [T, 16, 256], roped queries */                  \
-    X(gate, uint16_t, FP_MAX_T * 4096)             /* BF16 [T, 16, 256], output gates */                   \
-    X(idx_q, int8_t, FP_MAX_T * 512)               /* [T, 4, 128], indexer queries */                      \
-    X(idx_qs, float, FP_MAX_T * 4)                 /* [T, 4], their scales */                              \
-    X(sel, int32_t, FP_MAX_T * 512)                /* [T, 512], selected groups */                         \
-                                                                                                           \
-    /* MoE: MOE_GATE, MOE_EXP, MOE_SUM */                                                                  \
-    X(ex_id, int32_t, FP_MAX_T * 8)                /* [T, 8], each router slot's expert */                 \
-    X(ex_w, float, FP_MAX_T * 8)                   /* [T, 8], its weight */                                \
-    X(sh_gate, float, FP_MAX_T)                    /* [T], raw shared-expert gate dot */                   \
-    X(sh_act, uint16_t, FP_MAX_T * 512)            /* BF16 [T, 512], shared-expert activation */           \
-    X(slot, float, FP_MAX_T * 8 * 2048)            /* [T, 8, 2048], a cell per router slot (rule K10) */   \
-    X(sh_out, uint16_t, FP_MAX_T * 2048)           /* BF16 [T, 2048], shared-expert output */              \
-                                                                                                           \
-    /* head: HEAD, HEAD_MERGE */                                                                           \
-    X(head_v, float, FP_MAX_T * FP_HEAD_PARTS)     /* [T, 512], best logit per vocabulary slice */         \
-    X(head_i, int32_t, FP_MAX_T * FP_HEAD_PARTS)   /* [T, 512], its id */                                  \
-                                                                                                           \
-    /* drafter: DF_* */                                                                                    \
-                                                                                                           \
-    /* commit: CM_*, the pending rows of rule K5 */                                                        \
-    X(pend_kv, uint16_t, FP_GDN_LAYERS * FP_PEND_T * 6144)  /* BF16 [30, 8, 6144], k then v */             \
-    X(pend_ba, float, FP_GDN_LAYERS * FP_PEND_T * 64)       /* [30, 8, 64], beta and decay */              \
-                                                                                                           \
+// Size classes: rows per-row max(max_t, pf_chunk), window max_t, fixed 1, query tile FP_SEL_Q; "[.]" below is the class's rows.
+enum FpClass : uint32_t { FP_ROW, FP_WIN, FP_FIX, FP_QT };
+
+Q4AMD_FN constexpr size_t fp_class_rows(uint32_t cls, const FpDims& d) {
+    return cls == FP_ROW ? (size_t)(d.max_t > d.pf_chunk ? d.max_t : d.pf_chunk)
+         : cls == FP_WIN ? (size_t)d.max_t
+         : cls == FP_QT  ? (size_t)FP_SEL_Q : (size_t)1;
+}
+
+// Member, element type, class and elements per row (an expression that may read FpDims d); groups by writer, a stage task adds rows in its own.
+#define FP_SCRATCH_LIST(X)                                                                                         \
+    /* hyper-connections: EMBED, HC_DOWN, HC_UP, HC_CVEC, BLOCK_OUT, MOE_OUT */                                    \
+    X(hyp, uint16_t, FP_ROW, 8192)                 /* BF16 [., 8192], hyper (a Windows macro): the 4 streams */    \
+    X(hyp_ss, float, FP_ROW, 4 * 64)               /* [., 4, 64], hyp's sum of squares per stream and 32-row tile */ \
+    X(hc_inv, float, FP_ROW, 4)                    /* [., 4], inverse RMS per stream */                            \
+    X(down, uint16_t, FP_ROW, 256)                 /* BF16 [., 256], as k_hc_down_silu_q8_inj's down_bf */         \
+    X(inj, float, FP_ROW, 4)                       /* [., 4], as its inj_out */                                    \
+    X(mixed, uint16_t, FP_ROW, 2048)               /* BF16 [., 2048] */                                            \
+    X(mixed_q8, FpQ8, FP_ROW, 64)                  /* [., 64 blocks], mixed quantised */                           \
+    X(taps, uint16_t, FP_ROW, 5 * 2048)            /* BF16 [., 5, 2048], mixed at the drafter's taps */            \
+                                                                                                                   \
+    /* PLE: PLE_KV, PLE_GATE, PLE_CONV */                                                                          \
+    X(ple_k, uint16_t, FP_ROW, 8192)               /* BF16 [., 8192], as d_ple_k */                                \
+    X(ple_v, uint16_t, FP_ROW, 2048)               /* BF16 [., 2048], as d_ple_v */                                \
+    X(ple_gv, uint16_t, FP_ROW, 8192)              /* BF16 [., 8192], as d_ple_gv */                               \
+    X(ple_gvn, uint16_t, FP_ROW, 8192)             /* BF16 [., 8192], as d_ple_gvn */                              \
+                                                                                                                   \
+    /* GDN: GDN_IN, GDN_CORE; window and pending rows of decision 10 */                                            \
+    X(qkvz, uint16_t, FP_ROW, 12288)               /* BF16 [., 12288], pre-conv q, k, v, then z */                 \
+    X(ba, float, FP_ROW, 64)                       /* [., 64], beta 0..31 and alpha 32..63, raw */                 \
+    X(gdn_save, uint16_t, FP_WIN, FP_GDN_LAYERS * 12288)  /* BF16 [30, max_t, 12288], pre-conv rows of a step that does not write state */ \
+    X(ba_save, float, FP_WIN, FP_GDN_LAYERS * 64)  /* [30, max_t, 64], its beta and alpha */                       \
+    X(win_kv, uint16_t, FP_FIX, 2 * FP_GDN_LAYERS * FP_PEND_T * 6144)  /* BF16 [2][30][8][6144], post-conv k then v */ \
+    X(win_ba, float, FP_FIX, 2 * FP_GDN_LAYERS * FP_PEND_T * 64)       /* [2][30][8][64], raw beta and alpha */  \
+                                                                                                                   \
+    /* block core: GDN_CORE or QSA_MERGE, read by BLOCK_OUT */                                                     \
+    X(core, uint16_t, FP_ROW, 4096)                /* BF16 [., 4096] */                                            \
+    X(core_ss, float, FP_ROW, 32 * 16)             /* [., 32, 16], core's sum of squares per head and stripe */    \
+    X(core_q8, FpQ8, FP_ROW, 128)                  /* [., 128 blocks], core quantised */                           \
+                                                                                                                   \
+    /* QSA: QSA_IN, QSA_SCORE, QSA_PICK, QSA_ATT, QSA_MERGE */                                                     \
+    X(q, uint16_t, FP_ROW, 4096)                   /* BF16 [., 16, 256], roped queries */                          \
+    X(gate, uint16_t, FP_ROW, 4096)                /* BF16 [., 16, 256], output gates */                           \
+    X(idx_q, int8_t, FP_ROW, 512)                  /* [., 4, 128], indexer queries */                              \
+    X(idx_qs, float, FP_ROW, 4)                    /* [., 4], their scales */                                      \
+    X(spec_gk, int8_t, FP_ROW, 128)                /* [., 128], key of the group ending at that node, as idx_k_grp */ \
+    X(spec_gk_sc, float, FP_ROW, 1)                /* [.], its scale, as idx_k_sc */                               \
+    X(sel, int32_t, FP_ROW, 512)                   /* [., 512], selected groups */                                 \
+    X(idx_save, uint16_t, FP_WIN, q4iq::NUM_QSA_LAYERS * 128)  /* BF16 [10, max_t, 128], raw indexer keys, as d_idx_raw_save */ \
+    X(scores, float, FP_QT, d.max_groups)          /* [64, max_groups], a query tile's group scores */             \
+    X(att_part, float, FP_QT, 16 * 16 * 258)       /* [64, 16, 16, 258], per head and split: 256 values, max, sum */ \
+                                                                                                                   \
+    /* MoE: MOE_GATE, MOE_GU, MOE_OUT */                                                                           \
+    X(ex_id, int32_t, FP_ROW, 8)                   /* [., 8], each router slot's expert */                         \
+    X(ex_w, float, FP_ROW, 8)                      /* [., 8], its weight */                                        \
+    X(sh_gate, float, FP_ROW, 1)                   /* [.], raw shared-expert gate dot */                           \
+    X(sh_act, FpQ8, FP_ROW, 16)                    /* [., 16 blocks], shared-expert activation */                  \
+    X(act, FpQ8, FP_ROW, 8 * 16)                   /* [., 8, 16 blocks], routed activation per slot, as d_moe_inter_q8 */ \
+                                                                                                                   \
+    /* head: HEAD, HEAD_MERGE */                                                                                   \
+    X(head_v, float, FP_WIN, FP_HEAD_PARTS)        /* [max_t, 512], best logit per vocabulary slice */             \
+    X(head_i, int32_t, FP_WIN, FP_HEAD_PARTS)      /* [max_t, 512], its id */                                      \
+                                                                                                                   \
+    /* drafter: DF_* */                                                                                            \
+                                                                                                                   \
+    /* commit: CM_* */                                                                                             \
+                                                                                                                   \
     /* prefill: PF_* */
 
 enum FpBuf : uint32_t {
-#define FP_X_(name, type, count) FB_##name,
+#define FP_X_(name, type, cls, count) FB_##name,
     FP_SCRATCH_LIST(FP_X_)
 #undef FP_X_
     FB_COUNT
 };
 
-// Bytes of scratch buffer b.
-Q4AMD_FN constexpr size_t fp_buf_bytes(uint32_t b) {
+// Bytes of scratch buffer b at d; 0 past the list.
+Q4AMD_FN constexpr size_t fp_buf_bytes(uint32_t b, const FpDims& d) {
     switch (b) {
-#define FP_X_(name, type, count) case FB_##name: return sizeof(type) * (size_t)(count);
+#define FP_X_(name, type, cls, count) case FB_##name: return sizeof(type) * fp_class_rows(cls, d) * (size_t)(count);
         FP_SCRATCH_LIST(FP_X_)
 #undef FP_X_
         default: return 0;
     }
 }
 
-// Byte offset of buffer b in the arena: list order, each 256-byte aligned; fp_buf_off(FB_COUNT) is the arena size.
-Q4AMD_FN constexpr size_t fp_buf_off(uint32_t b) {
+// Byte offset of buffer b in the arena at d: list order, each 256-byte aligned; fp_buf_off(FB_COUNT, d) is the arena size.
+Q4AMD_FN constexpr size_t fp_buf_off(uint32_t b, const FpDims& d) {
     size_t o = 0;
-    for (uint32_t i = 0; i < b; ++i) o += (fp_buf_bytes(i) + 255) & ~(size_t)255;
+    for (uint32_t i = 0; i < b; ++i) o += (fp_buf_bytes(i, d) + 255) & ~(size_t)255;
     return o;
 }
-constexpr size_t FP_SCRATCH_BYTES = fp_buf_off(FB_COUNT);
 
+Q4AMD_FN constexpr size_t fp_scratch_bytes(const FpDims& d) { return fp_buf_off(FB_COUNT, d); }
+
+// The buffers, and the dims they were sized for: a stage reads strides such as max_t and max_groups from dims.
 struct FpScratch {
-#define FP_X_(name, type, count) type* name;
+    FpDims dims;
+#define FP_X_(name, type, cls, count) type* name;
     FP_SCRATCH_LIST(FP_X_)
 #undef FP_X_
 };
 
-// Points every member at its place in an arena of FP_SCRATCH_BYTES.
-inline void fp_scratch_bind(FpScratch& s, uint8_t* base) {
-#define FP_X_(name, type, count) s.name = reinterpret_cast<type*>(base + fp_buf_off(FB_##name));
+// Points every member at its place in an arena of fp_scratch_bytes(d) and records d.
+inline void fp_scratch_bind(FpScratch& s, uint8_t* base, const FpDims& d) {
+    s.dims = d;
+#define FP_X_(name, type, cls, count) s.name = reinterpret_cast<type*>(base + fp_buf_off(FB_##name, d));
     FP_SCRATCH_LIST(FP_X_)
 #undef FP_X_
 }
 
 template <class F> void fp_each_ptr(FpScratch& s, F&& f) {
-#define FP_X_(name, type, count) f(s.name);
+#define FP_X_(name, type, cls, count) f(s.name);
     FP_SCRATCH_LIST(FP_X_)
 #undef FP_X_
 }

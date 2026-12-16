@@ -5,15 +5,20 @@
 namespace q4amd::fp {
 
 // Enum and name of every kind, for the dispatch switches below.
-#define FP_KINDS_(X)                                                                                           \
-    X(EMBED, embed) X(HC_DOWN, hc_down) X(HC_UP, hc_up) X(PLE, ple) X(GDN_IN, gdn_in) X(GDN_CORE, gdn_core)       \
-    X(QSA_IN, qsa_in) X(QSA_SEL, qsa_sel) X(QSA_ATT, qsa_att) X(BLOCK_OUT, block_out) X(MOE_GATE, moe_gate)       \
-    X(MOE_EXP, moe_exp) X(MOE_SUM, moe_sum) X(HEAD, head) X(HEAD_MERGE, head_merge) X(DF_BODY, df_body)           \
-    X(DF_HEAD, df_head) X(DF_SELECT, df_select) X(DF_CTX, df_ctx) X(CM_GDN, cm_gdn) X(CM_CONV, cm_conv)           \
-    X(CM_KV, cm_kv) X(CM_IDX, cm_idx) X(PF_MOE, pf_moe) X(PF_GDN, pf_gdn) X(PF_QSA, pf_qsa)
+#define FP_KINDS_(X)                                                                                                   \
+    X(EMBED, embed) X(HC_DOWN, hc_down) X(HC_UP, hc_up) X(HC_CVEC, hc_cvec) X(PLE_KV, ple_kv) X(PLE_GATE, ple_gate)       \
+    X(PLE_CONV, ple_conv) X(GDN_IN, gdn_in) X(GDN_CORE, gdn_core) X(QSA_IN, qsa_in) X(QSA_SCORE, qsa_score)               \
+    X(QSA_PICK, qsa_pick) X(QSA_ATT, qsa_att) X(QSA_MERGE, qsa_merge) X(BLOCK_OUT, block_out) X(MOE_GATE, moe_gate)       \
+    X(MOE_GU, moe_gu) X(MOE_OUT, moe_out) X(HEAD, head) X(HEAD_MERGE, head_merge) X(DF_EMBED, df_embed)                   \
+    X(DF_COEF, df_coef) X(DF_QKV, df_qkv) X(DF_ATT, df_att) X(DF_MERGE, df_merge) X(DF_O, df_o) X(DF_GU, df_gu)           \
+    X(DF_DN, df_dn) X(DF_HEAD, df_head) X(DF_SELECT, df_select) X(DF_CTX, df_ctx) X(CM_GDN, cm_gdn) X(CM_CONV, cm_conv)   \
+    X(CM_KV, cm_kv) X(CM_IDX, cm_idx) X(PF_GDN_PREP, pf_gdn_prep) X(PF_GDN_OUT, pf_gdn_out)
 
 #define FP_X_(K, k) static_assert(fp_kind_index(#k) == K, "FP_KINDS_ out of step with FP_KIND_NAMES");
 FP_KINDS_(FP_X_)
+#undef FP_X_
+#define FP_X_(K, k) +1
+static_assert(0 FP_KINDS_(FP_X_) == KIND_COUNT, "FP_KINDS_ names every kind");
 #undef FP_X_
 
 // Workgroup body width of a step: c8 up to 8 tokens, w16 above.

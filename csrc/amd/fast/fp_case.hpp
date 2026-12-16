@@ -2,6 +2,7 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -19,10 +20,11 @@ inline size_t fp_elem_bytes(uint32_t e) { return e == FP_F32 || e == FP_I32 ? 4 
 // The output fpk judges a stage on: rows (a row per token slot) of cols elements at host pointer p inside the case.
 struct FpOut { const void* p; uint32_t elem, rows; size_t cols; };
 
-// ULP distance of element i of a and b: -0 equals +0, two NaNs count 0, NaN against a number or unequal integers UINT32_MAX.
+// Distance of element i: ULP for F32 and BF16 (-0 is +0, two NaNs 0, NaN and a number UINT32_MAX), |a - b| for FP_I8, else 0 or UINT32_MAX.
 inline uint32_t fp_ulp(uint32_t elem, const void* a, const void* b, size_t i) {
     const size_t n = fp_elem_bytes(elem);
     const uint8_t *pa = static_cast<const uint8_t*>(a) + i * n, *pb = static_cast<const uint8_t*>(b) + i * n;
+    if (elem == FP_I8) return (uint32_t)std::abs((int)(int8_t)*pa - (int)(int8_t)*pb);
     if (elem != FP_F32 && elem != FP_BF16) return std::memcmp(pa, pb, n) ? UINT32_MAX : 0;
     uint32_t x = 0, y = 0;
     std::memcpy(&x, pa, n);
@@ -42,6 +44,28 @@ inline uint32_t fp_max_ulp(const FpOut& o, const void* got) {
     return w;
 }
 
+// An output against its reference: worst ULP (F32, BF16; other integers exact), worst FP_I8 code distance and how many codes differ.
+struct FpDiff {
+    uint32_t ulp = 0, q = 0;
+    uint64_t q_flips = 0;
+    bool within(uint32_t max_ulp, uint32_t max_q) const { return ulp <= max_ulp && q <= max_q; }
+};
+
+// o.p holds the host reference, got the device rows.
+inline FpDiff fp_diff(const FpOut& o, const void* got) {
+    FpDiff d;
+    for (size_t i = 0; i < (size_t)o.rows * o.cols; ++i) {
+        const uint32_t e = fp_ulp(o.elem, o.p, got, i);
+        if (o.elem != FP_I8) {
+            d.ulp = std::max(d.ulp, e);
+        } else {
+            d.q = std::max(d.q, e);
+            d.q_flips += e != 0;
+        }
+    }
+    return d;
+}
+
 struct FpBlock { uint8_t* p; size_t n; };
 
 // A one-layer synthetic case on the host: the structs, every buffer they point to (zeroed, 256-byte aligned) and the step.
@@ -51,18 +75,21 @@ struct FpCase {
     FpState st{};
     FpIo io{};
     FpCtx c{};
-    int64_t* tok = nullptr;  // io.tok_ids: slot i's synthetic inputs are made from (seed, tok[i])
+    int64_t* tok = nullptr;  // io.tok_ids [T]: slot i's synthetic inputs are made from (seed, tok[i])
     std::vector<FpBlock> blk;
     std::vector<std::unique_ptr<uint8_t[]>> own;
 
-    // T tokens at position 0, tok[i] = i, parents a chain or, flat, every slot a root; scratch bound as block 0.
-    FpCase(int T, bool flat) {
+    // T tokens at position 0, tok[i] = i, parents a chain or, flat, all roots; T over FP_MAX_T is a chain step; scratch is block 0, at s.dims.
+    FpCase(int T, bool flat, int max_groups = 4096) {
         c = FpCtx{m.get(), &s, &st, &io, FpStep{}};
         c.step.T = T;
+        c.step.chain = T > FP_MAX_T;
         for (int i = 0; i < FP_MAX_T; ++i) c.step.parent[i] = (int8_t)(flat ? -1 : i - 1);
-        fp_scratch_bind(s, alloc(FP_SCRATCH_BYTES));
-        tok = alloc_n<int64_t>(FP_MAX_T);
-        for (int i = 0; i < FP_MAX_T; ++i) tok[i] = i;
+        fp_step_fill(c.step);
+        const FpDims d{std::min(T, FP_MAX_T), T, max_groups};
+        fp_scratch_bind(s, alloc(fp_scratch_bytes(d)), d);
+        tok = alloc_n<int64_t>((size_t)T);
+        for (int i = 0; i < T; ++i) tok[i] = i;
         io.tok_ids = tok;
     }
     FpCase(const FpCase&) = delete;

@@ -1,76 +1,100 @@
-// Check fpk (Task 47): each built fast-path kind on the card against fp_ref_<kind>, then token 0 in every slot against T = 1, bit for bit.
+// Check fpk (Tasks 47, 47a): each built fast-path kind on the card against fp_ref_<kind>, then token 0 in other slots against T = 1, bit for bit.
 #pragma once
 #include "amd/fast/fp_case.hpp"
 #include "amd/fast/fp_launch.hpp"
 
 namespace fp = q4amd::fp;
 
-// Name, ULP bound against fp_ref_<kind>, case builder (null for a stub; its stage has n_tasks 0 for an unsupported T), output judged.
+// One kind's fpk entry.
 struct FpKindInfo {
     const char* name;
-    uint32_t max_ulp;
-    fp::FpStage (*fill)(fp::FpCase&, uint64_t seed);
-    fp::FpOut (*out)(const fp::FpCtx&);
+    uint32_t max_ulp, max_q;                            // bounds against fp_ref_<kind>: ULP for F32 and BF16, code distance for FP_I8
+    fp::FpStage (*fill)(fp::FpCase&, uint64_t seed);   // case builder, null for a stub; n_tasks 0 for a T or step it does not support
+    fp::FpOut (*out)(const fp::FpCtx&);                // the output judged
+    uint64_t (*macs)(const fp::FpCase&);               // multiply-accumulates of the case's stage, for tmac_s; null when not counted
 };
 
-// One row per kind in enum order; a stage task sets its rows' fill and out to fp_fill_<kind> and fp_out_<kind>.
+// One row per kind in enum order; a stage task sets its rows' fill, out and macs to fp_fill_<kind>, fp_out_<kind> and fp_macs_<kind>.
 static const FpKindInfo FP_KIND_INFO[] = {
-    {"embed", 0, nullptr, nullptr},
+    {"embed", 0, 0, nullptr, nullptr, nullptr},
 
-    {"hc_down", 4, nullptr, nullptr},
+    {"hc_down", 0, 0, nullptr, nullptr, nullptr},
 
-    {"hc_up", 0, nullptr, nullptr},
+    {"hc_up", 0, 0, nullptr, nullptr, nullptr},
 
-    {"ple", 4, nullptr, nullptr},
+    {"hc_cvec", 0, 0, nullptr, nullptr, nullptr},
 
-    {"gdn_in", 4, nullptr, nullptr},
+    {"ple_kv", 0, 0, nullptr, nullptr, nullptr},
 
-    {"gdn_core", 4, nullptr, nullptr},
+    {"ple_gate", 0, 0, nullptr, nullptr, nullptr},
 
-    {"qsa_in", 0, nullptr, nullptr},
+    {"ple_conv", 0, 0, nullptr, nullptr, nullptr},
 
-    {"qsa_sel", 0, nullptr, nullptr},
+    {"gdn_in", 0, 0, nullptr, nullptr, nullptr},
 
-    {"qsa_att", 4, nullptr, nullptr},
+    {"gdn_core", 0, 0, nullptr, nullptr, nullptr},
 
-    {"block_out", 0, nullptr, nullptr},
+    {"qsa_in", 0, 0, nullptr, nullptr, nullptr},
 
-    {"moe_gate", 4, nullptr, nullptr},
+    {"qsa_score", 0, 0, nullptr, nullptr, nullptr},
 
-    {"moe_exp", 4, nullptr, nullptr},
+    {"qsa_pick", 0, 0, nullptr, nullptr, nullptr},
 
-    {"moe_sum", 0, nullptr, nullptr},
+    {"qsa_att", 0, 0, nullptr, nullptr, nullptr},
 
-    {"head", 0, nullptr, nullptr},
+    {"qsa_merge", 0, 0, nullptr, nullptr, nullptr},
 
-    {"head_merge", 0, nullptr, nullptr},
+    {"block_out", 0, 0, nullptr, nullptr, nullptr},
 
-    {"df_body", 0, nullptr, nullptr},
+    {"moe_gate", 0, 0, nullptr, nullptr, nullptr},
 
-    {"df_head", 0, nullptr, nullptr},
+    {"moe_gu", 0, 0, nullptr, nullptr, nullptr},
 
-    {"df_select", 0, nullptr, nullptr},
+    {"moe_out", 0, 0, nullptr, nullptr, nullptr},
 
-    {"df_ctx", 0, nullptr, nullptr},
+    {"head", 0, 0, nullptr, nullptr, nullptr},
 
-    {"cm_gdn", 0, nullptr, nullptr},
+    {"head_merge", 0, 0, nullptr, nullptr, nullptr},
 
-    {"cm_conv", 0, nullptr, nullptr},
+    {"df_embed", 0, 0, nullptr, nullptr, nullptr},
 
-    {"cm_kv", 0, nullptr, nullptr},
+    {"df_coef", 0, 0, nullptr, nullptr, nullptr},
 
-    {"cm_idx", 0, nullptr, nullptr},
+    {"df_qkv", 0, 0, nullptr, nullptr, nullptr},
 
-    {"pf_moe", 0, nullptr, nullptr},
+    {"df_att", 0, 0, nullptr, nullptr, nullptr},
 
-    {"pf_gdn", 0, nullptr, nullptr},
+    {"df_merge", 0, 0, nullptr, nullptr, nullptr},
 
-    {"pf_qsa", 0, nullptr, nullptr},
+    {"df_o", 0, 0, nullptr, nullptr, nullptr},
+
+    {"df_gu", 0, 0, nullptr, nullptr, nullptr},
+
+    {"df_dn", 0, 0, nullptr, nullptr, nullptr},
+
+    {"df_head", 0, 0, nullptr, nullptr, nullptr},
+
+    {"df_select", 0, 0, nullptr, nullptr, nullptr},
+
+    {"df_ctx", 0, 0, nullptr, nullptr, nullptr},
+
+    {"cm_gdn", 0, 0, nullptr, nullptr, nullptr},
+
+    {"cm_conv", 0, 0, nullptr, nullptr, nullptr},
+
+    {"cm_kv", 0, 0, nullptr, nullptr, nullptr},
+
+    {"cm_idx", 0, 0, nullptr, nullptr, nullptr},
+
+    {"pf_gdn_prep", 0, 0, nullptr, nullptr, nullptr},
+
+    {"pf_gdn_out", 0, 0, nullptr, nullptr, nullptr},
 };
 static_assert(sizeof(FP_KIND_INFO) / sizeof(FP_KIND_INFO[0]) == fp::KIND_COUNT, "one FP_KIND_INFO row per kind");
 
 constexpr uint64_t FPK_SEED = 47;
-constexpr int FPK_T[] = {1, 2, 4, 8, 16, 64};
+constexpr int FPK_T[] = {1, 2, 4, 8, 16, 64, 130};  // 130 is a chain step of three segments, for kinds whose fill supports one
+constexpr int FPK_CHAIN_SLOTS[] = {0, 63, 64, 129};  // the invariance slots of T = 130: each segment's edges
 
 static void emit(const std::string& c, const Res& r);  // defined after the check table
 
@@ -143,28 +167,36 @@ static std::vector<uint8_t> fpk_run(Ctx& x, const fp::FpCase& cs, const fp::FpSt
     return got;
 }
 
-// A built kind: device against fp_ref_<kind> at each supported T, then token 0 in every slot of a flat step against T = 1.
+// A built kind: device against fp_ref_<kind> at each supported T, then token 0 in the slots of a flat step (T = 130: a chain) against T = 1.
 static Res fpk_kind(Ctx& x, uint32_t k, const FpKindInfo& ki) {
     Res r;
-    uint32_t worst = 0;
+    fp::FpDiff worst;
     bool aborted = false, shape = true, inv = true;
-    float mx = 0, t1 = 0;
-    std::string tested;
+    float t1 = 0;
+    std::string tested, rates;
     std::vector<uint8_t> base;  // the T = 1 device output
+    const auto num = [](double v) {
+        char t[32];
+        std::snprintf(t, sizeof t, "%.6g", v);
+        return std::isfinite(v) ? std::string(t) : std::string("null");
+    };
     for (int T : FPK_T) {
         fp::FpCase cs(T, false);
         const fp::FpStage st = ki.fill(cs, FPK_SEED);
         if (st.n_tasks == 0) continue;
-        if (st.kind != k) throw Fail{"fill returned another kind"};
+        if ((uint32_t)st.kind != k) throw Fail{"fill returned another kind"};
         const fp::FpOut o = ki.out(cs.c);
         float ms = 0;
         uint32_t ab = 0;
-        const std::vector<uint8_t> got = fpk_run(x, cs, st, o, T == 1, ms, ab);
+        const std::vector<uint8_t> got = fpk_run(x, cs, st, o, T == 1 || ki.macs, ms, ab);
         fp::fp_ref_stage(&cs.c, &st);
         aborted = aborted || ab != 0 || cs.io.abort != 0;
-        worst = std::max(worst, fp::fp_max_ulp(o, got.data()));
-        mx = std::max(mx, ms);
+        const fp::FpDiff d = fp::fp_diff(o, got.data());
+        worst.ulp = std::max(worst.ulp, d.ulp);
+        worst.q = std::max(worst.q, d.q);
+        worst.q_flips += d.q_flips;
         tested += (tested.empty() ? "" : ", ") + std::to_string(T);
+        if (ki.macs) rates += (rates.empty() ? "" : ", ") + num((double)ki.macs(cs) / ((double)ms * 1e9));  // T MAC/s, median launch
         shape = shape && o.rows == (uint32_t)T;
         const size_t row = o.cols * fp::fp_elem_bytes(o.elem);
         if (T == 1) {
@@ -173,6 +205,7 @@ static Res fpk_kind(Ctx& x, uint32_t k, const FpKindInfo& ki) {
             continue;
         }
         for (int s = 0; s < T && !base.empty(); ++s) {
+            if (T > fp::FP_MAX_T && std::count(std::begin(FPK_CHAIN_SLOTS), std::end(FPK_CHAIN_SLOTS), s) == 0) continue;
             fp::FpCase ci(T, true);
             for (int j = 0; j < T; ++j) ci.tok[j] = j == s ? 0 : 1000 + j;
             const fp::FpStage si = ki.fill(ci, FPK_SEED);
@@ -180,17 +213,19 @@ static Res fpk_kind(Ctx& x, uint32_t k, const FpKindInfo& ki) {
             float ms2 = 0;
             uint32_t ab2 = 0;
             const std::vector<uint8_t> g = fpk_run(x, ci, si, oi, false, ms2, ab2);
-            mx = std::max(mx, ms2);
             aborted = aborted || ab2 != 0;
             inv = inv && oi.cols * fp::fp_elem_bytes(oi.elem) == base.size() && g.size() >= (size_t)(s + 1) * base.size() &&
                   std::memcmp(g.data() + (size_t)s * base.size(), base.data(), base.size()) == 0;
         }
     }
-    r.m.b("built", true).raw("t", "[" + tested + "]").i("max_ulp", worst).i("ulp_bound", ki.max_ulp);
+    const float mx = x.longest;  // fpk reset it before this kind: every launch above, warm-ups and medians included
+    r.m.b("built", true).raw("t", "[" + tested + "]").i("max_ulp", worst.ulp).i("ulp_bound", ki.max_ulp);
+    r.m.i("max_q", worst.q).i("q_bound", ki.max_q).i("q_flips", (long long)worst.q_flips);
     if (base.empty()) r.m.raw("invariant", "null");  // no T = 1 output to compare with
     else r.m.b("invariant", inv);
     r.m.f("max_launch_ms", mx).f("stage_us", base.empty() ? NAN : t1 * 1000.0);
-    r.pass = !tested.empty() && !aborted && shape && worst <= ki.max_ulp && (base.empty() || inv) && mx <= 250;
+    if (ki.macs) r.m.raw("tmac_s", "[" + rates + "]");  // one per entry of t
+    r.pass = !tested.empty() && !aborted && shape && worst.within(ki.max_ulp, ki.max_q) && (base.empty() || inv) && mx <= 250;
     if (tested.empty()) r.note = "no T supported";
     else if (aborted) r.note = "stage aborted";
     else if (!shape) r.note = "output rows differ from T";
@@ -203,7 +238,7 @@ static Res fpk_stub(Ctx& x, uint32_t k, fp::FpCase& cs, const FpkDev& d) {
     Res r;
     bool ok = true;
     for (int T : {1, 16}) {
-        const fp::FpStage st{k, 0, q4amd::TAPE_NO_DEP, 1, {}};
+        const fp::FpStage st{(uint16_t)k, 0, 1};
         HIPCK(hipMemcpy(d.st, &st, sizeof st, hipMemcpyHostToDevice));
         HIPCK(hipMemset(reinterpret_cast<uint8_t*>(d.io) + offsetof(fp::FpIo, abort), 0, 4));
         cs.c.step.T = T;  // the launcher picks the width from the host step
@@ -230,6 +265,8 @@ static Res fpk(Ctx& x) {
     for (uint32_t k = 0; k < fp::KIND_COUNT; ++k) {
         const FpKindInfo& ki = FP_KIND_INFO[k];
         Res kr;
+        const float longest = x.longest;
+        x.longest = 0;  // this kind's launches only, for its max_launch_ms
         try {
             kr = ki.fill ? fpk_kind(x, k, ki) : fpk_stub(x, k, sc, sd);
         } catch (const Fail& f) {
@@ -241,6 +278,7 @@ static Res fpk(Ctx& x) {
             kr.m.b("built", ki.fill != nullptr);
             kr.note = "host memory";
         }
+        x.longest = std::max(longest, x.longest);
         built += ki.fill != nullptr;
         if (!kr.pass) failed += (failed.empty() ? "" : ", ") + jstr(ki.name);
         emit(std::string("fpk.") + ki.name, kr);

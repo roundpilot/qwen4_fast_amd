@@ -29,14 +29,8 @@
 #if __has_include("amd/fast/fp_commit.hpp")
 #include "amd/fast/fp_commit.hpp"
 #endif
-#if __has_include("amd/fast/fp_pf_moe.hpp")
-#include "amd/fast/fp_pf_moe.hpp"
-#endif
 #if __has_include("amd/fast/fp_pf_gdn.hpp")
 #include "amd/fast/fp_pf_gdn.hpp"
-#endif
-#if __has_include("amd/fast/fp_pf_qsa.hpp")
-#include "amd/fast/fp_pf_qsa.hpp"
 #endif
 
 #if defined(__HIPCC__)
@@ -67,7 +61,13 @@ FP_STUB(hc_down)
 
 FP_STUB(hc_up)
 
-FP_STUB(ple)
+FP_STUB(hc_cvec)
+
+FP_STUB(ple_kv)
+
+FP_STUB(ple_gate)
+
+FP_STUB(ple_conv)
 
 FP_STUB(gdn_in)
 
@@ -75,23 +75,41 @@ FP_STUB(gdn_core)
 
 FP_STUB(qsa_in)
 
-FP_STUB(qsa_sel)
+FP_STUB(qsa_score)
+
+FP_STUB(qsa_pick)
 
 FP_STUB(qsa_att)
+
+FP_STUB(qsa_merge)
 
 FP_STUB(block_out)
 
 FP_STUB(moe_gate)
 
-FP_STUB(moe_exp)
+FP_STUB(moe_gu)
 
-FP_STUB(moe_sum)
+FP_STUB(moe_out)
 
 FP_STUB(head)
 
 FP_STUB(head_merge)
 
-FP_STUB(df_body)
+FP_STUB(df_embed)
+
+FP_STUB(df_coef)
+
+FP_STUB(df_qkv)
+
+FP_STUB(df_att)
+
+FP_STUB(df_merge)
+
+FP_STUB(df_o)
+
+FP_STUB(df_gu)
+
+FP_STUB(df_dn)
 
 FP_STUB(df_head)
 
@@ -107,10 +125,8 @@ FP_STUB(cm_kv)
 
 FP_STUB(cm_idx)
 
-FP_STUB(pf_moe)
+FP_STUB(pf_gdn_prep)
 
-FP_STUB(pf_gdn)
-
-FP_STUB(pf_qsa)
+FP_STUB(pf_gdn_out)
 
 }  // namespace q4amd::fp
