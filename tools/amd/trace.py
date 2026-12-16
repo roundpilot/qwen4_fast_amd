@@ -19,7 +19,7 @@ def fnv1a64(data, h=FNV_OFF):
     return h
 
 
-def read_trace(d):
+def read_trace(d, keys=KEYS):
     out = []
     with open(os.path.join(d, "steps.jsonl"), encoding="utf-8") as f:
         for ln, line in enumerate(f, 1):
@@ -31,7 +31,7 @@ def read_trace(d):
                 raise ValueError("steps.jsonl line %d: bad JSON (%s)" % (ln, e))
             if not isinstance(s, dict):
                 raise ValueError("steps.jsonl line %d: not an object" % ln)
-            miss = [k for k in KEYS if k not in s]
+            miss = [k for k in keys if k not in s]
             if miss:
                 raise ValueError("steps.jsonl line %d: missing %s" % (ln, ", ".join(miss)))
             out.append(s)
@@ -94,8 +94,19 @@ def _argmax(ids, logits):
     return ids[j]
 
 
-def compare(ref, cand, exact):
+def _path_of(tr):
+    ps = {s.get("path") for s in tr}
+    return next(iter(ps)) if len(ps) == 1 and None not in ps else None
+
+
+def compare(ref, cand, exact, allow_same_path=False):
     res = {"pass": True, "steps": 0}
+    if not exact:
+        rp, cp = _path_of(ref), _path_of(cand)
+        ok = rp in ("ref", "fast") and cp in ("ref", "fast") and (rp != cp or allow_same_path)
+        res["paths"] = {"ref": rp, "cand": cp, "ok": ok}
+        if not ok:
+            res["pass"] = False
     n = min(len(ref), len(cand))
     mis = n if len(ref) != len(cand) else None
     for i in range(n):
@@ -182,6 +193,294 @@ def round_stats(tr):
             "router_recall_per_layer": [h / a if a else None for h, a in zip(hit, act)]}
 
 
+LAYERS, HC_DIM, LAYER_BOUND = 41, 8192, 1e-2
+CHUNK = 1 << 20
+SEL_LAYERS, SEL_K = 10, 512
+
+
+def _need_file(path, size=None):
+    try:
+        n = os.path.getsize(path)
+    except OSError as e:
+        raise ValueError("%s: %s" % (path, e.strerror or e))
+    if size is not None and n != size:
+        raise ValueError("%s: size %d, expected %d" % (path, n, size))
+    return n
+
+
+def layers(ref_file, cand_file, B, bound=LAYER_BOUND):
+    if not isinstance(B, int) or isinstance(B, bool) or B < 1:
+        raise ValueError("B must be a positive integer")
+    row = B * HC_DIM * 4
+    exp = LAYERS * row
+    _need_file(ref_file, exp)
+    _need_file(cand_file, exp)
+    out, first = [], None
+    with open(ref_file, "rb") as fr, open(cand_file, "rb") as fc:
+        for l in range(LAYERS):
+            mx = sd = sr = 0.0
+            left = row
+            while left:
+                n = min(left, CHUNK)
+                br, bc = fr.read(n), fc.read(n)
+                if len(br) != n or len(bc) != n:
+                    raise ValueError("layers file shrank while reading")
+                left -= n
+                a = struct.unpack("<%df" % (n // 4), br)
+                d = [x - y for x, y in zip(a, struct.unpack("<%df" % (n // 4), bc))]
+                dd, rr = sum(x * x for x in d), sum(x * x for x in a)
+                if not (math.isfinite(dd) and math.isfinite(rr)):
+                    mx = sd = sr = math.inf
+                    break
+                mx, sd, sr = max(mx, max(map(abs, d))), sd + dd, sr + rr
+            rel = math.inf if sr == math.inf else (math.sqrt(sd / sr) if sr else (0.0 if sd == 0 else math.inf))
+            out.append({"layer": l, "max_abs": mx, "rel_rms": rel})
+            if first is None and not rel <= bound:
+                first = l
+    return {"pass": first is None, "batch": B, "bound": bound, "first_over": first, "layers": out}
+
+
+# section -> element kind; kv_k and kv_v follow the snapshot's kv_mode
+SEC_KIND = {"gdn_state": "f32", "gdn_conv": "f32", "ple_conv": "bf16", "idx_tail": "bf16", "df_k": "bf16",
+            "df_v": "bf16", "kv_scale": "f16", "ple_prev": "i64", "ids": "i64", "df_ctx_len": "i32"}
+FMT = {"f32": ("f", 4), "f16": ("e", 2), "i64": ("q", 8), "i32": ("i", 4)}
+
+
+def _vals(kind, b):
+    if kind == "bf16":
+        w = struct.unpack("<%dH" % (len(b) // 2), b)
+        return struct.unpack("<%df" % len(w), struct.pack("<%dI" % len(w), *[x << 16 for x in w]))
+    if kind == "i8":
+        return struct.unpack("<%db" % len(b), b)
+    if kind == "i4":
+        return [(x - 16 if x > 7 else x) for v in b for x in (v & 15, v >> 4)]
+    f, n = FMT[kind]
+    return struct.unpack("<%d%s" % (len(b) // n, f), b)
+
+
+def _esize(kind):
+    return {"bf16": 2, "i8": 1, "i4": 1}.get(kind) or FMT[kind][1]
+
+
+def _seg_diff(fa, fb, kind, nbytes):
+    """Return (max_rel, max_q, differing, total) for one run of one element kind."""
+    isf = kind in ("f32", "f16", "bf16")
+    es = _esize(kind)
+    left, mx, scale, ndiff, tot = nbytes, 0, 0.0, 0, 0
+    while left:
+        n = min(left, CHUNK - CHUNK % 8)
+        ba, bb = fa.read(n), fb.read(n)
+        if len(ba) != n or len(bb) != n:
+            raise ValueError("snapshot shrank while reading")
+        left -= n
+        va, vb = _vals(kind, ba), _vals(kind, bb)
+        tot += len(va)
+        if isf:
+            fin = [abs(x) for x in va if x - x == 0]
+            scale = max(scale, max(fin, default=0.0))
+        if ba == bb:
+            continue
+        for x, y in zip(va, vb):
+            if x == y or (isf and x != x and y != y):
+                continue
+            ndiff += 1
+            d = abs(x - y)
+            mx = max(mx, d if d == d else math.inf)
+    if isf:
+        return (0.0 if mx == 0 else (mx / scale if scale and mx != math.inf else math.inf)), None, ndiff, tot
+    return None, mx, ndiff, tot
+
+
+def snapdiff(a, b, max_rel=None, max_q=None):
+    ha, hb = read_snapshot_header(a), read_snapshot_header(b)
+    for k in ("kv_mode", "cur_pos", "max_seq"):
+        if ha[k] != hb[k]:
+            raise ValueError("snapshots differ in %s (%d, %d)" % (k, ha[k], hb[k]))
+    sa, sb = ha["sections"], hb["sections"]
+    if set(sa) != set(sb):
+        raise ValueError("snapshots differ in sections: %s" % ", ".join(sorted(set(sa) ^ set(sb))))
+    size_a, size_b = _need_file(a), _need_file(b)
+    res, bad = {}, []
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        for name, (oa, na, _) in sa.items():
+            ob, nb, _ = sb[name]
+            if na != nb:
+                raise ValueError("%s: size differs (%d, %d)" % (name, na, nb))
+            if oa + na > size_a or ob + nb > size_b:
+                raise ValueError("%s: section extends past end of file" % name)
+            kind = SEC_KIND.get(name) or {"kv_k": "i8", "kv_v": "i8"}.get(name)
+            if name in ("kv_k", "kv_v"):
+                kind = ("bf16", "i8", "i4")[ha["kv_mode"]] if ha["kv_mode"] < 3 else None
+            runs = []
+            if name == "idx_keys":
+                gn = ha["cur_pos"] // 4
+                if na != SEL_LAYERS * gn * 132:
+                    raise ValueError("idx_keys: size %d, expected %d" % (na, SEL_LAYERS * gn * 132))
+                runs = [("i8", gn * 128), ("f32", gn * 4)] * SEL_LAYERS
+            elif kind is None:
+                raise ValueError("%s: unknown section or kv_mode" % name)
+            else:
+                if na % _esize(kind):
+                    raise ValueError("%s: size %d is not a multiple of %d" % (name, na, _esize(kind)))
+                runs = [(kind, na)]
+            fa.seek(oa)
+            fb.seek(ob)
+            rel = q = None
+            nd = tot = 0
+            for k, nbytes in runs:
+                r, qq, d, t = _seg_diff(fa, fb, k, nbytes)
+                nd, tot = nd + d, tot + t
+                rel = r if r is None else max(rel or 0.0, r)
+                q = qq if qq is None else max(q or 0, qq)
+            res[name] = {"max_rel": rel, "max_q": q, "diff_share": nd / tot if tot else 0.0, "equal": nd == 0}
+            if (max_rel is not None and rel is not None and not rel <= max_rel) or \
+               (max_q is not None and q is not None and q > max_q):
+                bad.append(name)
+    return {"pass": not bad, "failed": bad, "sections": res}
+
+
+def _tf_rows(d):
+    out = {}
+    for s in read_trace(d, ("kind",)):
+        if s["kind"] != "tf":
+            continue
+        pos = s.get("pos")
+        if not isinstance(pos, int) or isinstance(pos, bool):
+            raise ValueError("%s: tf record without integer pos" % d)
+        if pos in out:
+            raise ValueError("%s: two tf records at position %d" % (d, pos))
+        out[pos] = (s, json.dumps([s.get(k) for k in ("out_ids", "top64_ids", "top64_logits")]))
+    return out
+
+
+def invariance(dirs):
+    if len(dirs) < 2:
+        raise ValueError("invariance needs at least two directories")
+    rows = [_tf_rows(d) for d in dirs]
+    res = {"pass": True, "dirs": list(dirs), "positions": len(rows[0])}
+    for d, r in zip(dirs[1:], rows[1:]):
+        if set(r) != set(rows[0]):
+            res.update({"pass": False, "positions_differ": {"dir": d, "missing": sorted(set(rows[0]) - set(r))[:8],
+                                                            "extra": sorted(set(r) - set(rows[0]))[:8]}})
+            return res
+    for pos in sorted(rows[0]):
+        for d, r in zip(dirs[1:], rows[1:]):
+            if r[pos][1] != rows[0][pos][1]:
+                res.update({"pass": False, "first_diff": {"pos": pos, "dir": d, "window": r[pos][0].get("window"),
+                                                          "against": dirs[0], "against_window": rows[0][pos][0].get("window")}})
+                return res
+    return res
+
+
+def _sel_blocks(d):
+    out = []
+    for s in read_trace(d):
+        if "sel_off" in s:
+            off, n = s["sel_off"], s["n"]
+            if not all(isinstance(v, int) and not isinstance(v, bool) for v in (off, n)) or off < 0 or n < 1:
+                raise ValueError("%s: step %s has a bad sel_off or n" % (d, s["step"]))
+            out.append((s, off, n))
+    return out
+
+
+def sel_overlap(ref, cand):
+    ba, bb = _sel_blocks(ref), _sel_blocks(cand)
+    if len(ba) != len(bb):
+        raise ValueError("sparse records differ: %d against %d" % (len(ba), len(bb)))
+    pa, pb = os.path.join(ref, "sel.bin"), os.path.join(cand, "sel.bin")
+    sa, sb = _need_file(pa), _need_file(pb)
+    per = [[] for _ in range(SEL_LAYERS)]
+    rb = SEL_K * 4
+    with open(pa, "rb") as fa, open(pb, "rb") as fb:
+        for (r, oa, n), (c, ob, m) in zip(ba, bb):
+            if any(r.get(k) != c.get(k) for k in ALIGN) or n != m:
+                raise ValueError("step %s: records not aligned" % r["step"])
+            if oa + n * SEL_LAYERS * rb > sa or ob + n * SEL_LAYERS * rb > sb:
+                raise ValueError("step %s: sel block extends past end of sel.bin" % r["step"])
+            for t in range(n):
+                for q in range(SEL_LAYERS):
+                    pos = (t * SEL_LAYERS + q) * rb
+                    fa.seek(oa + pos)
+                    fb.seek(ob + pos)
+                    x = {v for v in struct.unpack("<%di" % SEL_K, fa.read(rb)) if v >= 0}
+                    y = {v for v in struct.unpack("<%di" % SEL_K, fb.read(rb)) if v >= 0}
+                    if x:
+                        per[q].append(len(x & y) / len(x))
+    lay = [{"layer": q, "median": statistics.median(v) if v else None, "min": min(v) if v else None, "n": len(v)}
+           for q, v in enumerate(per)]
+    allv = [x for v in per for x in v]
+    return {"pass": True, "records": len(ba), "layers": lay,
+            "median": statistics.median(allv) if allv else None, "min": min(allv) if allv else None}
+
+
+def _top(ids, vals):
+    m = max(vals)
+    return min(i for i, v in zip(ids, vals) if v == m)
+
+
+def argmax(d):
+    checked, bad = 0, []
+    for s in read_trace(d, ("kind",)):
+        ids, lg, out = s.get("top64_ids", []), s.get("top64_logits", []), s.get("out_ids", [])
+        if not ids and not lg:
+            continue
+        ok = len(ids) == len(lg) == len(out) and all(isinstance(r, list) and isinstance(v, list) and r and len(r) == len(v)
+                                                      and all(isinstance(x, (int, float)) and math.isfinite(x) for x in v)
+                                                      for r, v in zip(ids, lg))
+        for j in range(len(out) if ok else 0):
+            checked += 1
+            if out[j] != _top(ids[j], lg[j]):
+                bad.append({"step": s.get("step"), "row": j, "out": out[j], "expected": _top(ids[j], lg[j])})
+        if not ok:
+            bad.append({"step": s.get("step"), "row": None, "error": "malformed rows"})
+    return {"pass": not bad, "checked": checked, "bad": bad[:8], "bad_count": len(bad)}
+
+
+def _draft_rows(s, d):
+    try:
+        ids, vals = s["df_top16_i"], s["df_top16_v"]
+        ok = len(ids) == len(vals) and all(len(a) == len(b) > 1 and all(math.isfinite(x) for x in b) for a, b in zip(ids, vals))
+    except (KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise ValueError("%s: draft step %s has no valid df_top16_i and df_top16_v" % (d, s.get("step")))
+    return ids, vals
+
+
+def draft(ref, cand, max_abs=None, min_tree=None):
+    ra = [s for s in read_trace(ref) if s["kind"] == "draft"]
+    ca = [s for s in read_trace(cand) if s["kind"] == "draft"]
+    if len(ra) != len(ca):
+        raise ValueError("draft records differ: %d against %d" % (len(ra), len(ca)))
+    checked = tdiff = tree_eq = 0
+    worst = 0.0
+    for r, c in zip(ra, ca):
+        if any(r.get(k) != c.get(k) for k in ALIGN):
+            raise ValueError("step %s: draft records not aligned" % r["step"])
+        (ri, rv), (ci, cv) = _draft_rows(r, ref), _draft_rows(c, cand)
+        if len(ri) != len(ci):
+            raise ValueError("step %s: draft position counts differ" % r["step"])
+        for a, av, b, bv in zip(ri, rv, ci, cv):
+            top = sorted(av, reverse=True)
+            if top[0] - top[1] > MARGIN:
+                checked += 1
+                tdiff += _top(a, av) != _top(b, bv)
+            cm = dict(zip(b, bv))
+            worst = max([worst] + [abs(v - cm[i]) for i, v in zip(a, av) if i in cm])
+        tree_eq += r.get("tree") == c.get("tree")
+    share = tree_eq / len(ra) if ra else None
+    ok = not tdiff and not (max_abs is not None and worst > max_abs) and not (min_tree is not None and (share or 0) < min_tree)
+    return {"pass": ok, "drafts": len(ra), "top_checked": checked, "top_diff": tdiff, "worst_abs": worst, "tree_equal_share": share}
+
+
+def _emit(res, out=None):
+    if out:
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump(res, f, indent=1)
+    print(json.dumps(res))
+    return 0 if res["pass"] else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="tools.amd.trace")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -189,12 +488,44 @@ def main(argv=None):
     c.add_argument("ref")
     c.add_argument("cand")
     c.add_argument("--exact", action="store_true")
+    c.add_argument("--allow-same-path", action="store_true")
     c.add_argument("--out", required=True)
     sub.add_parser("stats").add_argument("dir")
     sub.add_parser("verify-snapshot").add_argument("file")
+    p = sub.add_parser("layers")
+    p.add_argument("ref")
+    p.add_argument("cand")
+    p.add_argument("batch", type=int)
+    p.add_argument("--bound", type=float, default=LAYER_BOUND)
+    p = sub.add_parser("snapdiff")
+    p.add_argument("a")
+    p.add_argument("b")
+    p.add_argument("--max-rel", type=float)
+    p.add_argument("--max-q", type=int)
+    p = sub.add_parser("invariance")
+    p.add_argument("dirs", nargs="+")
+    p = sub.add_parser("sel-overlap", aliases=["sel_overlap"])
+    p.add_argument("ref")
+    p.add_argument("cand")
+    sub.add_parser("argmax").add_argument("dir")
+    p = sub.add_parser("draft")
+    p.add_argument("ref")
+    p.add_argument("cand")
+    p.add_argument("--max-abs", type=float)
+    p.add_argument("--min-tree", type=float)
+    for q in {id(x): x for x in list(sub.choices.values())[3:]}.values():
+        q.add_argument("--out")
     a = ap.parse_args(argv)
+    try:
+        return _run(a)
+    except (ValueError, OSError) as e:
+        print("ERROR: %s" % e, file=sys.stderr)
+        return 2
+
+
+def _run(a):
     if a.cmd == "compare":
-        res = compare(read_trace(a.ref), read_trace(a.cand), a.exact)
+        res = compare(read_trace(a.ref), read_trace(a.cand), a.exact, a.allow_same_path)
         with open(a.out, "w", encoding="utf-8") as f:
             json.dump(res, f, indent=1)
         print(json.dumps(res))
@@ -202,6 +533,18 @@ def main(argv=None):
     if a.cmd == "stats":
         print(json.dumps(round_stats(read_trace(a.dir))))
         return 0
+    if a.cmd == "layers":
+        return _emit(layers(a.ref, a.cand, a.batch, a.bound), a.out)
+    if a.cmd == "snapdiff":
+        return _emit(snapdiff(a.a, a.b, a.max_rel, a.max_q), a.out)
+    if a.cmd == "invariance":
+        return _emit(invariance(a.dirs), a.out)
+    if a.cmd in ("sel-overlap", "sel_overlap"):
+        return _emit(sel_overlap(a.ref, a.cand), a.out)
+    if a.cmd == "argmax":
+        return _emit(argmax(a.dir), a.out)
+    if a.cmd == "draft":
+        return _emit(draft(a.ref, a.cand, a.max_abs, a.min_tree), a.out)
     errs = verify_snapshot(a.file)
     for e in errs:
         print(e)
