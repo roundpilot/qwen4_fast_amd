@@ -83,7 +83,7 @@ static Res ntload(Ctx& x) {
     }
     const double sn = pct(ms_state[0], 0.5), sb = pct(ms_state[1], 0.5), gn = pct(gbps_w[0], 0.5), gb = pct(gbps_w[1], 0.5);
     const double state_ratio = sn / sb, weights_ratio = gb / gn;
-    r.pass = ok;
+    r.pass = ok && x.longest <= 250;
     if (!ok) r.note = "wrong sum";
     r.m.i("occ", occ_a).i("workgroups", wg_a).i("occ_nt", occ_b).i("workgroups_nt", wg_b).i("occ_state", occ_s).i("workgroups_state", wg_s)
         .i("rounds", ROUNDS).f("ms_state_after_normal", sn).f("ms_state_after_nt", sb).f("state_ratio", state_ratio)
@@ -155,7 +155,7 @@ static Res phase(Ctx& x) {
     double g[LAYOUTS];
     for (int l = 0; l < LAYOUTS; ++l) g[l] = pct(gbps[l], 0.5);
     const double gain = 100.0 * (std::max(g[1], g[2]) / g[0] - 1.0);
-    r.pass = ok;
+    r.pass = ok && x.longest <= 250;
     if (!ok) r.note = "wrong sum";
     r.m.i("occ", x.occ).i("workgroups", SPANS).i("launches", LAUNCHES);
     for (int l = 0; l < LAYOUTS; ++l) r.m.f(("gbps_" + std::string(names[l])).c_str(), g[l]);

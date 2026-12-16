@@ -171,6 +171,11 @@ static void* volatile r1m_keep;  // the held memory escapes through it, so its w
 static Res r1m(Ctx& x) {
     using namespace q4amd;
     Res r;
+    const size_t dev_bytes = sizeof(TapeState) + (size_t)R1B_STAGES * R1B_TASKS * sizeof(TapeTask) + 2 * R1B_WORDS * 4 + R1B_STAGES * 8 +
+                             MBOX_WORDS * 4 + sizeof(R1mOut);  // the DMem buffers below
+    size_t fr = 0, tot = 0;
+    HIPCK(hipMemGetInfo(&fr, &tot));
+    if (fr < dev_bytes + (size_t)VRAM_RESERVE_MIB * MIB) throw Fail{"not enough free VRAM"};
     // Stands for the rest of the engine, so the table competes for memory instead of resting in standby.
     std::vector<unsigned char> hold((size_t)x.hold_mib * MIB, 1);
     r1m_keep = hold.data();

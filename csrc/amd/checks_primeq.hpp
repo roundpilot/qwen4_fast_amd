@@ -150,6 +150,6 @@ static Res primeq(Ctx& x) {
     else for (const char* k : {"dot2_bad", "dot2_max_abs_err", "dot2_first_bad_class", "dot2_zero_sign"}) r.m.raw(k, "null");
     r.m.b("has_fdot2", has).b("f16_exact", bad[2] == 0).b("dot2_exact", has && bad[3] == 0);
     if (!has) r.note = "no fdot2";
-    r.pass = bad[0] == 0 && bad[1] == 0 && err[2] <= 64 && (!has || err[3] <= 64);
+    r.pass = bad[0] == 0 && bad[1] == 0 && err[2] <= 64 && (!has || err[3] <= 64) && x.longest <= 250;
     return r;
 }
