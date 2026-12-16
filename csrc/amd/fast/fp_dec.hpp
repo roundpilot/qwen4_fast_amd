@@ -1,9 +1,12 @@
-// Fast-path integer decode per GGML type (rules K1, K11): one sub-block's integer codes and FP32 scale products, host and device.
+// Fast-path integer decode per GGML type (rules K1, K11) and the tile-major weight layout (decision 9), host and device.
 #pragma once
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 
-#define Q4AMD_WITH_IQ3_TABLES  // iq3_presigned; an includer that includes arith_host.hpp first defines it too
+#define Q4AMD_WITH_IQ3_TABLES  // the q4iq host tables; a TU that included arith_host.hpp first has them already (engine_iq.cu)
 #include "amd/arith_host.hpp"
+#include "amd/fast/fp_types.hpp"
 #include "model_format_iq.hpp"
 
 #if defined(__clang__)
@@ -30,7 +33,7 @@ Q4AMD_FN bool fp_type_float(uint32_t t) { return t == q4iq::GGML_TYPE_F32 || t =
 Q4AMD_FN int fp_sub_len(uint32_t t) {
     switch (t) {
         case q4iq::GGML_TYPE_Q8_0: case q4iq::GGML_TYPE_Q4_0: case q4iq::GGML_TYPE_IQ4_NL: case q4iq::GGML_TYPE_IQ4_XS:
-        case q4iq::GGML_TYPE_Q4_K: case q4iq::GGML_TYPE_Q5_K: case q4iq::GGML_TYPE_IQ3_XXS: return 32;
+        case q4iq::GGML_TYPE_Q4_K: case q4iq::GGML_TYPE_Q5_K: case q4iq::GGML_TYPE_IQ3_XXS: case q4iq::GGML_TYPE_IQ3_S: return 32;
         case q4iq::GGML_TYPE_Q6_K: return 16;
         default: return 0;
     }
@@ -48,6 +51,7 @@ Q4AMD_FN int fp_blk_bytes(uint32_t t) {
         case q4iq::GGML_TYPE_Q5_K: return 176;
         case q4iq::GGML_TYPE_Q6_K: return 210;
         case q4iq::GGML_TYPE_IQ3_XXS: return 98;
+        case q4iq::GGML_TYPE_IQ3_S: return 110;
         default: return 0;
     }
 }
@@ -64,6 +68,15 @@ Q4AMD_FN FP_INL void fp_nib32_(const uint8_t* qs, const int8_t* tab, int8_t* q) 
     for (int i = 0; i < 32; ++i) {
         const int v = (qs[i & 15] >> (4 * (i >> 4))) & 15;
         q[i] = (int8_t)(tab ? tab[v] : v - 8);
+    }
+}
+
+// 4 codes from one grid entry: byte i, negated where bit i of sign4 is set.
+Q4AMD_FN FP_INL void fp_grid4_(uint32_t e, int sign4, int8_t* q) {
+    FP_UNROLL
+    for (int i = 0; i < 4; ++i) {
+        const int v = (int)((e >> (8 * i)) & 0xFFu);
+        q[i] = (int8_t)((sign4 >> i) & 1 ? -v : v);
     }
 }
 
@@ -125,10 +138,18 @@ Q4AMD_FN FP_INL int fp_dec_blk(uint32_t type, const uint8_t* b, int j, FpSub* ou
             out->dw = fp_f16_(b) * (0.5f + (float)(aux >> 28)) * 0.5f;
             FP_UNROLL
             for (int l = 0; l < 4; ++l) {
-                const uint8_t sg = q4iq::h_ksigns_iq2xs[(aux >> (7 * l)) & 127u];
-                iq3_presigned(b[2 + 8 * j + 2 * l], (uint8_t)(sg & 15), out->q + 8 * l);
-                iq3_presigned(b[3 + 8 * j + 2 * l], (uint8_t)(sg >> 4), out->q + 8 * l + 4);
+                const int sg = q4iq::h_ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+                fp_grid4_(q4iq::h_iq3xxs_grid[b[2 + 8 * j + 2 * l]], sg, out->q + 8 * l);
+                fp_grid4_(q4iq::h_iq3xxs_grid[b[3 + 8 * j + 2 * l]], sg >> 4, out->q + 8 * l + 4);
             }
+            return 0;
+        }
+        case q4iq::GGML_TYPE_IQ3_S: {  // d, qs[64], qh[8], signs[32], scales[4]
+            out->dw = fp_f16_(b) * (float)(1 + 2 * ((b[106 + (j >> 1)] >> (4 * (j & 1))) & 15));
+            const int qh = b[66 + j];
+            FP_UNROLL
+            for (int g = 0; g < 8; ++g)  // grid entry g: its 9th index bit is bit g of qh, its signs a nibble of signs
+                fp_grid4_(q4iq::h_iq3s_grid[b[2 + 8 * j + g] | (((qh >> g) & 1) << 8)], b[74 + 4 * j + (g >> 1)] >> (4 * (g & 1)), out->q + 4 * g);
             return 0;
         }
         default: return -1;
@@ -140,6 +161,30 @@ Q4AMD_FN FP_INL int fp_dec_sub(uint32_t type, const uint8_t* row, int sub, FpSub
     const int per = fp_blk_subs(type);
     if (per == 0) return -1;
     return fp_dec_blk(type, row + fp_blk_bytes(type) * (sub / per), sub % per, out);
+}
+
+// Bytes of an n-by-k tensor in the fast layout, the raw size; 0 for a type not loaded or k not a whole number of blocks.
+Q4AMD_FN size_t fp_w_bytes(uint32_t type, uint32_t n, uint32_t k) {
+    if (fp_type_float(type)) return (size_t)n * k * (type == q4iq::GGML_TYPE_F32 ? 4 : 2);
+    const uint32_t blk = (uint32_t)(fp_blk_subs(type) * fp_sub_len(type));
+    return blk == 0 || k % blk ? 0 : (size_t)n * (k / blk) * (size_t)fp_blk_bytes(type);
+}
+
+// Block column b of a row: tiles of 16 rows, each block column holds its tile's rows in order; a last short tile is just shorter.
+Q4AMD_FN const uint8_t* fp_blk_at(const FpW& w, uint32_t row, uint32_t b) {
+    const uint32_t r0 = row & ~15u, rt = w.n - r0 < 16u ? w.n - r0 : 16u;
+    return w.p + (size_t)r0 * w.row_bytes + ((size_t)b * rt + (row & 15u)) * (size_t)fp_blk_bytes(w.type);
+}
+
+// Host: raw GGML rows in file order to the fast layout, fp_w_bytes bytes at dst; F32 and BF16 stay row-major.
+inline void fp_repack(uint32_t type, uint32_t n, uint32_t k, const uint8_t* src_rows, uint8_t* dst) {
+    const size_t bytes = fp_w_bytes(type, n, k);
+    if (bytes == 0) return;
+    if (fp_type_float(type)) { std::memcpy(dst, src_rows, bytes); return; }
+    const size_t rb = bytes / n, bb = (size_t)fp_blk_bytes(type);
+    const FpW w{dst, type, n, k, (uint32_t)rb};
+    for (uint32_t r = 0; r < n; ++r)
+        for (uint32_t b = 0; b < rb / bb; ++b) std::memcpy(dst + (fp_blk_at(w, r, b) - dst), src_rows + r * rb + b * bb, bb);
 }
 
 }  // namespace q4amd::fp

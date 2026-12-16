@@ -9,7 +9,9 @@
 
 #include "amd/compat_int.hpp"
 #ifdef Q4AMD_WITH_IQ3_TABLES
+#ifndef Q4AMD_HAVE_NGRID_IQ1S  // a TU that already has NGRID_IQ1S defines this first
 constexpr int NGRID_IQ1S = 2048;  // the tables header expects the includer to define it
+#endif
 #include "ggml_iq_tables_host.hpp"
 #endif
 
