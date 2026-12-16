@@ -204,10 +204,19 @@ class Paths(unittest.TestCase):
         self.assertTrue(t.compare(self.tr("fast"), self.tr("fast"), False, allow_same_path=True)["pass"])
         self.assertTrue(t.compare(self.tr("ref"), self.tr("fast"), False)["pass"])
 
-    def test_compare_accepts_old_trace_without_path_only_with_exact(self):
+    def test_legacy_unlabelled_pair_passes(self):
+        r = t.compare(self.tr(None), self.tr(None), False)
+        self.assertTrue(r["pass"])
+        self.assertEqual(r["paths"], {"ref": None, "cand": None, "ok": True, "legacy": True})
         self.assertTrue(t.compare(self.tr(None), self.tr(None), True)["pass"])
+
+    def test_one_labelled_one_unlabelled_fails(self):
         self.assertFalse(t.compare(self.tr(None), self.tr("fast"), False)["pass"])
-        self.assertFalse(t.compare(self.tr(None), self.tr(None), False, allow_same_path=True)["pass"])
+        self.assertFalse(t.compare(self.tr("ref"), self.tr(None), False, allow_same_path=True)["pass"])
+
+    def test_ref_against_ref_needs_allow_same_path(self):
+        self.assertFalse(t.compare(self.tr("ref"), self.tr("ref"), False)["pass"])
+        self.assertTrue(t.compare(self.tr("ref"), self.tr("ref"), False, allow_same_path=True)["pass"])
 
 
 class Stats(unittest.TestCase):

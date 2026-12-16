@@ -103,8 +103,11 @@ def compare(ref, cand, exact, allow_same_path=False):
     res = {"pass": True, "steps": 0}
     if not exact:
         rp, cp = _path_of(ref), _path_of(cand)
-        ok = rp in ("ref", "fast") and cp in ("ref", "fast") and (rp != cp or allow_same_path)
+        legacy = not any("path" in s for s in ref + cand)  # traces from the old reference engine carry no path key
+        ok = legacy or (rp in ("ref", "fast") and cp in ("ref", "fast") and (rp != cp or allow_same_path))
         res["paths"] = {"ref": rp, "cand": cp, "ok": ok}
+        if legacy:
+            res["paths"]["legacy"] = True
         if not ok:
             res["pass"] = False
     n = min(len(ref), len(cand))

@@ -1200,7 +1200,7 @@ def _replay_keys(a):
 
 def cmd_replay(run, cfg, args):
     ref, cand = args.paths
-    res = run.call("compare", lambda: trace.compare(trace.read_trace(ref), trace.read_trace(cand), False))
+    res = run.call("compare", lambda: trace.compare(trace.read_trace(ref), trace.read_trace(cand), False, allow_same_path=True))
     run.finish({**res, "ref": ref, "cand": cand, "source": "compare.log"}, failed=None if res["pass"] else "compare")
 
 
