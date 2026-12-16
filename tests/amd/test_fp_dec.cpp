@@ -1,9 +1,10 @@
-// Host test for csrc/amd/fast/fp_dec.hpp (Task 48): integer decode per GGML type, bit for bit against the built dequantisers.
+// Host test for csrc/amd/fast/fp_dec.hpp (Tasks 48, 48a): integer decode per GGML type, bit for bit against the dequantisers; the tile-major layout.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>  // gguf_trunk.hpp uses std::atoi
 #include <cstring>
+#include <initializer_list>
 #include <random>
 #include <vector>
 
@@ -17,7 +18,7 @@ static int g_fail = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); g_fail++; } } while (0)
 
 static const uint32_t kInt[] = {GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K,
-                                GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_0, GGML_TYPE_IQ3_XXS};
+                                GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_0, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S};
 constexpr int NB = 4;                  // blocks per test row, so sub indices cross blocks
 constexpr int ROWS = 4096 / NB;        // 4,096 blocks per type
 
@@ -33,12 +34,12 @@ static uint32_t rand_f16(std::mt19937& rng) {
     return ((h >> 10) & 31u) == 31u ? h ^ 0x4000u : h;
 }
 
-// NB random blocks of type t with finite FP16 scales.
-static std::vector<uint8_t> rand_row(std::mt19937& rng, uint32_t t) {
+// nblk random blocks of type t with finite FP16 scales.
+static std::vector<uint8_t> rand_row(std::mt19937& rng, uint32_t t, size_t nblk = NB) {
     const size_t bb = ggml_type_size(t);
-    std::vector<uint8_t> r(NB * bb);
+    std::vector<uint8_t> r(nblk * bb);
     for (auto& b : r) b = (uint8_t)rng();
-    for (int k = 0; k < NB; ++k) {
+    for (size_t k = 0; k < nblk; ++k) {
         uint8_t* b = r.data() + k * bb;
         put_f16(t == GGML_TYPE_Q6_K ? b + 208 : b, rand_f16(rng));
         if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K) put_f16(b + 2, rand_f16(rng));
@@ -51,6 +52,7 @@ static void test_each_type_matches_dequant_block() {
     std::vector<float> x(256);
     for (auto& v : x) v = (float)((int)(rng() % 20001u) - 10000) * 0.0137f;
     for (uint32_t t : kInt) {
+        if (t == GGML_TYPE_IQ3_S) continue;  // gguf_trunk has no IQ3_S dequant: test_iq3s_matches_dequant_block
         const int n = fp_sub_len(t), bw = (int)ggml_blck_size(t), bb = (int)ggml_type_size(t);
         long bad = 0;
         for (int it = 0; it < ROWS; ++it) {
@@ -197,7 +199,7 @@ static void test_unknown_type_is_refused() {
     std::vector<uint8_t> row(1024, 0x5A);
     FpSub o, keep;
     std::memset(&keep, 0xA5, sizeof keep);
-    for (uint32_t t : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_M}) {
+    for (uint32_t t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ1_M}) {
         std::memcpy(&o, &keep, sizeof o);
         CHECK(fp_dec_sub(t, row.data(), 0, &o) == -1);
         CHECK(std::memcmp(&o, &keep, sizeof o) == 0);
@@ -210,7 +212,7 @@ static void test_unknown_type_is_refused() {
         CHECK(std::memcmp(&o, &keep, sizeof o) == 0);
         CHECK(fp_type_known(t) && fp_type_float(t) && fp_sub_len(t) == 0);
     }
-    // Every other id is unknown: the eight integer types and the two float types only.
+    // Every other id is unknown: the nine integer types and the two float types only.
     for (uint32_t t = 0; t < 300; ++t) {
         bool dec = false;
         for (uint32_t k : kInt) dec = dec || k == t;
@@ -226,12 +228,144 @@ static void test_unknown_type_is_refused() {
     CHECK(!fp_type_known(0xFFFFFFFFu) && fp_dec_sub(0xFFFFFFFFu, row.data(), 0, &o) == -1);
 }
 
+// GGML's dequantize_row_iq3_s (ggml-quants.c) for one block, in its own form; gguf_trunk::dequant_block has no IQ3_S.
+static void dequant_iq3s_ggml(float* y, const uint8_t* blk) {
+    const float d = gguf_trunk::f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
+    const uint8_t* qs = blk + 2;
+    const uint8_t* qh = blk + 66;
+    const uint8_t* signs = blk + 74;
+    const uint8_t* scales = blk + 106;
+    for (int ib32 = 0; ib32 < 8; ib32 += 2) {
+        const float db1 = d * (float)(1 + 2 * (scales[ib32 / 2] & 0xf));
+        const float db2 = d * (float)(1 + 2 * (scales[ib32 / 2] >> 4));
+        for (int half = 0; half < 2; ++half) {
+            const float db = half ? db2 : db1;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t* grid1 = (const uint8_t*)(h_iq3s_grid + (qs[2 * l + 0] | ((qh[half] << (8 - 2 * l)) & 256)));
+                const uint8_t* grid2 = (const uint8_t*)(h_iq3s_grid + (qs[2 * l + 1] | ((qh[half] << (7 - 2 * l)) & 256)));
+                for (int j = 0; j < 4; ++j) {
+                    y[j + 0] = db * (float)grid1[j] * (signs[l] & h_kmask_iq2xs[j + 0] ? -1.f : 1.f);
+                    y[j + 4] = db * (float)grid2[j] * (signs[l] & h_kmask_iq2xs[j + 4] ? -1.f : 1.f);
+                }
+                y += 8;
+            }
+            qs += 8;
+            signs += 4;
+        }
+        qh += 2;
+    }
+}
+
+static void test_iq3s_matches_dequant_block() {
+    std::mt19937 rng(4804);
+    long bad = 0;
+    int lo = 99, hi = -99;
+    for (int it = 0; it < ROWS; ++it) {
+        const std::vector<uint8_t> row = rand_row(rng, GGML_TYPE_IQ3_S);
+        for (int k = 0; k < NB; ++k) {
+            float ref[256];
+            dequant_iq3s_ggml(ref, row.data() + 110 * k);
+            for (int j = 0; j < 8; ++j) {
+                FpSub o{};
+                bad += fp_dec_sub(GGML_TYPE_IQ3_S, row.data(), 8 * k + j, &o) != 0;
+                bad += o.n != 32 || o.q_unsigned != 0 || bits(o.mw) != 0;
+                for (int i = 0; i < 32; ++i) {
+                    const float v = (float)o.q[i] * o.dw;
+                    bad += bits(v - o.mw) != bits(ref[32 * j + i]);
+                    lo = o.q[i] < lo ? o.q[i] : lo;
+                    hi = o.q[i] > hi ? o.q[i] : hi;
+                }
+            }
+        }
+    }
+    if (bad || lo != -15 || hi != 15) std::printf("IQ3_S: range [%d, %d], %ld mismatches\n", lo, hi, bad);
+    CHECK(bad == 0 && lo == -15 && hi == 15);
+}
+
+constexpr uint32_t LK = 768;  // layout columns: 3 blocks of 256, 24 of 32
+
+static size_t raw_row_bytes(uint32_t t, uint32_t k) { return (size_t)(k / ggml_blck_size(t)) * ggml_type_size(t); }
+
+static void test_layout_round_trips() {
+    std::mt19937 rng(4805);
+    for (uint32_t t : kInt)
+        for (uint32_t n : {16u, 64u, 260u, 2048u}) {
+            const size_t rb = raw_row_bytes(t, LK), bytes = n * rb, bb = ggml_type_size(t);
+            const uint32_t nb = LK / (uint32_t)ggml_blck_size(t);
+            const int per = fp_blk_subs(t);
+            const std::vector<uint8_t> raw = rand_row(rng, t, (size_t)n * nb);
+            std::vector<uint8_t> dst(bytes + 64, 0xEE);
+            fp_repack(t, n, LK, raw.data(), dst.data());
+            const FpW w{dst.data(), t, n, LK, (uint32_t)rb};
+            long bad = 0;
+            for (uint32_t r = 0; r < n; ++r)
+                for (uint32_t b = 0; b < nb; ++b) {
+                    const uint8_t* p = fp_blk_at(w, r, b);
+                    if (p < dst.data() || p + bb > dst.data() + bytes) { ++bad; continue; }
+                    for (int j = 0; j < per; ++j) {
+                        FpSub a{}, e{};
+                        bad += fp_dec_blk(t, p, j, &a) != 0;
+                        bad += fp_dec_sub(t, raw.data() + r * rb, (int)b * per + j, &e) != 0;
+                        bad += !same(a, e);
+                    }
+                }
+            for (size_t i = bytes; i < dst.size(); ++i) bad += dst[i] != 0xEE;  // nothing written past fp_w_bytes
+            if (bad) std::printf("type %u, n %u: %ld bad blocks\n", t, n, bad);
+            CHECK(bad == 0);
+        }
+    // F32 and BF16 stay row-major: the repack is a copy
+    for (uint32_t t : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        const size_t bytes = fp_w_bytes(t, 260, LK);
+        std::vector<uint8_t> src(bytes), dst(bytes + 64, 0xEE);
+        for (auto& v : src) v = (uint8_t)rng();
+        fp_repack(t, 260, LK, src.data(), dst.data());
+        CHECK(bytes > 0 && std::memcmp(src.data(), dst.data(), bytes) == 0 && dst[bytes] == 0xEE);
+    }
+}
+
+static void test_layout_adds_no_bytes() {
+    for (uint32_t t : kInt)
+        for (uint32_t n : {1u, 15u, 16u, 17u, 260u, 2048u}) CHECK(fp_w_bytes(t, n, LK) == n * raw_row_bytes(t, LK));
+    CHECK(fp_w_bytes(GGML_TYPE_F32, 260, LK) == 260u * LK * 4 && fp_w_bytes(GGML_TYPE_BF16, 260, LK) == 260u * LK * 2);
+    CHECK(fp_w_bytes(GGML_TYPE_IQ2_XS, 260, LK) == 0 && fp_w_bytes(0xFFFFFFFFu, 260, LK) == 0);  // not packed
+    CHECK(fp_w_bytes(GGML_TYPE_Q8_0, 260, 48) == 0 && fp_w_bytes(GGML_TYPE_Q4_K, 16, 32 * 9) == 0);  // k not whole blocks
+    CHECK(fp_w_bytes(GGML_TYPE_Q8_0, 248320, 2048) == (size_t)248320 * 64 * 34);  // a vocabulary-sized head
+}
+
+static void test_tile_blocks_are_contiguous() {
+    for (uint32_t t : kInt)
+        for (uint32_t n : {15u, 260u}) {  // a lone short tile; 16 full tiles and a last one of 4 rows
+            const size_t rb = raw_row_bytes(t, LK), bb = ggml_type_size(t);
+            const uint32_t nb = LK / (uint32_t)ggml_blck_size(t);
+            std::vector<uint8_t> buf(fp_w_bytes(t, n, LK));
+            const FpW w{buf.data(), t, n, LK, (uint32_t)rb};
+            std::vector<int> hit(buf.size() / bb, 0);
+            long bad = 0;
+            for (uint32_t r0 = 0; r0 < n; r0 += 16) {
+                const uint32_t rt = n - r0 < 16u ? n - r0 : 16u;
+                for (uint32_t b = 0; b < nb; ++b)
+                    for (uint32_t i = 0; i < rt; ++i) {  // column b of the tile is rt blocks from r0 * rb + b * rt * bb
+                        const size_t off = (size_t)(fp_blk_at(w, r0 + i, b) - buf.data());
+                        bad += off != (size_t)r0 * rb + ((size_t)b * rt + i) * bb;
+                        if (off % bb == 0 && off / bb < hit.size()) hit[off / bb]++;
+                    }
+            }
+            for (int h : hit) bad += h != 1;  // every block slot once: a permutation of the raw blocks
+            if (bad) std::printf("type %u, n %u: %ld blocks out of place\n", t, n, bad);
+            CHECK(bad == 0);
+        }
+}
+
 int main() {
     test_each_type_matches_dequant_block();
     test_iq3_codes_equal_iq3_unpack();
     test_integer_ranges();
     test_min_term_is_subtracted();
     test_unknown_type_is_refused();
+    test_iq3s_matches_dequant_block();
+    test_layout_round_trips();
+    test_layout_adds_no_bytes();
+    test_tile_blocks_are_contiguous();
     if (g_fail) { std::printf("%d failures\n", g_fail); return 1; }
     std::printf("fp_dec OK\n");
     return 0;
