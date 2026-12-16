@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
+#include <iterator>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -77,11 +78,11 @@ static Tiles tiles(const std::vector<FpStage>& p, uint32_t kind, int layer) {
     return t;
 }
 
-// The kinds of a layer in program order, PLE left out.
+// The kinds of a layer in program order, EMBED and PLE left out.
 static std::vector<uint32_t> layer_kinds(const std::vector<FpStage>& p, int layer) {
     std::vector<uint32_t> k;
     for (const FpStage& x : p)
-        if (x.layer == layer && x.kind != PLE_KV && x.kind != PLE_GATE && x.kind != PLE_CONV) k.push_back(x.kind);
+        if (x.layer == layer && x.kind != EMBED && x.kind != PLE_KV && x.kind != PLE_GATE && x.kind != PLE_CONV) k.push_back(x.kind);
     return k;
 }
 
