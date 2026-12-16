@@ -324,6 +324,16 @@ class T(unittest.TestCase):
                          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         self.assertEqual((env["gpu_mem_mib_idle"], env["gpus"][0]["name"]), (512, "RX"))
 
+    def test_env_hashes_iq3_gguf(self):
+        iq3 = os.path.join(self.d, "iq3.gguf")
+        with open(iq3, "wb") as f:
+            f.write(b"abc")
+        with mock.patch.object(R, "_ps_json", return_value=None), mock.patch.object(R, "_git_head", return_value=None), \
+                mock.patch.object(R, "query_gpu_mem_mib", return_value=None):
+            env = ORIG_COLLECT_ENV({"iq3_gguf": iq3})
+        self.assertEqual(env["files"]["iq3_gguf"], {"path": iq3, "size": 3,
+                                                    "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"})
+
 
 if __name__ == "__main__":
     unittest.main()

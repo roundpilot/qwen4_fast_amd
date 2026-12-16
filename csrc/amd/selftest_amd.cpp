@@ -1154,9 +1154,10 @@ static bool wmma(Ctx& x, J& m) {
         auto run = [&](int it) { k_amd_wmma_f16_reg<<<blocks, 256>>>(it, out.as<float>()); };
         const int it = wmma_iters(timed(x, [&] { run(256); }));
         const float ms = timed(x, [&] { run(it); });
+        if (!(ms > 0)) throw Fail{"WMMA time 0"};
         live_cols(m, "tflops_wmma_f16_reg", waves * it * 4 * 8192.0 / (ms * 1e9));
         // Sustained: launches of at most 100 ms for 3 s; median of those ending in the last second.
-        const int sit = std::max(1, (int)(it * 90.0 / ms));
+        const int sit = (int)std::clamp(it * 90.0 / ms, 1.0, it * 4.5);  // 90 ms by either timing: the probe sized it for 20 ms
         std::vector<double> last;
         const auto t0 = clk::now();
         while (since_us(t0) < 3e6) {

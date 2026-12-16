@@ -192,6 +192,7 @@ template <class F> static CgRun cg_run(Ctx& x, int start, int max, const DMem& d
         const float t = timed(x, [&] { launch(o.rows, i % windows * o.rows); });
         if (since_us(t0) >= 2e6) last.push_back(t);
     }
+    if (last.empty()) throw Fail{"no sustained launch"};
     o.ms = pct(last, 0.5);
     return o;
 }

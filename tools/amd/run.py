@@ -23,7 +23,7 @@ from tools.gpu_mem import query_gpu_mem_mib
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BENCH_DIR = os.path.join(REPO, "benchmarks", "a2a_rx7900xtx_heretic_v3")
 HASHED = ("engine_exe", "selftest_exe", "gguf_check_exe", "trunk_gguf", "ple_gguf", "dflash",
-          "llama_server_exe", "llama_quantize_exe", "mixed_trunk_gguf")
+          "llama_server_exe", "llama_quantize_exe", "mixed_trunk_gguf", "iq3_gguf")
 
 TOOLS = {n: os.path.join(REPO, "tools", n + ".py") for n in
          ("eval_accuracy", "eval_longctx", "eval_kld", "bench_a2a_strata", "bench_standard_v1_a2a", "serve")}
