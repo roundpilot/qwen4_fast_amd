@@ -41,12 +41,39 @@ inline uint64_t band_need_bytes(double need_gib) {
     return (n + ALLOC_GRANULE - 1) & ~(ALLOC_GRANULE - 1);
 }
 
+constexpr int REF_BLAS_SCRATCH_MIB = 288;  // the reference's FP32 BLAS scratch, counted in every band
+
+// A band's whole need for the reference: its model need plus the BLAS scratch.
+inline uint64_t band_total_bytes(const BandPlan& b) { return band_need_bytes(b.need_gib + REF_BLAS_SCRATCH_MIB / 1024.0); }
+
 inline uint64_t plan_alloc_bytes(uint64_t free_bytes, double need_gib) {
     const uint64_t reserve = (uint64_t)VRAM_RESERVE_MIB << 20;
     if (free_bytes <= reserve) return 0;
     const uint64_t need = band_need_bytes(need_gib);
     const uint64_t avail = free_bytes - reserve;
     return need < avail ? need : avail;
+}
+
+// Decision 8: min(HIP free, DXGI budget - usage) less the reserve, never below 0.
+inline uint64_t fp_budget_bytes(uint64_t hip_free, bool has_dxgi, uint64_t dxgi_budget, uint64_t dxgi_usage) {
+    uint64_t avail = hip_free;
+    if (has_dxgi) {
+        const uint64_t d = dxgi_budget > dxgi_usage ? dxgi_budget - dxgi_usage : 0;
+        if (d < avail) avail = d;
+    }
+    const uint64_t reserve = (uint64_t)VRAM_RESERVE_MIB << 20;
+    return avail > reserve ? avail - reserve : 0;
+}
+
+struct KvPick { int mode; const char* reason; };  // mode 0 is a refusal
+
+// req_mode 0 = no --kv. A flag is never overridden; otherwise INT8 to 512K when it fits, else INT4 when it fits, else a refusal.
+inline KvPick fp_kv_pick(int req_mode, int max_seq, uint64_t need_int8, uint64_t need_int4, uint64_t budget) {
+    if (req_mode == 1 || req_mode == 2) return {(req_mode == 1 ? need_int8 : need_int4) <= budget ? req_mode : 0, "flag"};
+    const bool int8_default = max_seq <= 524288;
+    if (int8_default && need_int8 <= budget) return {1, "default"};
+    if (need_int4 <= budget) return {2, int8_default ? "fit" : "default"};
+    return {0, "none fits"};
 }
 
 }  // namespace q4amd

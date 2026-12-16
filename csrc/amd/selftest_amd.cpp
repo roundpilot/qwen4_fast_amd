@@ -1043,7 +1043,7 @@ static Res r4(Ctx& x) {
     for (const q4amd::BandPlan& band : q4amd::BANDS) {
         size_t fr = 0, tot = 0;
         HIPCK(hipMemGetInfo(&fr, &tot));
-        const uint64_t plan = q4amd::plan_alloc_bytes(fr, band.need_gib), need = q4amd::band_need_bytes(band.need_gib);
+        const uint64_t plan = q4amd::plan_alloc_bytes(fr, band.need_gib + q4amd::REF_BLAS_SCRATCH_MIB / 1024.0), need = q4amd::band_total_bytes(band);
         std::vector<DMem> slabs;
         uint64_t got = 0;
         bool stopped = false;
