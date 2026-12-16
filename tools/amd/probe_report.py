@@ -55,7 +55,7 @@ def pair_counts(lines):
 
 
 def barrier_inv(lines):
-    """True when every s_barrier after a wait (s_sleep and buffer_gl0_inv since the last barrier) meets a buffer_gl0_inv before the next vector load, and one does."""
+    """True when every s_barrier after a wait (s_sleep and buffer_gl0_inv since the last barrier) meets a buffer_gl0_inv before the next vector load, and one does; a wait barrier still pending at the end of the listing counts as not proven."""
     waits, ok, pending, sleep, inv = 0, True, False, False, False
     for l in lines:
         m = _mnemonic(l)
@@ -69,7 +69,7 @@ def barrier_inv(lines):
             inv, pending = True, False
         elif m.startswith(_VLOAD) and pending:
             ok = pending = False
-    return waits > 0 and ok
+    return waits > 0 and ok and not pending
 
 
 def report(disasm_text, source):

@@ -105,6 +105,11 @@ class T(unittest.TestCase):
             (["s_sleep 1", "s_barrier"] + load, False),
             (fence + ["s_barrier"] + load, False),
             (wait[:-1] + fence + load, False),
+            # a wait barrier still unresolved at the end of the kernel is not proven
+            (wait + fence + load + ["s_sleep 1", "s_barrier"] + fence, True),
+            (wait + fence + load + ["s_sleep 1"] + fence + ["s_barrier", "s_endpgm"], False),
+            (wait, False),
+            (wait + ["ds_load_b32 v1, v0"], False),
         ]
         for body, want in cases:
             self.assertIs(P.barrier_inv(body), want, body)
