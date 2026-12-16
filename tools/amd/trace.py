@@ -375,10 +375,10 @@ def invariance(dirs):
     return res
 
 
-def _sel_blocks(d):
+def _sel_blocks(d, pos0):
     out = []
     for s in read_trace(d):
-        if "sel_off" in s:
+        if "sel_off" in s and s["pos"] >= pos0:
             off, n = s["sel_off"], s["n"]
             if not all(isinstance(v, int) and not isinstance(v, bool) for v in (off, n)) or off < 0 or n < 1:
                 raise ValueError("%s: step %s has a bad sel_off or n" % (d, s["step"]))
@@ -386,8 +386,9 @@ def _sel_blocks(d):
     return out
 
 
-def sel_overlap(ref, cand):
-    ba, bb = _sel_blocks(ref), _sel_blocks(cand)
+def sel_overlap(ref, cand, pos0=0):
+    # pos0: records from a snapshot's position on, so a run that loaded it pairs with the reference's later steps
+    ba, bb = _sel_blocks(ref, pos0), _sel_blocks(cand, pos0)
     if len(ba) != len(bb):
         raise ValueError("sparse records differ: %d against %d" % (len(ba), len(bb)))
     pa, pb = os.path.join(ref, "sel.bin"), os.path.join(cand, "sel.bin")

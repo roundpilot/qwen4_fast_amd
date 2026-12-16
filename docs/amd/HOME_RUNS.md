@@ -25,6 +25,8 @@ Steps 8 and 9 need an artifact built after the Phase 1b collectors addendum; an 
 
 Steps 10 and 11 need the CI artifact built after revision 3 of that addendum, and `probes.json` must stay next to the programs. A folder built at home with `build_home.ps1` has no `probes.json`, so `day-one` then fails at `probes`, with every other verdict still listed.
 
+Steps 12 to 17 need an artifact with the fast path (`--caps` lists `fast`); an older build stops them at the `caps` step.
+
 ## Config
 
 Copy `tools/amd/home_config.example.json` to `home.json` and fill in your paths. Paths with spaces are fine. The `gate_b` numbers are the quality bar; the two agreement numbers are still a proposal.
@@ -43,10 +45,16 @@ Copy `tools/amd/home_config.example.json` to `home.json` and fill in your paths.
 9. `python -m tools.amd.run tree-log --config home.json`. Logs every speculative tree on HumanEval and the chat prompts, then scores them offline.
 10. `python -m tools.amd.run day-one --config home.json`. No model needed. About fifteen minutes. It ends with a memory sweep that fills the card on purpose, so the desktop may slow down for a few seconds. Run it once on an idle desktop and once with a browser and a 4K video playing, and send both folders. `--no-paging` skips the sweep.
 11. `python -m tools.amd.run offline --config home.json`. Logs HumanEval and the chat prompts with extra fields, runs one 250K-token prompt, then scores everything offline. No number from this run is a speed. Set `iq3_gguf` in `home.json` to the GSQ-RCO-IQ3_XXS trunk; the entropy score reads it, or `trunk_gguf` when it is not set.
+12. `python -m tools.amd.run fast-kernels --config home.json`. Every fast-path kernel against its host reference, then frame pacing for six kernel lengths; keep a video playing. `--quick` shortens the pacing test.
+13. `python -m tools.amd.run fast-smoke --config home.json`. The fast path follows the reference for four tokens on a short, a 2K and an 8K prompt; logits, every layer, the saved state and VRAM against the plan are compared.
+14. `python -m tools.amd.run fast-invariance --config home.json`. The same 64 tokens at windows of 1 to 16 and as three trees, below and across position 2,051; every result must match.
+15. `python -m tools.amd.run fast-replay --config home.json`. The fast path follows the reference and its drafter over the Gate A prompts and from 128K and 246K snapshots. `--quick` runs the short prompts only.
+16. `python -m tools.amd.run fast-prefill --config home.json`. Chunked prefill against the same 2K and 20K prompts fed one token at a time, then against the reference on 2K. The 20K leg takes a few minutes; `--quick` skips it.
+17. `python -m tools.amd.run gate-a --config home.json --path fast`, then `gate-b` with `--path fast`. Exactness and quality on the fast path.
 
 ## Good to know
 
 - Nothing here changes Windows, driver or registry settings. Never raise `TdrDelay` to make a step pass.
 - The tools stop only the processes they started. If your Strata launch script detaches the server, `h2h` stops with an error instead of killing it.
 - A failed step still leaves its folder with `summary.json` naming the step; send it back the same way.
-- Numbers from these runs are reference-path results, not the fast engine.
+- Numbers from steps 1 to 11 are reference-path results, not the fast engine. Steps 12 to 17 run the fast path.

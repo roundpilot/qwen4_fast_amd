@@ -220,6 +220,10 @@ class Risk(Base):
 
 
 ENGINE = """\
+if "--caps" in argv:
+    print("AMD_CAPS " + " ".join(CAPS))
+    sys.exit(0)
+print("ARGV " + json.dumps(argv))
 trace, mode = arg("--trace"), arg("--mode")
 if trace:
     os.makedirs(trace, exist_ok=True)
@@ -253,6 +257,7 @@ if mode == CRASH_MODE:
 """
 
 LONGCTX = """\
+print("ARGV " + json.dumps(argv))
 lengths = arg("--lengths").split(",")
 mode = arg("--mode", "both")
 for i, L in enumerate(lengths):
@@ -267,9 +272,9 @@ print("Needle: %d/%d" % (len(lengths), len(lengths)))
 
 
 class EngineBase(Base):
-    def engine(self, mismatch=False, accept=None, parity_lines=None, diff_mode=None, crash_mode="-"):
+    def engine(self, mismatch=False, accept=None, parity_lines=None, diff_mode=None, crash_mode="-", caps=("fast",)):
         return self.double("engine", ENGINE, MISMATCH=mismatch, ACCEPT=accept, PARITY_LINES=parity_lines or {},
-                           DIFF_MODE=diff_mode, CRASH_MODE=crash_mode)
+                           DIFF_MODE=diff_mode, CRASH_MODE=crash_mode, CAPS=list(caps))
 
     def setUp(self):
         super().setUp()
@@ -352,6 +357,7 @@ class GateA(EngineBase):
 
 
 ACC = """\
+print("ARGV " + json.dumps(argv))
 kv = "int4" if "int4" in argv else "int8"
 track = "mixed" if any("mixed" in a for a in argv) else "base"
 he, gsm = COUNTS[track][kv]
@@ -642,23 +648,23 @@ class MixedPlan(Base):
 
 
 class Replay(Base):
-    def trace_dir(self, name, out=5):
+    def trace_dir(self, name, out=5, path="fast"):
         d = os.path.join(self.d, name)
         os.makedirs(d)
         step = {"step": 0, "kind": "nospec", "pos": 3, "n": 1, "in_ids": [1], "out_ids": [out],
-                "top64_ids": [[out, 9]], "top64_logits": [[2.0, 1.0]], "hash": {"kv_rows": "ab"}}
+                "top64_ids": [[out, 9]], "top64_logits": [[2.0, 1.0]], "hash": {"kv_rows": "ab"}, "path": path}
         with open(os.path.join(d, "steps.jsonl"), "w") as f:
             f.write(json.dumps(step) + "\n")
         return d
 
     def test_replay_equal_traces_pass(self):
-        a, b = self.trace_dir("a"), self.trace_dir("b")
+        a, b = self.trace_dir("a", path="ref"), self.trace_dir("b")
         rc, s, _ = self.run_cmd("replay", a, b)
         self.assertEqual((rc, s["status"]), (0, "ok"))
         self.assertEqual((s["results"]["ref"], s["results"]["cand"]), (a, b))
 
     def test_replay_difference_fails_compare(self):
-        rc, s, _ = self.run_cmd("replay", self.trace_dir("a"), self.trace_dir("b", out=6))
+        rc, s, _ = self.run_cmd("replay", self.trace_dir("a", path="ref"), self.trace_dir("b", out=6))
         self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "compare"))
         self.assertFalse(s["results"]["pass"])
 
@@ -1354,6 +1360,355 @@ class Offline(P1BBase):
         self.assertIn("trace_code/tree.jsonl", res["errors"]["code"])
         self.assertEqual([res["verdicts"][k] for k in self.SETS], ["no_data"] * 3 + ["keep"] * 3)
         self.assertEqual([k["domain"] for _, k in self.calls["anchor_hits"]], ["chat"])
+
+
+FAST_CAPS = CAPS + ["fast"]
+
+# the engine of Task 62 as the plan gives it: --amd-path, --amd-follow, --amd-window, --amd-tree, --amd-sel-from
+FAST_ENGINE = """\
+import struct
+if "--caps" in argv:
+    print("AMD_CAPS " + " ".join(CAPS))
+    sys.exit(0)
+print("ARGV " + json.dumps(argv))
+fast = arg("--amd-path") == "fast"
+path = "fast" if fast and not SAME_PATH else "ref"
+trace, chunk, new, at = arg("--trace"), int(arg("--pf-chunk")), int(arg("--max-new")), arg("--snap-at")
+follow, load, window = arg("--amd-follow"), arg("--snap-load"), arg("--amd-window")
+L = len(open(arg("--ids-file")).readline().split(","))
+start = struct.unpack_from("<IIQQI", open(load, "rb").read(64), 8)[2] if load else 0
+if fast:
+    print("[fast] vram_need_mib=20000 vram_budget_mib=22000 budget_src=dxgi kv=1 kv_reason=flag")
+    print("[fast] vram_used_mib=%d stages_per_step=418" % (20000 + VRAM_OVER))
+
+def rec(kind, pos, n, rows=0, **kw):
+    r = {"kind": kind, "pos": pos, "n": n, "in_ids": [5] * min(n, 8), "hash": {}, "path": path, "ms": 4.0, **kw}
+    if rows:
+        r.update(out_ids=[9 if fast and ARGMAX_BAD else 5] * rows, top64_ids=[[5, 9]] * rows,
+                 top64_logits=[[2.0, 1.0]] * rows)
+    return r
+
+if follow:
+    src = [s for s in map(json.loads, open(os.path.join(follow, "steps.jsonl"))) if s["pos"] >= start]
+    if window:
+        recs = [rec("tf", p, 1, 1, window=int(window)) for s in src for p in range(s["pos"], s["pos"] + s["n"])]
+        if int(window) == INV_DIFF:
+            recs[0]["top64_logits"] = [[2.0, 1.5]]
+    else:
+        keep = ("df_top16_i", "df_top16_v", "tree", "accepted")
+        recs = [rec(s["kind"], s["pos"], s["n"], len(s.get("out_ids", [])), **{k: s[k] for k in keep if k in s})
+                for s in src]
+        for r in recs:
+            if r["kind"] == "draft" and DRAFT_BAD:
+                r["df_top16_i"] = [[9, 5]] * 7
+else:
+    recs = [rec("prefill", p, min(chunk, L - p), int(p + chunk >= L)) for p in range(0, L, chunk)]
+    if arg("--mode") == "nospec":
+        recs += [rec("nospec", L + j, 1, 1) for j in range(new - 1)]
+    else:
+        for i in range(ROUNDS):
+            recs += [rec("draft", L + 8 * i, 1, df_top16_i=[[5, 9]] * 7, df_top16_v=[[2.0, 1.0]] * 7,
+                         tree=list(range(-1, 7))), rec("verify", L + 8 * i, 8, 8), rec("commit", L + 8 * i, 8, accepted=8)]
+# sel blocks on the first two sparse decode records only, to keep the files small
+sel = []
+for r in recs:
+    if "--trace-sel" in argv and r["kind"] in ("nospec", "verify") and r["pos"] + r["n"] > 2051 and len(sel) < 2:
+        r["sel_off"] = sum(map(len, sel))
+        shift = 256 if fast and OWN_SEL and not arg("--amd-sel-from") else 0
+        sel.append(struct.pack("<%di" % (r["n"] * 5120), *[i % 512 + shift for i in range(r["n"] * 5120)]))
+if trace:
+    os.makedirs(trace, exist_ok=True)
+    with open(os.path.join(trace, "steps.jsonl"), "w") as f:
+        f.writelines(json.dumps({"step": i, **r}) + "\\n" for i, r in enumerate(recs))
+    if sel:
+        with open(os.path.join(trace, "sel.bin"), "wb") as f:
+            f.write(b"".join(sel))
+    step = arg("--trace-layers-step")
+    if step is not None:
+        if int(step) != next(i for i, r in enumerate(recs) if r["kind"] != "prefill"):
+            print("layers step %s is not the first decode step" % step)
+            sys.exit(5)
+        with open(os.path.join(trace, "layers_%s.f32" % step), "wb") as f:
+            for l in range(41):
+                f.write(struct.pack("<8192f", *[2.0 if fast and l == FIRST_OVER else 1.0] * 8192))
+if arg("--snap-save"):
+    if not follow and arg("--mode") == "nospec" and not L <= int(at) <= L + new - 1:
+        print("ERROR: no snapshot written for --snap-at %s" % at)
+        sys.exit(1)
+    with open(arg("--snap-save"), "wb") as f:
+        f.write((b"Q4SNAP01" + struct.pack("<IIQQI", 1, 1, int(at), int(arg("--max-seq")), 1)).ljust(64, b"\\0"))
+        f.write(struct.pack("<24sQQQ", b"gdn_state", 112, 16, 0))
+        f.write(struct.pack("<4f", 1.0, 2.0, 3.0, 4.5 if fast and SNAP_BAD else 4.0))
+if fast and not follow and not load:
+    for p in range(0, L, chunk):
+        print("[fast] nongemm_ms=%s" % NONGEMM)
+if fast:
+    print("[fast] max_launch_ms=%s" % LAUNCH)
+"""
+
+FAST_SELFTEST = """\
+if "--list" in argv:
+    print(" ".join(c for c in "r0 r1 r5 fpk frames".split() if c not in OMIT))
+    sys.exit(0)
+print("ARGV " + json.dumps(argv))
+def line(c, ok, m, note=""):
+    print(json.dumps({"check": c, "pass": ok, "metrics": m, "note": note}))
+line("R0", True, {})
+for k, m in KINDS.items():
+    line("fpk." + k, m.pop("pass", True), m, "" if m["built"] else "not built")
+line("fpk", True, {"kinds": len(KINDS), "built": 2, "failed": []})
+line("frames", True, {"dropped": [0] * 6, "late": [0] * 6, "safe_ms": 33.0, "max_launch_ms": FRAMES_MS})
+"""
+
+KIND_OK = {"built": True, "t": [1, 2], "max_ulp": 0, "ulp_bound": 0, "max_q": 0, "q_bound": 0, "q_flips": 0,
+           "invariant": True, "max_launch_ms": 2.5, "stage_us": 4.1}
+KINDS = {"embed": {**KIND_OK, "tmac_s": [0.5, 0.9]}, "hc_down": {"built": False, "stub_abort": True},
+         "gdn_core": {**KIND_OK, "gdn_core_ms": [1.0, 2.0, 3.0]}}
+FAST_RUNS = ("fast-kernels", "fast-smoke", "fast-invariance", "fast-replay", "fast-prefill")
+
+
+class Fast(P1BBase):
+    @staticmethod
+    def fake_tokenize(run, cfg, name, texts):
+        # cut prompts need their length; 250,000 ids cover the 246K cut
+        if name == "tok_short" or not name.startswith("tok_"):
+            return Base.fake_tokenize(run, cfg, name, texts)
+        path = os.path.join(run.dir, name + ".ids")
+        with open(path, "w") as f:
+            f.write(",".join(map(str, range(250000))) + "\n")
+        return path, [0]
+
+    def fast(self, sub, *argv, caps=FAST_CAPS, kinds=None, frames_ms=150.2, **eng):
+        consts = {"CAPS": caps, "SAME_PATH": False, "ARGMAX_BAD": False, "FIRST_OVER": -1, "SNAP_BAD": False,
+                  "VRAM_OVER": 0, "LAUNCH": 12.5, "INV_DIFF": 0, "ROUNDS": 140, "DRAFT_BAD": False, "OWN_SEL": False,
+                  "NONGEMM": 20.0, **{k.upper(): v for k, v in eng.items()}}
+        st = self.double("fast_selftest", FAST_SELFTEST, OMIT=[], KINDS=kinds or KINDS, FRAMES_MS=frames_ms)
+        return self.run_cmd(sub, *argv, engine_exe=self.double("fast_engine", FAST_ENGINE, **consts), selftest_exe=st)
+
+    def test_fast_runs_fail_at_caps_on_old_engine(self):
+        for sub in FAST_RUNS:
+            rc, s, _ = self.fast(sub, "--quick", caps=CAPS)
+            self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "caps"), sub)
+            self.assertIn("engine_exe predates this addendum: no fast", s["error"])
+            self.assertTrue(set(self.names(s)) <= {"caps_engine", "caps_selftest", "caps"}, self.names(s))
+
+    def test_fast_smoke_passes_follow_snapshot_and_sel_from(self):
+        rc, s, d = self.fast("fast-smoke")
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        res = s["results"]
+        self.assertEqual(self.names(s)[:2], ["caps_engine", "caps"])
+        self.assertEqual({k: v["steps"] for k, v in res["compare"].items()}, {"short": 4, "2k": 4, "8k": 4})
+        self.assertEqual(res["compare"]["8k"]["paths"], {"ref": "ref", "cand": "fast", "ok": True})
+        self.assertEqual({k: v["first_over"] for k, v in res["layers"].items()}, {"short": None, "2k": None, "8k": None})
+        self.assertTrue(all(v["pass"] for v in res["snapdiff"].values()))
+        self.assertEqual(res["vram"]["8k"], {"need_mib": 20000.0, "used_mib": 20000.0, "over_mib": 0.0,
+                                             "source": "fast_8k.log"})
+        self.assertEqual(res["ms_per_token"]["8k"]["value"], 4.0)
+        self.assertEqual(res["ms_per_token"]["8k"]["against"], 5.62)
+        self.assertEqual(res["max_launch_ms"]["fast_8k"], 12.5)
+        ref_a, ref_b = os.path.join(d, "ref_a_8k"), os.path.join(d, "ref_b_8k")
+        fast = self.argv(d, "fast_8k")
+        for sub in (["--amd-path", "fast"], ["--snap-load", os.path.join(ref_a, "snapshot.q4snap")],
+                    ["--amd-follow", ref_a], ["--amd-sel-from", ref_a], ["--max-new", "4"], ["--mode", "nospec"],
+                    ["--trace-layers-step", "0"], ["--snap-at", "8196"], ["--kv", "int8"], ["--trace-sel"]):
+            self.assertTrue(has_run(fast, sub), sub)
+        ref = self.argv(d, "ref_a_8k")
+        for sub in (["--max-new", "5"], ["--snap-at", "8192"], ["--trace-layers-step", "4"], ["--trace-sel"],
+                    ["--kv", "int8"], ["--pf-chunk", "2048"]):
+            self.assertTrue(has_run(ref, sub), sub)
+        self.assertNotIn("--amd-path", ref)
+        self.assertTrue(has_run(self.argv(d, "ref_b_8k"), ["--snap-at", "8196"]))
+        self.assertTrue(has_run(self.argv(d, "ref_a_short"), ["--trace-layers-step", "1"]))
+        self.assertTrue(os.path.isfile(os.path.join(ref_b, "snapshot.q4snap")))
+
+    def test_fast_smoke_fails_on_first_over(self):
+        rc, s, _ = self.fast("fast-smoke", first_over=17)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "layers"))
+        self.assertEqual(s["results"]["layers"]["8k"]["first_over"], 17)
+        self.assertIn("8k", s["results"]["errors"]["layers"])
+
+    def test_fast_smoke_fails_on_snapdiff_section(self):
+        rc, s, _ = self.fast("fast-smoke", snap_bad=True)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "snapdiff"))
+        self.assertEqual(s["results"]["snapdiff"]["short"]["failed"], ["gdn_state"])
+        self.assertEqual(s["results"]["snapdiff_bound"], {"max_rel": 0.01, "max_q": 1, "status": "proposal"})
+
+    def test_fast_smoke_fails_on_vram_over_plan(self):
+        rc, s, _ = self.fast("fast-smoke", vram_over=256)
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+        rc, s, _ = self.fast("fast-smoke", vram_over=257)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "fast_short"))
+        self.assertIn("vram_used_mib 20257", s["results"]["errors"]["fast_short"])
+        self.assertEqual(s["results"]["vram"]["8k"]["over_mib"], 257.0)
+
+    def test_fast_smoke_fails_on_same_path(self):
+        rc, s, _ = self.fast("fast-smoke", same_path=True)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "compare"))
+        self.assertEqual(s["results"]["compare"]["short"]["paths"], {"ref": "ref", "cand": "ref", "ok": False})
+
+    def test_fast_runs_fail_on_argmax_mismatch(self):
+        for sub in FAST_RUNS[1:]:
+            rc, s, _ = self.fast(sub, "--quick", argmax_bad=True)
+            self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "argmax"), sub)
+            self.assertTrue(any(not v["pass"] for v in s["results"]["argmax"].values()), sub)
+
+    def test_fast_runs_fail_over_250ms(self):
+        for sub in FAST_RUNS[1:]:
+            rc, s, _ = self.fast(sub, "--quick", launch=250.5)
+            self.assertEqual((rc, s["status"]), (1, "failed"), sub)
+            self.assertIn("max_launch_ms 250.5 over 250", s["results"]["errors"][s["failed_step"]], sub)
+        rc, s, _ = self.fast("fast-smoke", launch=250.0)
+        self.assertEqual((rc, s["status"]), (0, "ok"))
+
+    def test_fast_invariance_runs_five_windows_trees_and_both_starts(self):
+        rc, s, d = self.fast("fast-invariance")
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        for start, n in (("below", 1920), ("across", 2020)):
+            ref = os.path.join(d, "ref_" + start)
+            self.assertTrue(has_run(self.argv(d, "ref_" + start), ["--max-new", "65"]))
+            self.assertTrue(has_run(self.argv(d, "ref_" + start), ["--snap-at", str(n)]))
+            for w in (1, 2, 4, 8, 16):
+                a = self.argv(d, f"w{w}_{start}")
+                for sub in (["--amd-window", str(w)], ["--snap-load", os.path.join(ref, "snapshot.q4snap")],
+                            ["--amd-follow", ref], ["--amd-path", "fast"]):
+                    self.assertTrue(has_run(a, sub), (w, sub))
+            self.assertTrue(has_run(self.argv(d, "w1_again_" + start), ["--amd-window", "1"]))
+            trees = [self.argv(d, f"tree_{t}_{start}") for t in "abc"]
+            self.assertTrue(all(has_run(a, ["--amd-window", "8"]) for a in trees))
+            self.assertEqual(len({a[a.index("--amd-tree") + 1] for a in trees}), 3)
+            inv = s["results"]["invariance"][start]
+            self.assertEqual((inv["all"]["positions"], len(inv["all"]["dirs"]), inv["determinism"]["pass"]), (64, 9, True))
+        rc, s, _ = self.fast("fast-invariance", inv_diff=4)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "invariance"))
+        diff = s["results"]["invariance"]["below"]["all"]["first_diff"]
+        self.assertEqual((diff["pos"], diff["window"]), (1920, 4))
+
+    def test_fast_replay_needs_2000_steps(self):
+        rc, s, _ = self.fast("fast-replay", rounds=100)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "compare"))
+        self.assertEqual(s["results"]["steps"], {"value": 1500, "min": 2000})
+        self.assertIn("1500 steps", s["results"]["errors"]["compare"])
+
+    def test_fast_replay_quick_skips_long_snapshots(self):
+        rc, s, d = self.fast("fast-replay", "--quick")
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        self.assertEqual(sorted(s["results"]["compare"]), ["10k", "20k", "short"])
+        self.assertEqual(s["results"]["steps"], {"value": 1260, "min": 200})
+        self.assertFalse([n for n in self.names(s) if "128k" in n or "246k" in n or n.startswith("own_")])
+        ref_a = os.path.join(d, "ref_a_10k")
+        fast = self.argv(d, "fast_10k")
+        for sub in (["--mode", "dflash2"], ["--max-new", "256"], ["--trace-sel", "--trace-draft"],
+                    ["--amd-sel-from", ref_a], ["--amd-follow", ref_a], ["--snap-at", str(10240 + 240)]):
+            self.assertTrue(has_run(fast, sub), sub)
+        self.assertTrue(has_run(self.argv(d, "ref_b_10k"), ["--snap-at", str(10240 + 240)]))
+        self.assertNotIn("--trace-sel", self.argv(d, "ref_b_10k"))
+        self.assertTrue(has_run(self.argv(d, "ref_a_10k"), ["--trace-sel", "--trace-draft"]))
+        self.assertTrue(s["results"]["draft"]["10k"]["pass"])
+
+    def test_fast_replay_reports_overlap_without_judging_it(self):
+        rc, s, d = self.fast("fast-replay", own_sel=True)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        res = s["results"]
+        self.assertEqual(res["steps"], {"value": 2100, "min": 2000})
+        self.assertEqual(sorted(res["sel_overlap"]), ["128k", "246k"])
+        self.assertEqual((res["sel_overlap"]["128k"]["median"], res["sel_overlap"]["128k"]["records"]), (0.5, 2))
+        self.assertTrue(res["own_compare"]["246k"]["pass"])
+        own = self.argv(d, "own_246k")
+        self.assertNotIn("--amd-sel-from", own)
+        self.assertTrue(has_run(own, ["--max-seq", "262144"]))
+        self.assertTrue(has_run(self.argv(d, "ref_a_246k"), ["--snap-at", "246000"]))
+
+    def test_fast_replay_fails_on_draft(self):
+        rc, s, _ = self.fast("fast-replay", "--quick", draft_bad=True)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "draft"))
+        self.assertEqual(s["results"]["draft"]["short"]["top_diff"], 140 * 7)
+
+    def test_fast_kernels_stub_kind_is_reported_not_failed(self):
+        rc, s, d = self.fast("fast-kernels", "--quick")
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        res = s["results"]
+        self.assertEqual(self.names(s), ["caps_engine", "caps_selftest", "caps", "selftest"])
+        self.assertTrue(has_run(self.argv(d, "selftest"), ["--check", "r0,fpk,frames", "--quick"]))
+        self.assertEqual(res["kinds"]["hc_down"], "not built")
+        self.assertEqual(res["kinds"]["embed"]["tmac_s"], [0.5, 0.9])
+        self.assertEqual(res["kinds"]["gdn_core"]["gdn_core_ms"], [1.0, 2.0, 3.0])
+        self.assertEqual(res["kinds"]["gdn_core"]["stage_us"], 4.1)
+        self.assertEqual(res["safe_ms"], {"value": 33.0, "source": "selftest.log"})
+        rc, s, _ = self.fast("fast-kernels", kinds={**KINDS, "hc_down": {"built": False, "stub_abort": False,
+                                                                           "pass": False}})
+        self.assertEqual((rc, s["failed_step"]), (1, "selftest"))
+        self.assertIn("fpk.hc_down", s["results"]["errors"])
+
+    def test_fast_kernels_fails_over_250ms(self):
+        for kinds, frames_ms, bad in (({**KINDS, "gdn_core": {**KIND_OK, "max_launch_ms": 250.5}}, 150.2, "fpk.gdn_core"),
+                                      (KINDS, 250.5, "frames")):
+            rc, s, _ = self.fast("fast-kernels", kinds=kinds, frames_ms=frames_ms)
+            self.assertEqual((rc, s["status"], s["failed_step"]), (1, "failed", "selftest"))
+            self.assertIn("max_launch_ms", s["results"]["errors"][bad])
+        for over in ({"max_ulp": 1}, {"q_flips": 3}, {"invariant": False}):
+            rc, s, _ = self.fast("fast-kernels", kinds={**KINDS, "embed": {**KIND_OK, **over}})
+            self.assertEqual((rc, s["failed_step"]), (1, "selftest"), over)
+            self.assertIn(next(iter(over)), s["results"]["errors"]["fpk.embed"])
+        rc, s, _ = self.fast("fast-kernels", kinds={**KINDS, "embed": {**KIND_OK, "invariant": None}})
+        self.assertEqual((rc, s["results"]["kinds"]["embed"]["invariant"]), (0, None))
+
+    def test_fast_prefill_allows_same_path(self):
+        rc, s, d = self.fast("fast-prefill", "--quick")
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        res = s["results"]
+        self.assertEqual(res["compare"]["2k"]["paths"], {"ref": "fast", "cand": "fast", "ok": True})
+        self.assertEqual(sorted(res["snapdiff"]), ["2k"])
+        self.assertFalse([n for n in self.names(s) if "20k" in n])
+        pf, tf = self.argv(d, "pf_2k"), self.argv(d, "tf_2k")
+        for sub in (["--pf-chunk", "2048"], ["--max-new", "1"], ["--snap-at", "2048"], ["--amd-path", "fast"]):
+            self.assertTrue(has_run(pf, sub) and has_run(tf, sub), sub)
+        self.assertTrue(has_run(tf, ["--amd-follow", os.path.join(d, "pf_2k"), "--amd-window", "1"]))
+        self.assertNotIn("--amd-follow", pf)
+        self.assertNotIn("--amd-path", self.argv(d, "ref_2k"))
+
+    def test_fast_prefill_reports_nongemm_budget_and_ref_drift(self):
+        rc, s, _ = self.fast("fast-prefill", nongemm=30.0)
+        self.assertEqual((rc, s["status"], s["failed_step"]), (0, "ok", None))
+        res = s["results"]
+        self.assertEqual(sorted(res["compare"]), ["20k", "2k"])
+        self.assertEqual(res["nongemm_2k"], {"value": 30.0, "against": 25.5, "meets_25p5": False, "source": "pf_2k.log"})
+        self.assertEqual(res["nongemm_ms"]["20k"]["chunks"], [30.0] * 10)
+        self.assertEqual(res["prefill_tok_s"]["2k"]["value"], 512000.0)
+        self.assertEqual(res["prefill_tok_s"]["2k"]["against"], 12069)
+        self.assertEqual(res["drift"]["snapdiff"]["sections"]["gdn_state"]["equal"], True)
+        self.assertEqual(res["drift"]["compare"]["paths"], {"ref": "ref", "cand": "fast", "ok": True})
+
+    def gate(self, sub, *argv, caps=("fast",)):
+        R.TOOLS["eval_accuracy"] = self.double("acc", ACC, COUNTS={"base": {"int8": (150, 180), "int4": (149, 180)}})
+        return self.run_cmd(sub, *argv, engine_exe=self.engine(caps=caps))
+
+    def test_gate_a_path_fast_adds_flag_and_caps(self):
+        rc, s, d = self.gate("gate-a", "--path", "fast")
+        self.assertEqual((rc, s["status"], s["results"]["path"]), (0, "ok", "fast"))
+        self.assertEqual(self.names(s)[:2], ["caps_engine", "caps"])
+        for k in ("short_both", "short_hybrid_both", "long_both", "long_hybrid_both"):
+            self.assertTrue(has_run(self.argv(d, k), ["--amd-path", "fast"]), k)
+        rc, s, _ = self.gate("gate-a", "--path", "fast", caps=())
+        self.assertEqual((rc, s["failed_step"]), (1, "caps"))
+        self.assertIn("no fast", s["error"])
+        rc, s, d = self.gate("gate-a")
+        self.assertEqual((rc, s["results"]["path"]), (0, "ref"))
+        self.assertNotIn("caps", self.names(s))
+        self.assertNotIn("--amd-path", self.argv(d, "short_both"))
+
+    def test_gate_b_path_fast_adds_flag_and_caps(self):
+        rc, s, d = self.gate("gate-b", "--path", "fast")
+        self.assertEqual((rc, s["status"], s["results"]["path"]), (0, "ok", "fast"))
+        self.assertEqual(self.names(s)[:2], ["caps_engine", "caps"])
+        for k in ("acc_int8", "acc_int4"):
+            self.assertTrue(has_run(self.argv(d, k), ["--engine-arg=--amd-path", "--engine-arg", "fast"]), k)
+        self.assertTrue(has_run(self.argv(d, "needle"), ["--amd-path", "fast"]))
+        rc, s, _ = self.gate("gate-b", "--path", "fast", caps=())
+        self.assertEqual((rc, s["failed_step"]), (1, "caps"))
+
+    def test_path_is_only_for_gates(self):
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            R.main(["r9", "--path", "fast", "--config", os.path.join(self.d, "none.json")])
 
 
 class Preflight(Base):

@@ -465,6 +465,14 @@ class Tools(unittest.TestCase):
         self.assertEqual(r["layers"][0]["median"], 1.0)
         self.assertEqual(r["min"], 0.5)
 
+    def test_sel_overlap_skips_records_before_pos0(self):
+        a = self.sel_dir("a", [(1, 0), (1, 20480)], self.block(lambda q: range(512), 2))
+        b = self.sel_dir("b", [(1, None), (1, 0)], self.block(lambda q: range(512)))
+        with self.assertRaisesRegex(ValueError, "sparse records differ"):
+            t.sel_overlap(a, b)
+        r = t.sel_overlap(a, b, pos0=25)
+        self.assertEqual((r["records"], r["median"]), (1, 1.0))
+
     def test_sel_overlap_rejects_bad_offsets(self):
         ref = self.block(lambda q: range(512))
         a = self.sel_dir("a", [(1, 0)], ref)
