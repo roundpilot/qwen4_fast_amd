@@ -407,7 +407,16 @@ def cmd_r9(run, cfg, args):
     run.finish({"avg_accept": avg, "trigger": trigger})
 
 
+def _path(run, cfg, args):
+    # --path fast: the same runs on the fast path, once the build says it has one
+    if args.path != "fast":
+        return []
+    _caps(run, cfg, ["fast"], [])
+    return FAST
+
+
 def cmd_gate_a(run, cfg, args):
+    fp = _path(run, cfg, args)
     bench = _suite()
     prose = next(p["prompt"] for p in bench.build_16_prompts() if p["category"] == "prose")
     # about 10K and 20K tokens at ~216 tokens per module
@@ -417,18 +426,18 @@ def cmd_gate_a(run, cfg, args):
     for mode in ("hybrid-both", "both"):
         k = "short_" + mode.replace("-", "_")
         runs[k] = (run.step(k, _engine(cfg) + ["--max-seq", "65536", "--max-new", "128", "--ids-file", ids,
-                                               "--mode", mode], STEP_S), len(texts))
+                                               "--mode", mode, *fp], STEP_S), len(texts))
     for mode in ("hybrid-both", "both"):
         k = "long_" + mode.replace("-", "_")
         runs[k] = (run.step(k, _longctx(cfg, "trunk_gguf", "--lengths", "131072,246000,500000", "--max-seq", "524288",
-                                        "--kv", "int4", "--mode", mode), LONG_S), 3)
+                                        "--kv", "int4", "--mode", mode, *fp), LONG_S), 3)
     parity = {}
     for k, (res, n) in runs.items():
         lines = _grep(res.log_path, "[PARITY]")
         parity[k] = {"lines": lines, "expected": n, "source": k + ".log",
                      "pass": res.rc == 0 and len(lines) == n and all("0-DIFF PASS" in ln for ln in lines)}
     bad = [k for k, p in parity.items() if not p["pass"]]
-    run.finish({"parity": parity}, failed=bad[0] if bad else None)
+    run.finish({"path": args.path, "parity": parity}, failed=bad[0] if bad else None)
 
 
 def _baseline(d):
@@ -459,12 +468,12 @@ def _engine_args(argv):
     return out
 
 
-def _accuracy(run, cfg, model, kv):
+def _accuracy(run, cfg, model, kv, fp):
     k = "acc_" + kv
     res = run.step(k, _tool(cfg, "eval_accuracy", "--suite", "all", "--configs", "CUSTOM", "--mode", "hybrid",
                             "--bin", cfg["engine_exe"], "--tokenizer", cfg["tokenizer_dir"],
                             "--out-prefix", os.path.join(run.dir, k),
-                            *_engine_args(_engine_files(cfg, model) + ["--max-seq", "65536", "--kv", kv])),
+                            *_engine_args(_engine_files(cfg, model) + ["--max-seq", "65536", "--kv", kv, *fp])),
                    LONG_S, required=True)
     out = {}
     for ln in _grep(res.log_path, "=> CUSTOM:"):
@@ -478,19 +487,20 @@ def _accuracy(run, cfg, model, kv):
 
 
 def cmd_gate_b(run, cfg, args):
+    fp = _path(run, cfg, args)
     g, mixed = {**GATE_B, **cfg.get("gate_b", {})}, args.track != SAME
     model = "mixed_trunk_gguf" if mixed else "trunk_gguf"
-    solved = {kv: _accuracy(run, cfg, model, kv) for kv in ("int8", "int4")}
+    solved = {kv: _accuracy(run, cfg, model, kv, fp) for kv in ("int8", "int4")}
     fast = {}
     for s in ("humaneval", "gsm8k"):
         fewer = solved["int8"][s]["solved"] - solved["int4"][s]["solved"]
         fast[s] = {"fewer": fewer, "max_fewer": g["max_fewer_fast"], "pass": fewer <= g["max_fewer_fast"],
                    "source": ["acc_int8.log", "acc_int4.log"]}
     nd = run.step("needle", _longctx(cfg, model, "--depth", "0.5", "--lengths", "256000,500000", "--max-seq", "524288",
-                                     "--kv", "int4"), LONG_S)
+                                     "--kv", "int4", *fp), LONG_S)
     hits = [re.match(r"Needle: (\d+)/(\d+)", ln) for ln in _grep(nd.log_path, "Needle:")]
     found = int(hits[-1][1]) if hits and hits[-1] else 0
-    results = {"track": args.track, "solved": solved, "int4_vs_int8": fast,
+    results = {"track": args.track, "path": args.path, "solved": solved, "int4_vs_int8": fast,
                "needle": {"found": found, "total": 2, "pass": found == 2, "source": "needle.log"}}
     bad = [f"int4_vs_int8.{s}" for s, v in fast.items() if not v["pass"]] + ([] if found == 2 else ["needle"])
     if mixed:
@@ -508,7 +518,7 @@ def cmd_gate_b(run, cfg, args):
         dumps = {n: os.path.join(run.dir, f"logits_{n}.q4lg") for n in ("4bit", "mixed")}
         for n, key in (("4bit", "trunk_gguf"), ("mixed", "mixed_trunk_gguf")):
             run.step("logits_" + n, _engine(cfg, key) + ["--max-seq", "65536", "--ids-file", kld_ids,
-                                                          "--dump-logits", dumps[n]], STEP_S, required=True)
+                                                          "--dump-logits", dumps[n], *fp], STEP_S, required=True)
         out = os.path.join(run.dir, "kld.json")
         run.step("kld", _tool(cfg, "eval_kld", "compare", "--meta",
                               os.path.join(REPO, "benchmarks", "quality", "kld_v2.meta.json"),
@@ -778,17 +788,19 @@ def cmd_day_one(run, cfg, args):
 IDX_TOKENS, IDX_TAIL, IDX_MODULES = 250000, 1024, 1300
 
 
-def _idx_ids(run, cfg):
-    # gate-a's long prompt, cut to 250,000 tokens; the tail keeps the question and the chat template's end
+def _code_ids(run, cfg, name, n, modules=None):
+    # gate-a's code prompt cut to n tokens; the tail keeps the question and the chat template's end
     bench = _suite()
-    path, _ = _tokenize(run, cfg, "idx_tok",
-                        [bench._build_codebase_context(IDX_MODULES) + "\n\n" + bench._LONG_QUESTIONS["code"]])
+    # at least 193 tokens per module (LONG_BANDS implies 207 to 219)
+    text = bench._build_codebase_context(modules or n // 193 + 2) + "\n\n" + bench._LONG_QUESTIONS["code"]
+    path, _ = _tokenize(run, cfg, name, [text])
     with open(path, encoding="utf-8") as f:
         ids = f.readline().strip().split(",")
-    if len(ids) < IDX_TOKENS:
-        raise ValueError(f"idx_tok.ids: {len(ids)} tokens, fewer than {IDX_TOKENS}")
+    if len(ids) < n:
+        raise ValueError(f"{name}.ids: {len(ids)} tokens, fewer than {n}")
+    tail = min(IDX_TAIL, n // 2)
     with open(path, "w", encoding="utf-8") as f:
-        f.write(",".join(ids[:IDX_TOKENS - IDX_TAIL] + ids[-IDX_TAIL:]) + "\n")
+        f.write(",".join(ids[:n - tail] + ids[-tail:]) + "\n")
     return path
 
 
@@ -824,7 +836,8 @@ def cmd_offline(run, cfg, args):
     if not args.quick:
         ok["idx"] = attempt("idx", lambda: logged("dump_idx", dumps, lambda: run.step(
             "idx", _engine(cfg) + ["--max-seq", "262144", "--mode", "nospec", "--max-new", "8",
-                                   "--ids-file", _idx_ids(run, cfg), "--dump-idx", d["dump_idx"],
+                                   "--ids-file", _code_ids(run, cfg, "idx_tok", IDX_TOKENS, IDX_MODULES),
+                                   "--dump-idx", d["dump_idx"],
                                    "--dump-idx-at", "65536,245760"], LONG_S, required=True)))
 
     def analyse(name, src, ready, fn):
@@ -846,6 +859,291 @@ def cmd_offline(run, cfg, args):
     analyse("entropy", iq3, True, lambda: offline.iq3_entropy(iq3))
     analyse("classes", cfg["trunk_gguf"], True, lambda: offline.tensor_classes(cfg["trunk_gguf"]))
     run.finish({**res, "verdicts": verdicts, "errors": errors}, failed[0] if failed else None)
+
+
+# fast-path runs (Phase 2 plan, Task 63); bounds marked proposal are tightened after the first on-card run
+FAST = ["--amd-path", "fast"]
+LAUNCH_MS, VRAM_OVER_MIB, PF_CHUNK = 250, 256, 2048
+SNAP_BOUND = {"max_rel": 1e-2, "max_q": 1}
+DRAFT_BOUND = {"max_abs": 0.05, "min_tree": 0.9}
+FLOOR = {"ms_per_token": 5.62, "prefill_tok_s": 12069, "nongemm_ms": 25.5}
+# 64 tokens from each start: 1,920 to 1,983 stay dense, 2,020 to 2,083 cross position 2,051
+INV_STARTS = {"below": 1920, "across": 2020}
+# run, --amd-window, --amd-tree (8 parents in DFS order, as TreeSpecIQ); w1 twice for determinism
+INV_RUNS = (("w1", 1, None), ("w1_again", 1, None), ("w2", 2, None), ("w4", 4, None), ("w8", 8, None),
+            ("w16", 16, None), ("tree_a", 8, "-1,0,1,2,3,0,5,6"), ("tree_b", 8, "-1,0,1,1,3,3,5,5"),
+            ("tree_c", 8, "-1,0,0,0,0,0,0,0"))
+
+
+def _dir(run, name):
+    d = os.path.join(run.dir, name)
+    os.makedirs(d)
+    return d
+
+
+def _snap(d):
+    return os.path.join(d, "snapshot.q4snap")
+
+
+def _flags(ids, d, max_seq=65536):
+    # every scripted run names its KV mode (decision 8) and the prefill chunk
+    return ["--max-seq", str(max_seq), "--kv", "int8", "--pf-chunk", str(PF_CHUNK), "--ids-file", ids, "--trace", d]
+
+
+def _prompts(run, cfg, lengths):
+    # name -> (ids file, tokens): None is gate-a's short prose prompt, a number gate-a's code prompt cut to it
+    out = {}
+    for k, n in lengths.items():
+        if n:
+            path = _code_ids(run, cfg, "tok_" + k, n)
+        else:
+            prose = next(p["prompt"] for p in _suite().build_16_prompts() if p["category"] == "prose")
+            path = _tokenize(run, cfg, "tok_" + k, [prose])[0]
+        with open(path, encoding="utf-8") as f:
+            out[k] = (path, len(f.readline().split(",")))
+    return out
+
+
+def _fast_vals(path, key):
+    # values of key=<number> on the engine's "[fast]" lines, in order
+    return [float(m[1]) for m in (re.search(rf"\b{key}=([-\d.]+)", ln) for ln in _grep(path, "[fast]")) if m]
+
+
+def _fast(run, cfg, name, argv, launch, timeout=STEP_S):
+    res = run.step(name, _engine(cfg) + FAST + argv, timeout, required=True)
+    launch[name] = (_fast_vals(res.log_path, "max_launch_ms") or [None])[0]
+    return res.log_path
+
+
+def _after(d, pos):
+    # the reference's records from a snapshot's position on: what a run that loads the snapshot follows
+    return [s for s in trace.read_trace(d) if s["pos"] >= pos]
+
+
+def _bad(step, res, ok=lambda v: v["pass"]):
+    keys = [k for k, v in res.items() if not ok(v)]
+    return [(step, "failed: " + ", ".join(keys))] if keys else []
+
+
+def _argmax(run, dirs):
+    res = run.call("argmax", lambda: {os.path.basename(d): trace.argmax(d) for d in dirs})
+    return res, _bad("argmax", res)
+
+
+def _fast_finish(run, res, launch, bad):
+    # the engine runs came before every check, so their launch errors come first
+    bad = [(k, "no max_launch_ms line" if v is None else f"max_launch_ms {v} over {LAUNCH_MS}")
+           for k, v in launch.items() if v is None or v > LAUNCH_MS] + bad
+    errors = {}
+    for step, err in bad:
+        errors[step] = f"{errors[step]}; {err}" if step in errors else err
+    run.finish({**res, "max_launch_ms": launch, "errors": errors}, bad[0][0] if bad else None)
+
+
+def _under(ms):
+    return isinstance(ms, (int, float)) and not isinstance(ms, bool) and ms <= LAUNCH_MS
+
+
+def _kind_errors(line):
+    m = line.get("metrics") or {}
+    fails = [("pass", line.get("pass") is not True)]
+    # a stub is judged by its own pass (its abort check); invariant is null where fpk has no T = 1 case
+    if m.get("built") is True:
+        fails += [("max_ulp", m.get("max_ulp") != 0), ("q_flips", m.get("q_flips") != 0),
+                  ("invariant", m.get("invariant") is False), ("max_launch_ms", not _under(m.get("max_launch_ms")))]
+    return ", ".join(n for n, b in fails if b)
+
+
+def cmd_fast_kernels(run, cfg, args):
+    _caps(run, cfg, ["fast"], ["fpk", "frames"])
+    argv = _launch(cfg["selftest_exe"]) + ["--check", "r0,fpk,frames"] + (["--quick"] if args.quick else [])
+    checks = _checks([_selftest(run, "selftest", argv, STEP_S)])
+    if checks.get("r0", {}).get("pass") is not True:
+        return run.finish({"checks": checks}, failed="r0")
+    kinds, errors = {}, {}
+    for c, line in checks.items():
+        if c.startswith("fpk."):
+            m = line.get("metrics") or {}
+            kinds[c[4:]] = {k: m.get(k) for k in ("invariant", "max_launch_ms", "stage_us", "tmac_s", "gdn_core_ms")} \
+                if m.get("built") is True else "not built"
+            err = _kind_errors(line)
+            if err:
+                errors[c] = err
+    if checks.get("fpk", {}).get("pass") is not True:
+        errors["fpk"] = "no line" if "fpk" not in checks else "pass false"
+    fr = checks.get("frames")
+    fm = (fr or {}).get("metrics") or {}
+    if fr is None or fr.get("pass") is not True or not _under(fm.get("max_launch_ms")):
+        errors["frames"] = "no line" if fr is None else f"pass {fr.get('pass')}, max_launch_ms {fm.get('max_launch_ms')}"
+    run.finish({"checks": checks, "kinds": kinds,
+                "safe_ms": {"value": fm.get("safe_ms"), "source": fr["source"]} if fr else None, "errors": errors},
+               "selftest" if errors else None)
+
+
+def cmd_fast_smoke(run, cfg, args):
+    _caps(run, cfg, ["fast"], [])
+    launch, d, vram, bad = {}, {}, {}, []
+    common = ["--mode", "nospec", "--trace-sel"]
+    for k, (ids, n) in _prompts(run, cfg, {"short": None, "2k": 2048, "8k": 8192}).items():
+        r = {x: _dir(run, f"{x}_{k}") for x in ("ref_a", "ref_b", "fast")}
+        # prefill gives the reference's first token, so 5 new tokens hold the fast run's 4 steps
+        first = -(-n // PF_CHUNK)  # records before the first decode step: one per prefill chunk
+        for x, at in (("ref_a", n), ("ref_b", n + 4)):
+            run.step(f"{x}_{k}", _engine(cfg) + _flags(ids, r[x]) + common +
+                     ["--max-new", "5", "--trace-layers-step", str(first), "--snap-save", _snap(r[x]), "--snap-at",
+                      str(at)], STEP_S, required=True)
+        log = _fast(run, cfg, "fast_" + k, _flags(ids, r["fast"]) + common +
+                    ["--max-new", "4", "--trace-layers-step", "0", "--snap-load", _snap(r["ref_a"]), "--amd-follow",
+                     r["ref_a"], "--amd-sel-from", r["ref_a"], "--snap-save", _snap(r["fast"]), "--snap-at", str(n + 4)],
+                    launch)
+        need, used, stages = ((_fast_vals(log, x) or [None])[0] for x in ("vram_need_mib", "vram_used_mib",
+                                                                           "stages_per_step"))
+        vram[k] = {"need_mib": need, "used_mib": used, "over_mib": None if None in (need, used) else used - need,
+                   "source": f"fast_{k}.log"}
+        if vram[k]["over_mib"] is None or vram[k]["over_mib"] > VRAM_OVER_MIB:
+            bad.append((f"fast_{k}", f"vram_used_mib {used} against the plan's {need}, over by more than {VRAM_OVER_MIB}"))
+        d[k] = (r, n, first, stages)
+    res = {"vram": vram, "ms_per_token": {}, "snapdiff_bound": {**SNAP_BOUND, "status": "proposal"}}
+    res["argmax"], argmax_bad = _argmax(run, [r["fast"] for r, *_ in d.values()])
+    res["compare"] = run.call("compare", lambda: {k: trace.compare(_after(r["ref_a"], n), trace.read_trace(r["fast"]),
+                                                                   False) for k, (r, n, *_) in d.items()})
+    res["layers"] = run.call("layers", lambda: {
+        k: trace.layers(os.path.join(r["ref_a"], f"layers_{first}.f32"), os.path.join(r["fast"], "layers_0.f32"), 1)
+        for k, (r, n, first, _) in d.items()})
+    res["snapdiff"] = run.call("snapdiff", lambda: {k: trace.snapdiff(_snap(r["ref_b"]), _snap(r["fast"]), **SNAP_BOUND)
+                                                    for k, (r, *_) in d.items()})
+    for k, (r, n, first, stages) in d.items():
+        ms = [s["ms"] for s in trace.read_trace(r["fast"]) if isinstance(s.get("ms"), (int, float))]
+        v = statistics.median(ms) if ms else None
+        res["ms_per_token"][k] = {"value": v, "against": FLOOR["ms_per_token"], "stages_per_step": stages,
+                                  "stage_us": round(v * 1000 / stages, 2) if v and stages else None,
+                                  "label": "traced steps", "source": f"fast_{k}/steps.jsonl"}
+    bad += argmax_bad + _bad("compare", res["compare"], lambda v: v["pass"] and v["steps"] == 4) + \
+        _bad("layers", res["layers"]) + _bad("snapdiff", res["snapdiff"])
+    _fast_finish(run, res, launch, bad)
+
+
+def cmd_fast_invariance(run, cfg, args):
+    _caps(run, cfg, ["fast"], [])
+    launch, dirs = {}, {}
+    for s, (ids, n) in _prompts(run, cfg, INV_STARTS).items():
+        ref = _dir(run, "ref_" + s)
+        # the first token comes from prefill, then 64 steps to follow
+        run.step("ref_" + s, _engine(cfg) + _flags(ids, ref) + ["--mode", "nospec", "--max-new", "65", "--snap-save",
+                                                                _snap(ref), "--snap-at", str(n)], STEP_S, required=True)
+        for name, w, tree in INV_RUNS:
+            d = _dir(run, f"{name}_{s}")
+            _fast(run, cfg, f"{name}_{s}", _flags(ids, d) + ["--mode", "nospec", "--max-new", "64", "--snap-load",
+                                                             _snap(ref), "--amd-follow", ref, "--amd-window", str(w)] +
+                  (["--amd-tree", tree] if tree else []), launch)
+            dirs.setdefault(s, []).append(d)
+    res = {}
+    res["argmax"], bad = _argmax(run, [d for ds in dirs.values() for d in ds])
+    res["invariance"] = run.call("invariance", lambda: {s: {"all": trace.invariance(ds),
+                                                            "determinism": trace.invariance(ds[:2])}
+                                                        for s, ds in dirs.items()})
+    bad += _bad("invariance", res["invariance"],
+                lambda v: v["all"]["pass"] and v["all"]["positions"] == 64 and v["determinism"]["pass"])
+    _fast_finish(run, res, launch, bad)
+
+
+def cmd_fast_replay(run, cfg, args):
+    _caps(run, cfg, ["fast"], [])
+    new, floor = (256, 200) if args.quick else (2048, 2000)
+    lens = {"short": None, "10k": 10240, "20k": 20480, **({} if args.quick else {"128k": 131072, "246k": 246000})}
+    launch, d, sd = {}, {}, ["--trace-sel", "--trace-draft"]
+    for k, (ids, n) in _prompts(run, cfg, lens).items():
+        long = n + new > 65536
+        seq, t = (262144, LONG_S) if long else (65536, STEP_S)
+        base = lambda x: _flags(ids, x, seq) + ["--mode", "dflash2", "--max-new", str(new)]
+        r = {x: _dir(run, f"{x}_{k}") for x in ("ref_a", "ref_b", "fast")}
+        # a commit at or past this position comes before the run ends; both paths snapshot at that commit
+        end = n + new - 16
+        run.step("ref_a_" + k, _engine(cfg) + base(r["ref_a"]) + sd + ["--snap-save", _snap(r["ref_a"]), "--snap-at",
+                                                                       str(n)], t, required=True)
+        # ref_b gives only the later snapshot; its sel.bin would repeat ref_a's, gigabytes at 246K
+        run.step("ref_b_" + k, _engine(cfg) + base(r["ref_b"]) + ["--snap-save", _snap(r["ref_b"]), "--snap-at",
+                                                                  str(end)], t, required=True)
+        follow = sd + ["--snap-load", _snap(r["ref_a"]), "--amd-follow", r["ref_a"]]
+        _fast(run, cfg, "fast_" + k, base(r["fast"]) + follow + ["--amd-sel-from", r["ref_a"], "--snap-save",
+                                                                  _snap(r["fast"]), "--snap-at", str(end)], launch, t)
+        if long:
+            r["own"] = _dir(run, "own_" + k)
+            _fast(run, cfg, "own_" + k, base(r["own"]) + follow, launch, t)
+        d[k] = (r, n)
+    res = {"bounds": {"snapdiff": SNAP_BOUND, "draft": DRAFT_BOUND, "status": "proposal"}}
+    res["argmax"], bad = _argmax(run, [r[x] for r, _ in d.values() for x in ("fast", "own") if x in r])
+    res["compare"] = run.call("compare", lambda: {k: trace.compare(_after(r["ref_a"], n), trace.read_trace(r["fast"]),
+                                                                   False) for k, (r, n) in d.items()})
+    steps = sum(v["steps"] for v in res["compare"].values())
+    res["steps"] = {"value": steps, "min": floor}
+    bad += _bad("compare", res["compare"]) + ([("compare", f"{steps} steps, fewer than {floor}")] if steps < floor else [])
+    res["snapdiff"] = run.call("snapdiff", lambda: {k: trace.snapdiff(_snap(r["ref_b"]), _snap(r["fast"]), **SNAP_BOUND)
+                                                    for k, (r, _) in d.items()})
+    res["draft"] = run.call("draft", lambda: {k: trace.draft(r["ref_a"], r["fast"], **DRAFT_BOUND) for k, (r, _) in d.items()})
+    bad += _bad("snapdiff", res["snapdiff"]) + _bad("draft", res["draft"])
+    # the fast path's own selection is measured, not judged (decision 5)
+    own = {k: v for k, v in d.items() if "own" in v[0]}
+    res["sel_overlap"] = run.call("sel_overlap", lambda: {k: trace.sel_overlap(r["ref_a"], r["own"], n)
+                                                          for k, (r, n) in own.items()}) if own else {}
+    res["own_compare"] = run.call("own_compare", lambda: {k: trace.compare(_after(r["ref_a"], n),
+                                                                           trace.read_trace(r["own"]), False)
+                                                          for k, (r, n) in own.items()}) if own else {}
+    _fast_finish(run, res, launch, bad)
+
+
+def _first_token(d, n):
+    # the head rows of the prompt's last token as one record compare can align: prefill's last chunk, or tf at n - 1
+    r = next((s for s in reversed(trace.read_trace(d)) if s.get("top64_logits") and
+              (s["kind"] == "prefill" or (s["kind"] == "tf" and s["pos"] == n - 1))), None)
+    if r is None:
+        raise ValueError(f"no first-token rows in {os.path.basename(d)}/steps.jsonl")
+    return {"step": 0, "kind": "first", "pos": n - 1, "n": 1, "in_ids": [], "hash": {}, "path": r.get("path"),
+            **{f: r[f][-1:] for f in ("out_ids", "top64_ids", "top64_logits")}}
+
+
+def cmd_fast_prefill(run, cfg, args):
+    _caps(run, cfg, ["fast"], [])
+    launch, d = {}, {}
+    flags = lambda ids, x, n: _flags(ids, x) + ["--mode", "nospec", "--max-new", "1", "--snap-save", _snap(x),
+                                                "--snap-at", str(n)]
+    prompts = _prompts(run, cfg, {"2k": 2048, **({} if args.quick else {"20k": 20480})})
+    for k, (ids, n) in prompts.items():
+        r = {x: _dir(run, f"{x}_{k}") for x in ("pf", "tf")}
+        _fast(run, cfg, "pf_" + k, flags(ids, r["pf"], n), launch)
+        # the same tokens one at a time: n single steps
+        _fast(run, cfg, "tf_" + k, flags(ids, r["tf"], n) + ["--amd-follow", r["pf"], "--amd-window", "1"], launch,
+              LONG_S)
+        d[k] = (r, n)
+    ids, n = prompts["2k"]
+    ref = _dir(run, "ref_2k")
+    run.step("ref_2k", _engine(cfg) + flags(ids, ref, n), STEP_S, required=True)
+    res = {"snapdiff_bound": {**SNAP_BOUND, "status": "proposal"}, "prefill_tok_s": {}, "nongemm_ms": {}}
+    res["argmax"], bad = _argmax(run, [x for r, _ in d.values() for x in r.values()])
+    res["compare"] = run.call("compare", lambda: {
+        k: trace.compare([_first_token(r["pf"], n)], [_first_token(r["tf"], n)], False, allow_same_path=True)
+        for k, (r, n) in d.items()})
+    res["snapdiff"] = run.call("snapdiff", lambda: {k: trace.snapdiff(_snap(r["pf"]), _snap(r["tf"]), **SNAP_BOUND)
+                                                    for k, (r, _) in d.items()})
+    bad += _bad("compare", res["compare"]) + _bad("snapdiff", res["snapdiff"])
+    pf = d["2k"][0]["pf"]
+    # drift against the reference's FP16 and BF16 prefill: reported, not judged (decision 6)
+    res["drift"] = run.call("drift", lambda: {"snapdiff": trace.snapdiff(_snap(ref), _snap(pf)),
+                                              "compare": trace.compare([_first_token(ref, n)], [_first_token(pf, n)],
+                                                                       False),
+                                              "source": ["ref_2k", "pf_2k"]})
+    for k, (r, _) in d.items():
+        chunks = [s for s in trace.read_trace(r["pf"]) if s["kind"] == "prefill"]
+        ms = sum(s.get("ms") or 0 for s in chunks)
+        res["prefill_tok_s"][k] = {"value": round(1000 * sum(s["n"] for s in chunks) / ms, 1) if ms else None,
+                                   "against": FLOOR["prefill_tok_s"], "label": "from each chunk's ms",
+                                   "source": f"pf_{k}/steps.jsonl"}
+        res["nongemm_ms"][k] = {"chunks": _fast_vals(os.path.join(run.dir, f"pf_{k}.log"), "nongemm_ms"),
+                                "source": f"pf_{k}.log"}
+    v = (res["nongemm_ms"]["2k"]["chunks"] or [None])[0]
+    res["nongemm_2k"] = {"value": v, "against": FLOOR["nongemm_ms"],
+                         "meets_25p5": None if v is None else v <= FLOOR["nongemm_ms"], "source": "pf_2k.log"}
+    _fast_finish(run, res, launch, bad)
 
 
 def _mixed_keys(a):
@@ -1239,6 +1537,11 @@ SUBCOMMANDS = {
     "experiments": (ENGINE_KEYS + ["tokenizer_dir", "selftest_exe"], cmd_experiments),
     "day-one": (["selftest_exe"], cmd_day_one),
     "offline": (ENGINE_KEYS + ["tokenizer_dir"], cmd_offline),
+    "fast-kernels": (["engine_exe", "selftest_exe"], cmd_fast_kernels),
+    "fast-smoke": (ENGINE_KEYS + ["tokenizer_dir"], cmd_fast_smoke),
+    "fast-invariance": (ENGINE_KEYS + ["tokenizer_dir"], cmd_fast_invariance),
+    "fast-replay": (ENGINE_KEYS + ["tokenizer_dir"], cmd_fast_replay),
+    "fast-prefill": (ENGINE_KEYS + ["tokenizer_dir"], cmd_fast_prefill),
 }
 
 
@@ -1249,7 +1552,9 @@ def main(argv=None):
     ap.add_argument("--config", required=True)
     ap.add_argument("--quick", action="store_true",
                     help="risk, experiments: soak for 2 minutes; tree-log, offline: 20 HumanEval problems; "
-                         "offline: no 250K-token run")
+                         "offline: no 250K-token run; fast-kernels: short frame test; fast-replay: 200 steps, "
+                         "no long snapshots; fast-prefill: 2K only")
+    ap.add_argument("--path", choices=("ref", "fast"), default="ref", help="gate-a, gate-b: engine path")
     ap.add_argument("--no-paging", action="store_true", help="day-one: skip the memory sweep")
     ap.add_argument("--profile", help="mixed-plan: R10 expert profile")
     ap.add_argument("--share", type=float, help="mixed-plan: share of expert layers at 3 bits")
@@ -1262,6 +1567,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.paths and a.subcommand != "replay":
         ap.error(f"unexpected arguments: {' '.join(a.paths)}")
+    if a.path != "ref" and a.subcommand not in ("gate-a", "gate-b"):
+        ap.error("--path is for gate-a and gate-b")
     required, fn = SUBCOMMANDS[a.subcommand]
     try:
         cfg = load_config(a.config, required(a) if callable(required) else required)
