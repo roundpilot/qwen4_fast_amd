@@ -240,6 +240,7 @@ def layers(ref_file, cand_file, B, bound=LAYER_BOUND):
     return {"pass": first is None, "batch": B, "bound": bound, "first_over": first, "layers": out}
 
 
+# formats: csrc/engine_iq.cu amd_parts (AMD_SECS); int4 offset-binary, low nibble first: kernels_iq_sm86.cuh k_qsa_qkv_rope_store_kv_iq
 # section -> element kind; kv_k and kv_v follow the snapshot's kv_mode
 SEC_KIND = {"gdn_state": "f32", "gdn_conv": "f32", "ple_conv": "bf16", "idx_tail": "bf16", "df_k": "bf16",
             "df_v": "bf16", "kv_scale": "f16", "ple_prev": "i64", "ids": "i64", "df_ctx_len": "i32"}
@@ -253,7 +254,7 @@ def _vals(kind, b):
     if kind == "i8":
         return struct.unpack("<%db" % len(b), b)
     if kind == "i4":
-        return [(x - 16 if x > 7 else x) for v in b for x in (v & 15, v >> 4)]
+        return [x - 8 for v in b for x in (v & 15, v >> 4)]
     f, n = FMT[kind]
     return struct.unpack("<%d%s" % (len(b) // n, f), b)
 
@@ -330,8 +331,10 @@ def snapdiff(a, b, max_rel=None, max_q=None):
             for k, nbytes in runs:
                 r, qq, d, t = _seg_diff(fa, fb, k, nbytes)
                 nd, tot = nd + d, tot + t
-                rel = r if r is None else max(rel or 0.0, r)
-                q = qq if qq is None else max(q or 0, qq)
+                if r is not None:
+                    rel = max(rel or 0.0, r)
+                if qq is not None:
+                    q = max(q or 0, qq)
             res[name] = {"max_rel": rel, "max_q": q, "diff_share": nd / tot if tot else 0.0, "equal": nd == 0}
             if (max_rel is not None and rel is not None and not rel <= max_rel) or \
                (max_q is not None and q is not None and q > max_q):

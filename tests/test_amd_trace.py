@@ -385,6 +385,31 @@ class Tools(unittest.TestCase):
         a4 = self.snaps("a4", [("kv_k", bytes([0x1F, 0x23]))], kv_mode=2)
         b4 = self.snaps("b4", [("kv_k", bytes([0x1E, 0x23]))], kv_mode=2)
         self.assertEqual(t.snapdiff(a4, b4)["sections"]["kv_k"]["max_q"], 1)
+        wa = self.snaps("wa", [("kv_k", bytes([0x07]))], kv_mode=2)
+        wb = self.snaps("wb", [("kv_k", bytes([0x09]))], kv_mode=2)
+        self.assertEqual(t.snapdiff(wa, wb)["sections"]["kv_k"]["max_q"], 2)
+
+    def test_snapdiff_idx_keys_codes_then_scales_per_layer(self):
+        def keys(code_bump=0, scale_bump=0.0):
+            out = b""
+            for q in range(10):
+                codes = bytearray(25 * 128)
+                scales = [1.0] * 25
+                if q == 3:
+                    codes[7] += code_bump
+                    scales[2] += scale_bump
+                out += bytes(codes) + struct.pack("<25f", *scales)
+            return out
+        a = self.snaps("a", [("idx_keys", keys())])
+        b = self.snaps("b", [("idx_keys", keys(5, 0.5))])
+        r = t.snapdiff(a, b, max_rel=1.0, max_q=4)
+        k = r["sections"]["idx_keys"]
+        self.assertEqual((k["max_q"], k["max_rel"]), (5, 0.5 / 1.0))
+        self.assertEqual(r["failed"], ["idx_keys"])
+        self.assertTrue(t.snapdiff(a, b, max_rel=0.5, max_q=5)["pass"])
+        short = self.snaps("s", [("idx_keys", keys()[:-4])])
+        with self.assertRaisesRegex(ValueError, "idx_keys"):
+            t.snapdiff(short, short)
 
     def test_snapdiff_rejects_mismatched_files(self):
         a = self.snaps("a", [("ids", struct.pack("<2q", 5, 6))])
