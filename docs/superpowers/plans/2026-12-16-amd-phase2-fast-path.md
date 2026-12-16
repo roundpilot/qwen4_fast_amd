@@ -4,13 +4,25 @@
 
 **Goal:** Build the fresh RDNA3 engine path for `qwen4_fast_amd.exe` that is meant to reach the RTX 4090 floor, in an order that never waits for an unmeasured result.
 
+**Revision 2 of this plan, 2026-12-16.** It answers Neon's review of revision 1 (`docs/superpowers/research/2026-12-16-neon-review-phase2-plan.md`: 11 critical, 15 important, 6 minor). Every finding was checked against the code or worked through. "Review dispositions" at the end lists what was rejected or narrowed.
+
+| Tasks | State |
+|---|---|
+| 47 | Built on `amd/p2-t47` (`2ea2347..2620b2e`). Text below is as built |
+| 48 | Built on `amd/p2-t48` (`dbecdd9..ad017bc`, the fix round included). Text below is as built |
+| 47a, 48a | **Fix tasks on built code.** New in this revision. They run first |
+| 49 to 67, 69, 71 | Held until now. Rewritten below; build from this text only |
+| 68, 70 | Dropped. Prefill MoE and prefill QSA run through the decode kinds (decision 6) |
+
+The ledger is `.superpowers/sdd/2026-12-16-amd-phase2-fast-path/progress.md`. Signatures of built code are in `task-47-report.md` and `task-48-report.md` there.
+
 **Architecture:** The fast path is a mode of the AMD build (`--amd-path fast`), not a new binary. It reuses the engine's host side and its persistent state buffers, and brings its own weight layout, scratch and kernels under `csrc/amd/fast/`. Every stage is a `__device__` workgroup body with a thin `__global__` wrapper. A host-built stage list (the program) drives them. Wave A runs the program with one launch per stage (the parent's D1(b)). Wave B adds the one-launch tape (D1(c)) over the same bodies and the same program if R1b passes.
 
 **Tech Stack:** C++17, HIP (ROCm 7.x, gfx1100, wave32), `sudot4` and IU8 WMMA builtins, Python 3.13 stdlib, GitHub Actions (`amd.yml`).
 
 **Spec:** `docs/superpowers/specs/2026-12-15-amd-novel-techniques.md`, revision 4 (rules K1 to K12 in 3A, section 3B, the [Call]s in 1.5, K1 and K5, verdicts in 6, collectors in 7). Parent: `docs/superpowers/specs/2026-12-14-amd-7900xtx-port-design.md` (floor in 2, rules 1 to 6 in 6.2, tolerances in 10.1, Gate B in 10.2, KV decision in 9). Verdict names: `docs/superpowers/plans/2026-12-15-amd-phase1b-collectors.md`, Task 45. Repo rules: `AGENTS.md` section 7.
 
-**Base:** branch `amd/p1b` at `9766ca2` (collectors, CI green). Every `engine_iq.cu` line number below is on that branch. Integration branch `amd/p2`. One branch per task, `amd/p2-t<N>`. Tasks continue at 47. Never push to `main`. This document lives on `amd/7900xtx-design`.
+**Base:** branch `amd/p1b` at `9766ca2` (collectors, CI green). Integration branch `amd/p2`. One branch per task, `amd/p2-t<N>`. Engine edits are anchored by function name, not line number: the numbers move after Task 62. Fixes made on `amd/p1b` after day one are merged into `amd/p2` before the M1 home runs. Never push to `main`. This document lives on `amd/7900xtx-design`.
 
 ## Waves and milestones
 
@@ -19,11 +31,12 @@
 - **M1:** one token through all 40 layers on the fast path, from a reference snapshot, inside the trace tolerances. After Task 63.
 - **M2:** speculative rounds. Gate A inside the fast path. After Task 67.
 - **M3:** prefill, the full Gate A board, Gate B, head-to-head run 1. After Task 71.
+- **Wave A's launcher is the correctness harness.** It pays one Windows launch per stage, about 466 per round. Its speed is reported, not expected to meet the round floor. The tape (B1) is the speed harness.
 
 ## Where each step is verified
 
 - **local:** this laptop. `python -m unittest tests.<module> -v`. It compiles host C++ but cannot run it.
-- **CI:** `amd.yml` on every `amd/**` branch. `host-cpp` builds and runs each `tests/amd/test_*.cpp` on g++ and cl. `hip-selftest` builds `selftest_amd` and enforces zero scratch on every `k_amd_*`. `hip-linux` builds the engine and runs `tests/amd/test_engine_flags.sh`. `python` runs the unit tests.
+- **CI:** `amd.yml` on every `amd/**` branch. `host-cpp` builds and runs each `tests/amd/test_*.cpp` on g++ and cl. `hip-selftest` builds `selftest_amd`, enforces zero scratch on every `k_amd_*` and greps `k_amd_fp_` in its spill report (built, Task 47). `hip-linux` builds the engine and runs `tests/amd/test_engine_flags.sh`; from Task 62 its spill report is grepped for `k_amd_fp_` too. `python` runs the unit tests.
 - **home:** the owner runs one `python -m tools.amd.run <subcommand>` and sends the directory back.
 - **Reviews:** Gemini, one code review per milestone group (M1, M2, M3). CI is the gate between them.
 
@@ -31,14 +44,15 @@
 
 - The floor (parent, goal 0): HumanEval DFlash2 780 tok/s; raw 178; peak 1,230; prefill 2K 12,069; 1M context with 4-bit KV; 148/164; Gate A 164/164. In this card's units: a round in 9.20 ms at 7.174 tokens; 5.62 ms per raw token; bursts of 32 and 64 in 13.55 and 20.31 ms; 2,048 tokens in 0.170 s.
 - Gate A is token-exact inside the fast path. Gate B: within 2 problems of the reference on each suite, INT4 KV within 2 of INT8, needle at 256K and 512K, and 148/164 on the IQ3_XXS track.
+- The default profile is 512K with INT8 KV. 1M with INT4 is opt-in. A profile that does not fit the loaded model is never chosen silently (decision 8).
 - gfx1100 only. No hand-written assembly; builtins are fine. No driver or registry change. "No kernel may run longer than 250 ms."
 - Every edit to an existing `csrc/` file is inside `#ifdef Q4_AMD_HIP`. `python -m unittest tests.test_nvidia_isolation` stays OK and its baseline is not regenerated. `csrc/engine.cu`, `csrc/metal/`, `ci.yml` and `build-release.yml` are never edited.
-- New kernels are named `k_amd_fp_*` and show zero scratch. Decode kernels (`_c8`) report their VGPR count; the target is 96 or fewer, reported, not enforced.
+- New kernels are named `k_amd_fp_*` and show zero scratch. Decode kernels (`W = 8`) report their VGPR count; the target is 96 or fewer, reported, not enforced.
 - Device flags are those of `AGENTS.md` build command 6, unchanged. A `__shared__` array is never declared after a union body.
 - Rule 5: arithmetic lives in `Q4AMD_FN` inline functions that compile as host C++. Each stage also has a plain host reference, `fp_ref_<kind>`.
 - Rule 2: a token's result does not depend on the batch. One fixed order per product and per reduction, at every window size, in every slot.
 - No BLAS on the fast path. The fast path never calls `matmul_iq`.
-- Grids come from `occ_grid`, never from `multiProcessorCount` alone. A stage's LDS is at most 28 KiB per workgroup.
+- Grids come from the kind's contract (`fp_grid`) or from `occ_grid`, never from `multiProcessorCount` alone. A stage's LDS is at most 28 KiB per workgroup.
 - `pass` is correctness only. One exception: a launch over 250 ms fails. A missed rate is a result, reported with its log.
 - No number from CI is a performance result. Only saved home logs under `benchmarks/a2a_rx7900xtx_heretic_v3/` are quoted.
 - Python is stdlib only. Code comments are one line. Commit messages are plain, no attribution lines.
@@ -50,70 +64,130 @@
 
 - Host code is shared as it is: GGUF reading, PLE rows, the nospec and speculative loops, sampling, the stdin protocol, trace and snapshot writers.
 - Persistent state stays in the engine's own buffers (the 13 sections of `AMD_SECS`). Fast kernels read and write them in place. So snapshots, `amd_parts` and `prefix_cache.cuh` work unchanged (rule 1).
-- Weights go through the fast loader into the fast layout. The reference repack, the reference scratch and the 288 MiB FP32 BLAS scratch are not allocated.
+- Weights go through the fast loader into the fast layout (decision 9). The reference repack, the reference scratch and the 288 MiB FP32 BLAS scratch are not allocated. Every expert is in VRAM; there are no cold experts on the fast path.
 - The seam functions dispatch to `q4amd::fp::FastPath`. In fast mode `matmul_iq` stops the process with the tensor name, so a seam hole cannot pass a gate silently.
 - KV modes 1 (INT8) and 2 (INT4) only. `--kv bf16` with `fast` is an argument error.
 
-**2. Value formats follow the reference; sum orders are the fast path's own.** At every stage boundary the fast path stores what the reference stores: BF16 `hyper` and `mixed`, FP32 product outputs, Q8_1 activations (int8 in blocks of 32, one scale each) with the reference's scale formula. Each task names the reference kernels it mirrors; the implementer reads them for the element formulas. This keeps the 10.1 tolerances meaningful and protects the zero margin at 148.
+**2. Values follow the reference; sum orders and bit-exact maths are the fast path's own.**
+
+- Each stage computes what the reference computes: BF16 `hyper` and `mixed`, FP32 product outputs, Q8_1 activations (int8 in blocks of 32, one scale each) with the reference's scale formula, the same BF16 rounding points. Each task names the reference kernels it mirrors; the implementer reads them for the element formulas.
+- **Host and device give the same bits.** The fast path calls no `rsqrtf`, no `expf`, no `sincosf`. It uses `1.0f / sqrtf(x)` (correctly rounded under the build flags), `fmaf` written out, and three `Q4AMD_FN` functions built from plain FP32 and FP64 operations: `fp_exp_neg` (the engine's `exp_neg_bitexact_f32`, `csrc/kernels_iq_sm86.cuh:32`, copied as host C++), `fp_sincos` (RoPE: FP64 turn reduction as `rope_sincos_f64`, then a fixed polynomial) and `fp_rint`. So `fp_ref_<kind>` is an exact oracle and every `fpk` bound is 0.
+- **Split reductions.** A norm or sum that crosses a producer's row tiles is never a stage of its own. The producer writes one partial per 32-row tile, which is a node of `fp_tree_sum`. The consumer finishes the tree in its prologue. Every consumer workgroup gets the same bits. Block-of-32 quantisation is done by the producer, whose row tiles are 32 rows.
+- This keeps the 10.1 tolerances meaningful and protects the zero margin at 148.
 
 **3. One product chain (rules K1, K9, K11).** For one token and one output row:
 
 - the weight operand is the type's integer code; the activation is int8;
 - each sub-block's integer sum is exact, so any exact primitive gives the same int32;
-- then `acc = fmaf((float)sum, dw * xs, acc)`, sub-blocks in ascending order, `acc` starting at 0. Types with a minimum (Q4_K, Q5_K) add `fmaf((float)xsum, mw * xs, acc)` right after, with `xsum` the activation sub-block sum.
+- then `acc = fmaf((float)sum, dw * xs, acc)`, sub-blocks in ascending order, `acc` starting at 0. Types with a minimum (Q4_K, Q5_K) follow it with `acc = fmaf((float)xsum, -(mw * xs), acc)`: `mw` is stored positive and the chain subtracts (built, `test_min_term_is_subtracted`).
+- **No split-K in Wave A.** A row is one chain over all its columns, at every T. Q8_0 codes span [-128, 127]; both primitives are signed.
 
-`iq3_row_int8` (built) is this chain for IQ3_XXS. Two bodies implement it: `c8` (`sudot4`, 1 to 8 columns sharing one decode) for T up to 8, and `w16` (IU8 WMMA, tiles of 16 tokens through a token list, activations in LDS by K-slice, weights decoded into registers) for T of 16 and more, bursts and prefill alike. They may be mixed by token count because both give exact int32 sums. FP16 WMMA and dot2acc are not used until `primeq` says so (Wave B).
+`iq3_row_int8` (built) is this chain for IQ3_XXS. Two bodies implement it: `c8` (`sudot4`, C columns sharing one decode, C in {1, 2, 4, 8}; T rounds up and pad columns are never stored) for T up to 8, and `w16` (IU8 WMMA, tiles of 16 tokens, activations in LDS by K-slice, weights decoded into registers) for T of 9 and more, bursts and prefill alike. They may be mixed by token count because both give exact int32 sums. The type is a runtime switch per row tile over bodies specialised by `template <uint32_t TYPE>`. FP16 WMMA and dot2acc are not used until `primeq` says so (Wave B).
 
 **4. Batch invariance by design (Gate A).**
 
-- Products: decision 3.
-- Reductions (RMSNorm sums, quantise maxima, attention sums): one fixed tree per token, defined by `fp_tree_sum`: 256 lanes each add 8 consecutive values in ascending order, then 8 pairwise levels of adjacent lanes. Longer inputs repeat that per 2,048 and add the parts in ascending order.
-- Routed experts: rule K10. Each (token, router slot) output has its own cell; cells are added in slot order 0 to 7, then the shared expert.
-- Windows: every stage takes a parent array. A chain is `parent[i] = i - 1`. A tree node's result depends only on its ancestor path, so there is one code path for T=1, chains, trees and bursts.
-- Attention: items in ascending position inside fixed splits; the same list dense and sparse (rule K8).
-- Selection: the exact top 512 of that query's own scores, ties to the lower index (the [Call] of spec 1.5). A score is integer dots per head, ReLU and scale per head, then `(h0 + h1) + (h2 + h3)`, as `idx_score` (built).
-- Lazy commit (rule K5) moves the commit loop; it changes no operation.
+- **Products:** decision 3.
+- **Reductions:** one fixed tree per token, `fp_tree_sum(v, n)`. `n / 8` lanes each add 8 consecutive values in ascending order; then pairwise levels of adjacent lanes. `n` is padded with `+0.0f` to 8 times a power of two; the padding depends on `n` only. Inputs over 2,048 repeat the tree per 2,048 and add the parts in ascending order. Sizes in use: 128, 256, 2,048.
+- **Routed experts:** rule K10. Each (token, router slot) output is one chain. Cells are added in slot order 0 to 7, then the shared expert.
+- **Windows and trees:** every stage reads `FpStep`. Node `i` has `parent[i] < i` and `depth[i]`. Its **logical position** is `pos0 + depth[i]`: RoPE, the causal mask, the group index and the dense rule use it. Its **KV slot** is `pos0 + i`, so siblings never collide. An item at logical position `p >= pos0` is read from slot `pos0 + fp_anc(step, i, p - pos0)`. A chain has `depth[i] = i`. A node's result depends only on its ancestor path, so T=1, chains, trees and bursts share one code path. Speculative slots live inside the engine's KV buffers, as in the reference (`store_pos = base_pos + b`). A step with `pos0 + T > max_seq` stops the process; no slots are added past `max_seq`.
+- **Attention:** the item list of a token is its selected groups in ascending order, 4 positions each, then the tail positions. It is cut into 16 splits of `ceil(n_items / 16)` items at every T, dense and sparse, decode and prefill. Split boundaries depend on that token's `n_items` only. `QSA_MERGE` joins the splits in ascending order.
+- **Dense or sparse is decided per token.** A token with `n = (pos + 1) >> 2` complete groups and `n <= 512` uses groups 0 to n-1: that is the dense list (rule K8). `FpStep::sparse` only says that some token of the step has `n > 512`; it adds the scoring stages. A token below the line gets the same list either way, so a window crossing position 2,051 is exact on both sides. The engine does the same (`sparse = cur_pos + T > 2051`, and its selector lists every group when `valid_g <= 512`).
+- **Groups completed inside a window or tree compete.** A token's candidates are every group `g < (pos + 1) >> 2`, as in the reference. `QSA_IN` builds the key of a group that ends at an in-step node from that node's ancestor path and `idx_tail`, with the committed formula, into `spec_gk[node]`. `QSA_SCORE` scores committed groups from the state and in-step groups from `spec_gk` through `fp_anc`. A verify step never writes `idx_k_grp`. So nospec, chain, tree and prefill give one token the same candidates and scores.
+- **Selection:** the exact top 512 of that query's own scores, NaN last, ties to the lower index (the [Call] of spec 1.5). A score is integer dots per head, ReLU and scale per head, then `(h0 + h1) + (h2 + h3)`, as `idx_score` (built).
+- **Lazy commit** (rule K5) moves the commit loop; it changes no operation (decision 10).
 - Tested three ways: host invariance tests per stage (CI); `fpk` on the card; and `fast-invariance` at home, which replays the same tokens at windows 1, 2, 4, 8 and 16 in every slot and as trees.
 
-**5. Fast against reference.** By snapshot replay, as the parent's 10.1 says. The reference writes snapshots and traces; the fast process loads a snapshot and follows the reference's input ids (`--amd-follow`), so a small-margin argmax cannot misalign the two traces. `tools.amd.trace compare` then applies the built tolerances: worst 0.05 and median 0.01 over the top-64 logits, same argmax where the reference margin is over 0.1. Per-layer hidden states, state differences per buffer and selection overlap are recorded. Then Gate B runs on the fast path itself.
+**5. Fast against reference.** By snapshot replay, as the parent's 10.1 says. The reference writes snapshots and traces; the fast process loads a snapshot and follows the reference's input ids (`--amd-follow`), so a small-margin argmax cannot misalign the two traces. `tools.amd.trace compare` then applies the built tolerances: worst 0.05 and median 0.01 over the top-64 logits, same argmax where the reference margin is over 0.1. Above position 2,051 the arithmetic replay reads the reference's selection (`--amd-sel-from`), so the top-512 rule difference cannot fail it; the fast path's own rule is measured apart as `sel_overlap`. Then Gate B runs on the fast path itself.
 
-**6. Prefill is compared with the fast path's own decode, not with the reference.** Above 64 tokens the reference prefill runs FP16 and BF16 BLAS (spec 1.5), so it differs from an int8 prefill by more than rounding. The fast prefill uses the int8 form ([Call], rule K1), so its products are bit-equal to decode. Only the GDN chunk form and chunk attention change orders. `fast-prefill` compares a 2K chunked prefill with the same tokens teacher-forced one by one.
+**6. Prefill runs the decode kinds; only GDN has a chunk form.** A prefill chunk is a chain of B tokens that writes state. Dense products, MoE and QSA use the decode kinds with token segments and query tiles, so they are bit-equal to decode. Only `PF_GDN_PREP` and `PF_GDN_OUT` (the chunk-64 WY form) change an order. `fast-prefill` compares a chunked prefill with the same tokens teacher-forced one by one, and logs the drift against the reference's FP16 and BF16 prefill. Tuned prefill kernels are Wave B (B9).
 
-**7. Stage plan: ten dependency levels per layer, no one-task-wide stage.** See "Not settled" for the six-stage question.
+**7. Stage plan: the real barriers.** A stage is a grid of independent workgroups. A barrier exists only where a workgroup needs a whole vector that other workgroups wrote.
 
 | Kind | Mirrors in the reference | Writes |
 |---|---|---|
-| `EMBED` | `k_embed_widen_iq` | `hyper` [T, 8192] |
-| `HC_DOWN` | `k_grouped_rmsnorm_2048_iq`, the `down_inj` product, `k_hc_down_silu_q8_inj` | `down` [T, 256], `inj` [T, 4] |
-| `HC_UP` | the `up` product, `k_hc_mix_finalize_q8`, `k_df_capture_tap_iq` | `mixed` [T, 2048], taps |
-| `PLE` (layer 1) | `k_ple_lookup_iq`, key and value products, `k_ple_gate_streams_iq`, `k_ple_dilated_conv_add_iq`, `k_ple_prev_commit_iq` | `hyper` |
-| `GDN_IN` | `gdn_qkvz` and `gdn_ba` products, `k_gdn_conv1d_silu_fast_iq` | `qkvz`, `ba` |
-| `GDN_CORE` | `k_gdn_recurrence_iq`, `k_gdn_norm_gate_q8` | `core` [T, 4096]; GDN state on a writing step |
-| `QSA_IN` | `attn_q`, `attn_k`, `attn_v`, `attn_idx_qk` products, `k_qsa_qkv_rope_store_kv_iq`, `k_qsa_idx_tail_commit` | `q`; KV rows; indexer keys |
-| `QSA_SEL` (sparse only) | `k_qsa_idx_score_s8tc`, `k_qsa_topk_512grp_iq` (rule replaced by the exact top 512) | `sel` [T, 512] |
-| `QSA_ATT` | `k_qsa_gqa8_f16tc_iq`, `k_qsa_splitkv_stage2_gate_q8` | `core` [T, 4096] |
-| `BLOCK_OUT` | `gdn_out` or `attn_o` product, `k_hc_combine_cvec_norm_q8` | `hyper` |
-| `MOE_GATE` | `moe_router`, `k_router_topk8_1bar_iq`, shared gate and up, `k_swiglu_512_to_q8` | `ex_id` [T, 8], `ex_w` [T, 8], `sh_act` |
-| `MOE_EXP` | `k_moe_gu_silu_q8_t1`, `k_moe_down_t1`, shared down | `slot` [T, 8, 2048], `sh_out` |
-| `MOE_SUM` | `k_moe_reduce8_shared_iq`, `k_hc_combine_cvec_norm_q8` | `hyper` |
+| `EMBED` | `k_embed_widen_iq` | `hyp` [T, 8192], `hyp_ss` |
+| `HC_DOWN` | finishes `hyp_ss` (`k_grouped_rmsnorm_2048_iq`), the `down_inj` product, `k_hc_down_silu_q8_inj` | `down` [T, 256], `inj` [T, 4], `hc_inv` [T, 4] |
+| `HC_UP` | the `up` product, `k_hc_mix_finalize_q8`, `k_df_capture_tap_iq` | `mixed` and its Q8 [T, 2048], taps |
+| `HC_CVEC` (only with `--cvec`) | the projection in `k_hc_combine_cvec_norm_q8` | `hyp`, `hyp_ss` |
+| `PLE_KV`, `PLE_GATE`, `PLE_CONV` (layer 1) | `k_ple_lookup_iq` and the key and value products; `k_ple_gate_streams_iq`; `k_ple_dilated_conv_add_iq`, `k_ple_prev_commit_iq` | `ple_k`, `ple_v`; `ple_gv`, `ple_gvn`; `hyp`, `hyp_ss` |
+| `GDN_IN` | `gdn_qkvz` and `gdn_ba` products | pre-conv `qkvz`, `ba` |
+| `GDN_CORE` | `k_gdn_conv1d_silu_fast_iq` in its prologue, `k_gdn_recurrence_iq` | `core` [T, 4096], `core_ss`; state and window rows (decision 10) |
+| `QSA_IN` | `attn_q`, `attn_k`, `attn_v`, `attn_idx_qk` products, `k_qsa_qkv_rope_store_kv_iq`, `k_qsa_idx_tail_commit` | `q`, `gate`; KV rows; `idx_q`; `spec_gk` |
+| `QSA_SCORE`, `QSA_PICK` (sparse steps) | `k_qsa_idx_score_s8tc`, `k_qsa_idx_score_spec_tail_iq`; `k_qsa_topk_512grp_iq` (rule replaced by the exact top 512) | `scores`; `sel` [T, 512] |
+| `QSA_ATT`, `QSA_MERGE` | `k_qsa_gqa8_f16tc_iq`; `k_qsa_splitkv_stage2_gate_q8` | `att_part`; `core` and its Q8 |
+| `BLOCK_OUT` | `k_gdn_norm_gate_q8` in its prologue, the `gdn_out` or `attn_o` product, the combine of `k_hc_combine_cvec_norm_q8` | `hyp`, `hyp_ss` |
+| `MOE_GATE` | `moe_router`, `k_router_topk8_1bar_iq`, `k_sh_gate_dot_f32`, shared gate and up, `k_swiglu_512_to_q8` | `ex_id`, `ex_w` [T, 8], `sh_gate`, `sh_act` Q8 |
+| `MOE_GU` | `k_moe_gu_silu_q8_t1` and its grouped forms | `act` Q8 [T, 8, 512] |
+| `MOE_OUT` | `k_moe_down_t1`, shared down, `k_moe_reduce8_shared_iq`, the combine | `hyp`, `hyp_ss` |
 | `HEAD`, `HEAD_MERGE` | `launch_output_hc_and_lmhead`, `k_lmhead_packed_argmax` | `d_out_ids`; or logit rows |
-| `DF_*`, `CM_*`, `PF_*` | Tasks 64, 65, 68 to 70 | |
+| `DF_*`, `CM_*`, `PF_GDN_*` | Tasks 64, 65, 69 | |
 
-A layer is `HC_DOWN, HC_UP, [PLE], block-in, [QSA_SEL], core, BLOCK_OUT, HC_DOWN, HC_UP, MOE_GATE, MOE_EXP, MOE_SUM`.
+- A GDN layer is `HC_DOWN, HC_UP, GDN_IN, GDN_CORE, BLOCK_OUT, HC_DOWN, HC_UP, MOE_GATE, MOE_GU, MOE_OUT`: 10 stages, and 10 is its true depth. Each stage needs a whole vector the one before it wrote.
+- A QSA layer is `HC_DOWN, HC_UP, QSA_IN, [QSA_SCORE, QSA_PICK], QSA_ATT, QSA_MERGE, BLOCK_OUT`, then the same FFN half: 11 dense, 13 sparse.
+- **Fusions taken, none re-reads weights:** RMSNorm and quantise into consumer prologues (split reductions); GDN conv and SiLU into `GDN_CORE`; GDN norm and gate into `BLOCK_OUT`; expert down, the slot sum, the shared expert and the HC combine into `MOE_OUT`, tiled by output rows. That last one removes the slot buffer: the intermediate is the quantised `act`, 5 KiB per token, as the reference's `d_moe_inter_q8`.
+- **Narrow stages left:** `QSA_PICK` and `HEAD_MERGE` (one workgroup per token), `PLE_GATE` (four per token), `DF_SELECT` (one). They are listed, not hidden.
+- **Query tiles.** Scores and attention partials are sized for `FP_SEL_Q = 64` queries. A step with more runs `[QSA_SCORE, QSA_PICK], QSA_ATT, QSA_MERGE` once per tile of 64.
 
-**8. KV default (owner, 2026-12-15).** `kv_mode_default` becomes INT8 up to 524,288 tokens and INT4 above. Every scripted home run already passes `--kv`, so no run changes.
+**Expected counts** (no `--cvec`, T up to 64):
+
+| Program | Stages |
+|---|---|
+| forward, dense | 1 `EMBED` + 3 PLE + 30 x 10 + 10 x 11 + 4 head = **418** |
+| forward, sparse | 438 |
+| T = 128 | +20 dense, +40 sparse (second query tile) |
+| `--cvec` | +40 |
+| draft | `DF_EMBED` + 5 x 8 + `DF_HEAD` + `DF_SELECT` = 43 |
+| commit, lazy | `CM_CONV`, `CM_KV`, `CM_IDX`, `DF_CTX` x 2 = 5; a direct commit adds `CM_GDN` |
+| HumanEval round | 43 + 418 + 5 = **466** |
+
+The spec's 825 to 910 tok/s assumes 240 stages per pass; its unfused case has 480. At the spec's 4 us per stage, 418 is 0.71 ms more than 240 per pass. A T=8 round comes to 8.3 to 9.4 ms against 9.20 (763 to 864 tok/s); a raw token to 4.7 to 5.2 ms against 5.62. Derived from Caminus's Linux stage cost, not measured. See "Not settled", item 1.
+
+**8. Memory: one plan, checked before any allocation.**
+
+- **Scratch is sized at load** from `FpDims { max_t, pf_chunk, max_groups }`. Three classes: per-row buffers hold `max(max_t, pf_chunk)` rows; window buffers hold `max_t` rows; query-tile buffers hold 64 queries. `FP_MAX_T = 128` bounds only `FpStep::parent` and `depth`; a prefill chunk sets `FpStep::chain` and never reads them. `max_t` and `pf_chunk` are the engine's own choices (128 or 64; 2,048, 1,024 or 512, or `--pf-chunk`). About 0.5 GiB at the defaults (derived); `fp_plan` prints the exact figure.
+- **The need is the whole load:** repacked weights, KV and its scales, indexer keys, the other state sections, scratch, the 16-row logit buffer, the I/O buffers, and `FP_RUNTIME_MIB = 300` for the HIP runtime (assumed).
+- **The budget** is `min(HIP free, DXGI budget - DXGI usage) - 1,024 MiB`. The DXGI term is used where `QueryVideoMemoryInfo` answers (Windows); elsewhere it is HIP free alone.
+- **KV choice** (`fp_kv_pick`). With `--kv`: that mode, or a refusal with the need printed. Without: INT8 when `max_seq <= 524,288` and the INT8 need fits; else INT4 when it fits; else a refusal that prints both needs. `max_seq` is never changed for the user. The line `[fast] kv=<mode> kv_reason=flag|default|fit` says which. So the owner's default holds wherever the model allows it, and the 4-bit UD-IQ4_XS file gets INT4 at 512K, not an out-of-memory.
+- The reference path keeps its built default (`kv_mode_default`). Every scripted home run passes `--kv`.
+- After load the engine prints the measured use beside the plan; `fast-smoke` fails when it is over the plan by more than 256 MiB.
+
+**9. The fast weight layout: tile-major GGML blocks (rule K3).** Whole GGML blocks are moved, never bits inside one. Rows are cut into tiles of 16. Inside a tile, block column `b` holds the tile's rows one after another. A last tile with fewer rows is just shorter. Zero extra bytes for every shape. `fp_blk_at(W, row, b)` gives the address, and `fp_dec_blk` (built) decodes the block there. There is no second decoder, and `c8` and `w16` read the same layout. F32 and BF16 tensors stay row-major. Task 48a defines it, before Task 49 builds on it. Lane-order repacks inside a block are Wave B (B19).
+
+**10. Lazy commit, concretely (rule K5).**
+
+- `GDN_IN` writes pre-conv rows. In a step that does not write state they go to the per-layer `gdn_save` [30, max_t, 12288] and `ba_save`, as the reference's `d_gdn_qkvz_save`.
+- `GDN_CORE` of a window with T up to 8 writes each node's post-conv k, v and raw beta and alpha to `win[1 - pend_buf]` ([2][30][8] rows, 3 MiB each).
+- An accept of n up to 8 writes nothing. The host sets `pend_buf ^= 1`, `n_pending = n`, `pend_path[]`.
+- The next pass's `GDN_CORE`, whatever its kind, reads the n rows from `win[pend_buf]`, applies them in order, and **writes the post-pending rows back** before any node reads them. A verify step writes exactly that and nothing speculative. So at most 8 rows are ever pending.
+- A burst (T over 8) is never lazy. Its accept runs `CM_GDN`, which redoes conv from `gdn_save` and the conv state, before `CM_CONV` moves that state.
+- `CM_GDN` with no window is the flush.
+- Layer 0 is not double-buffered here: the standalone launcher has no abort. That comes with the tape (B1).
+
+**11. Windows launches.**
+
+- A decode step is one submission group, about 5 to 35 ms. It needs no flush.
+- Prefill ends every layer with `hipStreamSynchronize`, and a sparse QSA layer also after every 8 query tiles. A sync is a certain flush; WDDM cannot merge what has already finished. At 512K to 1M one such group is 512 queries: 34 to 69 G MAC, not 0.55 to 1.1 T.
+- `max_launch_ms` is the longest host-clock time from the first launch of a group to the return of its sync. Decode already syncs once per step to read its ids, so the timer adds no sync. Every fast subcommand fails above 250.
+- A non-blocking flush (`hipEventRecord` then `hipEventQuery`) is not relied on; its behaviour on the Windows HIP SDK is not verified. B27 tries it.
+
+**12. Wave A independence.**
+
+- **PLE Q4_0:** `PLE_KV` decodes rows through `fp_dec_blk`, which has Q4_0, so the kernel side is in Wave A. The engine's host loader has no `PLE_FMT_Q4_0`; that stays the old Task 17, picked by `check-model` (B25), because the reference needs it too.
+- **Types:** Task 48a adds IQ3_S, the type most likely to sit beside IQ3_XXS. IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M stay refused at load, by tensor name and type, before any allocation. The owner's `check-model` output for both files is read before Task 62 merges; a type outside the set gets its `fp_dec_blk` case then (B25).
+- **DFlash2 does not wait for R9.** M2 cannot test Gate A without a drafter, and the reference's drafter is the only one a replay can check. If R9 says drop before Task 64 starts, stop and ask the owner. Verify, trees, commit and lazy commit serve MTP too.
 
 ## Review Focus
 
 Most likely first. Each has a pinning test in the named task.
 
-1. A binary without the fast path is given `--amd-path fast`. The engine ignores unknown flags, so the reference would run and every fast gate would test the wrong path. Every fast subcommand runs `caps` first and needs the token `fast`; every trace record carries `"path"`; `fast-replay` refuses two traces with the same path. Tasks 62, 63.
-2. A seam hole: a sampling request, `dump_logits`, a 128-token lookup burst or a direct commit above 8 reaches a reference kernel in fast mode. `matmul_iq` and every reference launch site stop the process and name the site. A temperature-0 `GEN_S` takes the fused argmax. Tasks 56, 62, 66.
-3. The owner's file holds a tensor type the fast decoders do not know (the IQ3_XXS track's types are not in the repo). The loader stops before any allocation and names the tensor and type. Task 50.
-4. Pending GDN rows are not applied before something reads the state: a snapshot, a trace hash, a prefix-cache save, the end of a request, a burst that accepts more than 8. Task 65 lists the flush points and tests each.
-5. A window crosses position 2,051, or a query has fewer than 512 complete groups, a NaN score, or ties at the 512th score. Each token follows its own rule; the dense and sparse lists agree at the boundary. Tasks 53, 54.
+1. A binary without the fast path is given `--amd-path fast`. The engine ignores unknown flags, so the reference would run and every fast gate would test the wrong path. Every fast subcommand runs `caps` first and needs the token `fast`; every trace record carries `"path"`; `compare` refuses two traces with the same path unless `--allow-same-path`. Tasks 60, 62, 63.
+2. A seam hole: a sampling request, `dump_logits`, a 128-token lookup burst or a direct commit above 8 reaches a reference kernel in fast mode. `matmul_iq` and every reference launch site stop the process and name the site. Task 62 starts by listing every launch site of the forward, draft, commit, head and prefill paths. Tasks 56, 62, 66.
+3. The owner's file holds a tensor type the fast decoders do not know. The loader stops before any allocation and names every such tensor and type. Task 50.
+4. Pending GDN rows are not applied before something reads the state, or pile up past 8. Task 65 lists the flush points and tests each; Task 52 pins the write-back.
+5. A window or tree crosses position 2,051, completes a group inside itself, or has a NaN score or ties at the 512th score. Each token follows its own rule. Tasks 53, 54.
+6. A load that does not fit. `fp_plan` counts everything and refuses with the need printed. Tasks 50, 59, 62.
 
-Also pinned: offsets at position 1,048,575 in both KV modes (Task 53); a fast load that would pass free VRAM less 1,024 MiB refuses with its need printed (Task 62).
+Also pinned: offsets at position 1,048,575 in both KV modes for `QSA_IN`, `QSA_ATT`, `CM_KV` and `CM_IDX` (Tasks 53, 65).
 
 ## File Structure
 
@@ -121,54 +195,107 @@ New, under `csrc/amd/fast/` unless a path is given.
 
 | File | Responsibility | Task |
 |---|---|---|
-| `fp_types.hpp` | kinds, `FpW`, `FpStage`, `FpStep`, `FpCtx`, scratch layout, kind table | 47 |
-| `fp_stubs.hpp` | one stub line per kind not built yet | 47 |
-| `fp_launch.hpp` | the standalone launcher | 47 |
-| `csrc/amd/checks_fp.hpp` | selftest check `fpk` | 47 |
-| `fp_dec.hpp` | integer decode per GGML type | 48 |
-| `fp_q8.hpp`, `fp_prod.hpp` | quantise, norm, tree sum; the `c8` and `w16` product bodies | 49 |
-| `fp_pack.hpp` | load-time repack, type check, VRAM need | 50 |
+| `fp_types.hpp` | kinds, `FpW`, `FpStage`, `FpStep`, `FpDims`, `FpCtx`, scratch list, `fp_grid` | 47, 47a |
+| `fp_stubs.hpp` | one stub line per kind not built yet | 47, 47a |
+| `fp_launch.hpp` | the standalone launcher; dispatch is generated from the kind list | 47 |
+| `fp_case.hpp` | host test harness | 47, 47a |
+| `csrc/amd/checks_fp.hpp` | selftest check `fpk`, `FP_KIND_INFO[]` | 47, 47a; one row per stage task |
+| `fp_dec.hpp` | integer decode per GGML type; the tile-major layout | 48, 48a |
+| `fp_math.hpp`, `fp_q8.hpp`, `fp_prod.hpp` | bit-exact maths; quantise, norm, tree sum; the `c8` and `w16` bodies | 49 |
+| `fp_pack.hpp` | load plan, type check, VRAM need | 50 |
 | `fp_hc.hpp`, `fp_gdn.hpp`, `fp_qsa.hpp`, `fp_idx.hpp`, `fp_moe.hpp`, `fp_head.hpp`, `fp_ple.hpp` | decode stages | 51 to 57 |
-| `fp_program.hpp` | host builder of stage lists | 58, 66 |
+| `fp_program.hpp` | host builder of stage lists | 58, 66, 71 |
+| `csrc/amd/dxgi_budget.hpp` | `PagingDxgi`, moved out of `checks_paging.hpp` | 59 |
 | `csrc/amd/checks_frames.hpp` | selftest check `frames` (C4) | 61 |
 | `fast_path.hpp` | host class `FastPath`, the seam's target | 62, 66, 71 |
 | `fp_draft.hpp`, `fp_commit.hpp` | drafter and selectors; commit and lazy commit | 64, 65 |
-| `fp_pf_moe.hpp`, `fp_pf_gdn.hpp`, `fp_pf_qsa.hpp` | prefill stages | 68 to 70 |
+| `fp_pf_gdn.hpp` | the GDN chunk form | 69 |
 
-Changed: `csrc/engine_iq.cu` (Tasks 62, 66, 71 only, all inside `#ifdef Q4_AMD_HIP`), `csrc/amd/snap_trace.hpp` and `csrc/amd/defaults_amd.hpp` (59), `csrc/amd/selftest_amd.cpp` (47: two stub lines and two table rows), `tools/amd/trace.py` (60), `tools/amd/run.py` and `docs/amd/HOME_RUNS.md` (63), `.github/workflows/amd.yml` (47).
+Changed: `csrc/engine_iq.cu` (Tasks 62, 66, 71 only, all inside `#ifdef Q4_AMD_HIP`), `csrc/amd/arith_host.hpp` (48a), `csrc/amd/snap_trace.hpp`, `csrc/amd/defaults_amd.hpp` and `csrc/amd/checks_paging.hpp` (59), `csrc/amd/selftest_amd.cpp` (47, 61), `tools/amd/trace.py` (60), `tools/amd/run.py` and `docs/amd/HOME_RUNS.md` (63), `.github/workflows/amd.yml` (47, 62).
 
-## Shared interfaces (Task 47 defines them; every later task uses them)
+**Every stage task (51 to 57, 64, 65, 69) also modifies:** `fp_stubs.hpp` (deletes its own lines), `csrc/amd/checks_fp.hpp` (fills its own rows) and, if it needs a buffer, its own group in `fp_types.hpp`'s scratch list. Lines and rows are separated by blank lines, so merges do not collide. None edits `fp_launch.hpp`.
+
+## Shared interfaces (Tasks 47 and 47a define them; every later task uses them)
 
 ```cpp
 namespace q4amd::fp {
 constexpr int FP_LDS_WORDS = 7168;                       // 28 KiB per workgroup
-constexpr int FP_MAX_T = 128;
-enum Kind : uint32_t { EMBED, HC_DOWN, HC_UP, PLE, GDN_IN, GDN_CORE, QSA_IN, QSA_SEL, QSA_ATT, BLOCK_OUT,
-                       MOE_GATE, MOE_EXP, MOE_SUM, HEAD, HEAD_MERGE, DF_BODY, DF_HEAD, DF_SELECT, DF_CTX,
-                       CM_GDN, CM_CONV, CM_KV, CM_IDX, PF_MOE, PF_GDN, PF_QSA, KIND_COUNT };
-struct FpW { const uint8_t* p; uint32_t type, n, k, row_bytes; };          // one repacked tensor, rows of n by k
-struct FpStage { uint32_t kind, layer, dep, n_tasks, arg[4]; };            // dep: index of the stage waited on, or TAPE_NO_DEP
-struct FpStep { int T, pos0; uint8_t sparse, writes_state, head_mode, n_pending; int8_t parent[FP_MAX_T]; };
+constexpr int FP_MAX_T = 128;                            // nodes of a window, tree or burst
+constexpr int FP_SEL_Q = 64;                             // queries per QSA tile
+constexpr int FP_SEG = 64;                               // tokens per w16 task segment
+enum Kind : uint32_t { EMBED, HC_DOWN, HC_UP, HC_CVEC, PLE_KV, PLE_GATE, PLE_CONV, GDN_IN, GDN_CORE,
+                       QSA_IN, QSA_SCORE, QSA_PICK, QSA_ATT, QSA_MERGE, BLOCK_OUT, MOE_GATE, MOE_GU, MOE_OUT,
+                       HEAD, HEAD_MERGE, DF_EMBED, DF_COEF, DF_QKV, DF_ATT, DF_MERGE, DF_O, DF_GU, DF_DN,
+                       DF_HEAD, DF_SELECT, DF_CTX, CM_GDN, CM_CONV, CM_KV, CM_IDX, PF_GDN_PREP, PF_GDN_OUT, KIND_COUNT };
+struct FpW { const uint8_t* p; uint32_t type, n, k, row_bytes; };            // one tensor, tile-major (decision 9)
+struct FpStage { uint16_t kind, layer; uint32_t n_tasks; uint16_t dep[4]; uint32_t arg[4]; };   // 32 bytes; dep: stage indices, FP_NO_DEP when unused
+struct FpStep { int T, pos0; uint8_t sparse, writes_state, head_mode, n_pending, chain, pend_buf;
+                int8_t pend_path[8]; int8_t parent[FP_MAX_T]; uint8_t depth[FP_MAX_T]; };
+struct FpDims { int max_t, pf_chunk, max_groups; };
 struct FpCtx { const FpModel* m; FpScratch* s; FpState* st; FpIo* io; FpStep step; };
+Q4AMD_FN uint32_t fp_grid(uint32_t kind, int T, int W, const uint32_t arg[4]);   // n_tasks of a stage: the contract below, in code
+Q4AMD_FN int fp_anc(const FpStep&, int i, int d);                                 // slot of node i's ancestor at depth d
 // per kind, in its own header:
-Q4AMD_FN void fp_ref_<kind>(const FpCtx*, const FpStage*);                                  // host reference, whole stage
-__device__ void fp_<kind>_wg(const FpCtx*, const FpStage*, uint32_t task, uint32_t* lds);   // one workgroup's task
-template <int W> __global__ void k_amd_fp_<kind>(const FpCtx*, const FpStage*);             // W = 8: c8 body; W = 16: w16 body
+Q4AMD_FN void fp_ref_<kind>(const FpCtx*, const FpStage*);                                              // host reference, whole stage
+template <int W> __device__ void fp_<kind>_wg(const FpCtx*, const FpStage*, uint32_t task, uint32_t* lds);  // one workgroup's task
+FP_WRAPPER(<kind>)   // template <int W> __global__ k_amd_fp_<kind>(const FpCtx*, const FpStage*); W = 8: c8 bodies, W = 16: w16
 }
 ```
 
-- `FpModel` holds every `FpW`. `FpState` holds the device pointers of the `AMD_SECS` buffers. `FpIo` holds `d_tok_ids`, the staged embedding and PLE rows, `d_out_ids`, `d_topk_v`, `d_topk_i`, `d_tree_spec`, `d_commit_path`, `d_df_top16_i`, `d_df_top16_v`. `FpScratch` holds the buffers of decision 7's "Writes" column, sized for `FP_MAX_T`, plus the pending rows of rule K5 (8 tokens by 30 layers).
-- A wrapper declares `__shared__ uint32_t lds[FP_LDS_WORDS]` and calls `fp_<kind>_wg(c, st, blockIdx.x, lds)`. The tape (Wave B) calls the same `_wg` bodies.
-- `fp_run_standalone(const FpCtx&, const FpStage* prog, int n, hipStream_t)` launches one kernel per stage, in order, grid `n_tasks`, block 256. It picks `W = 8` when `step.T <= 8`, else 16.
-- `fp_head_mode(bool enable_sampling, bool needs_topk, bool trace)` returns `FP_HEAD_ARGMAX` or `FP_HEAD_TOP64`.
+**Pointers.** A kernel takes two device pointers, to the uploaded `FpCtx` and to its `FpStage` in the uploaded program. Inside the device copies, every pointer of `FpModel`, `FpScratch`, `FpState` and `FpIo` is a device address. The host copies hold host addresses and serve `fp_ref_<kind>`. `FpCtx` carries the step by value, so the host uploads it once per step. A program is uploaded once per shape (T, sparse, tree, head mode) and cached.
+
+**Structs, as built in Task 47** (`task-47-report.md` has every field): `FpModel` holds only `FpW`: `layer[40]` with the `LayerWeightsIQ` names and `exp_gate`, `exp_up`, `exp_down` [256] each; the PLE, head and drafter tensors. `FpState` holds the device pointers of the `AMD_SECS` buffers by GDN index (0 to 29) or QSA index (0 to 9), plus `kv_mode` and `max_seq`. `FpIo` holds `tok_ids`, staged `emb` and `ple_rows`, `out_ids`, `sample_logits`, `topk_v`, `topk_i`, `tree_spec`, `commit_path`, `df_top16_i`, `df_top16_v`, `abort`. A task that adds a pointer adds it to the walker beside it.
+
+**Scratch, after Task 47a.** One X-list, each line with a size class:
+
+| Class | Rows | Buffers |
+|---|---|---|
+| per-row | `max(max_t, pf_chunk)` | `hyp`, `hyp_ss` [4, 64], `hc_inv`, `down`, `inj`, `mixed` and its Q8, `taps`, `qkvz`, `ba`, `core`, `core_ss` [32, 16], its Q8, `q`, `gate`, `idx_q`, `idx_qs`, `spec_gk`, `sel`, `ex_id`, `ex_w`, `sh_gate`, `sh_act` Q8, `act` Q8 [8, 16 blocks], `ple_k`, `ple_v`, `ple_gv`, `ple_gvn` |
+| window | `max_t` | `gdn_save` [30], `ba_save` [30], `idx_save` [10], `head_v`, `head_i` |
+| fixed | | `win_kv`, `win_ba` [2][30][8] |
+| query tile | 64 | `scores` [64, max_groups], `att_part` [64, 16, 16, 258] |
+
+`slot`, `sh_out`, `normed`, `pend_kv` and `pend_ba` are removed. A Q8 buffer is `FpQ8 { float d; int32_t sum; int8_t q[32]; }` per block of 32.
+
+**The per-kind contract.** `layer` is 0 to 39, or 40 for the output hyper-connection. Product kinds take `task = row_tile + n_row_tiles * seg`. With `W = 8` there is one segment of all T tokens. With `W = 16` a segment is `FP_SEG` tokens. `fp_grid` returns these counts.
+
+| Kind | `n_tasks` | `arg[]` |
+|---|---|---|
+| `EMBED` | 64 x segs | |
+| `HC_DOWN` | 17 x segs (16-row tiles of 260) | `[2]` half: 0 attention, 1 FFN, 2 output |
+| `HC_UP` | 64 x segs (32 columns of `mixed`, all four streams) | `[2]` half; `[3]` tap index or `0xFFFFFFFF` |
+| `HC_CVEC` | 4 x T | |
+| `PLE_KV` | 320 x segs (256 key tiles, 64 value tiles) | |
+| `PLE_GATE` | 4 x T | |
+| `PLE_CONV` | 32 (256 channels each, all tokens) | |
+| `GDN_IN` | 386 x segs | `[2]` 1: write `gdn_save` |
+| `GDN_CORE` | 512 (32 heads x 16 stripes of 8 rows, all tokens) | |
+| `QSA_IN` | 24 x segs + 1 (16 q heads, 2 k, 2 v, 4 indexer q; the last task builds group keys for all tokens) | |
+| `QSA_SCORE` | `occ_grid` key slices | `[0]` first query, `[1]` queries (up to 64) |
+| `QSA_PICK` | queries | `[0]`, `[1]` as above |
+| `QSA_ATT` | queries x 2 KV heads x 16 splits | `[0]`, `[1]` |
+| `QSA_MERGE` | queries x 16 heads | `[0]`, `[1]` |
+| `BLOCK_OUT` | 64 x segs | `[2]` 0 GDN, 1 QSA |
+| `MOE_GATE` | 32 x segs + ceil(T / 8) router tasks | `[2]` router tasks |
+| `MOE_GU` | by slot: T x 8 x 4. By expert: 256 x 4 | `[2]` 0 by slot (T x 8 <= 256), 1 by expert |
+| `MOE_OUT` | 64 x segs (32 output rows) | |
+| `HEAD` | 512 x ceil(rows / 16) | `[0]` first row, `[1]` rows, `[2]` 0 argmax, 1 logits |
+| `HEAD_MERGE` | rows | |
+
+- `MOE_GU` by slot: the task of flat slot `k` owns expert `ex_id[k]` when no earlier slot names it; it then serves every slot that does, with one decode. Others exit. By expert: task `e` scans `ex_id` and builds its token list in LDS. A task is a quarter of the 512 channels: gate and up rows together, SwiGLU, quantise. Both modes give the same bits.
+- `MOE_OUT`: per row tile, each distinct expert's down rows are decoded once and dotted with every token that routes to it; cells are then summed in slot order.
+- Tasks 64, 65 and 69 add their kinds' rows to this table, in `fp_types.hpp` and in `fp_grid`, as their first step.
+
+**Launcher and harness, as built:** `fp_run_standalone(const FpCtx& c, const FpStage* prog, int n, const FpCtx* d_c, const FpStage* d_prog, hipStream_t)` launches one kernel per stage, in order, grid `n_tasks`, block 256, `W = fp_width(c.step.T)`. `fp_head_mode(enable_sampling, needs_topk, trace)`. `FpCase`, `fp_relocate`, `FpOut`, `fp_max_ulp` in `fp_case.hpp`. `FpKindInfo { name; max_ulp; max_q; fill; out; macs; }` after 47a.
 
 ## Shared formats (additions)
 
-- **Trace:** every record gains `"path": "ref"` or `"fast"`. With `--trace-sel`, `verify`, `nospec` and `prefill` records gain `"sel": [10 x 512 ints]`, the first token's selected groups per QSA layer, -1 where the layer ran dense. Both paths write it. As built and kept: a tree-verify record has `idx_keys_rows` set to `skipped on tree verify`; a run that never writes its requested snapshot exits 1.
-- **Flags (AMD build):** `--amd-path ref|fast`; `--amd-follow <dir>` (a step's input ids come from that directory's `steps.jsonl`, not from the path's own argmax); `--amd-window <T>` (with `--amd-follow`: tokens run as verify windows of T, each followed by a commit of all T; one `tf` record per token with its top 64); `--amd-tree <spec>` (with `--amd-window`: the window uses that 8-node parent list); `--trace-sel`; `--amd-sel-from <dir>` (QSA selection is read from that trace's `sel`).
+- **Trace:** every record gains `"path": "ref"` or `"fast"`. With `--trace-sel`, each record of a sparse step gains `"sel_off"`, the offset of its `[T][10][512]` int32 block in `sel.bin` beside `steps.jsonl`. Both paths write it. With `--trace-draft`, a `draft` record gains `df_top16_i`, `df_top16_v` ([7][16]) and `tree` (8 parents). As built and kept: a tree-verify record has `idx_keys_rows` set to `skipped on tree verify`; a run that never writes its requested snapshot exits 1.
+- **Head under `--trace`:** both stages run. The argmax stages write `out_ids`; the logit stages write the top 64. The reference does the same.
+- **Flags (AMD build):** `--amd-path ref|fast`; `--amd-follow <dir>` (a step's input ids come from that directory's `steps.jsonl`); `--amd-window <T>` (with `--amd-follow`: tokens run as verify windows of T, each followed by a commit of all T; one `tf` record per token with its top 64); `--amd-tree <spec>` (with `--amd-window`: the window uses that 8-node parent list); `--trace-sel`; `--trace-draft`; `--amd-sel-from <dir>` (QSA selection is read from that trace's `sel.bin`; fast only).
 - **Fast-mode refusals:** `--trace-u`, `--trace-router`, `--trace-tree-experts`, `--dump-idx` and `--pf-elide-last` are argument errors with `--amd-path fast` until a Wave B task builds them.
-- **Engine line:** `[fast] vram_need_mib=<n> stages_per_step=<n> max_launch_ms=<x>` at load and at exit.
-- **`fpk` metrics:** per kind `max_ulp`, `invariant`, `max_launch_ms`, `tmac_s` for product kinds at 1, 8 and 16 columns per dense type (C33), `stage_us` (C1), `gdn_core_ms` at T = 8, 32, 64 (C14's time).
+- **Engine lines:** `[fast] vram_need_mib=<n> vram_budget_mib=<n> budget_src=dxgi|hip kv=<mode> kv_reason=<r>` before allocation; `[fast] vram_used_mib=<n> stages_per_step=<n>` after load; `[fast] max_launch_ms=<x>` at exit.
+- **`fpk` metrics:** per kind `max_ulp`, `q_flips`, `invariant`, `max_launch_ms`, `tmac_s` where the kind has a `macs` hook (C33), `stage_us` (C1), `gdn_core_ms` at T = 8, 32, 64 (C14's time).
 
 ---
 
@@ -176,60 +303,84 @@ template <int W> __global__ void k_amd_fp_<kind>(const FpCtx*, const FpStage*); 
 
 Every C++ task ends the same way; the checkboxes say what differs. "CI green" means `host-cpp`, `hip-selftest` (zero scratch, 0 errors), `hip-linux` and `python` on the task branch, and `python -m unittest tests.test_nvidia_isolation` OK locally.
 
-### Task 47: Types, kind table, standalone launcher, check `fpk` (CI)
+### Task 47: Types, kind table, standalone launcher, check `fpk` (CI). Built.
 
-**Files:** Create `csrc/amd/fast/fp_types.hpp`, `fp_stubs.hpp`, `fp_launch.hpp`, `csrc/amd/checks_fp.hpp`, `tests/amd/test_fp_types.cpp`. Modify `csrc/amd/selftest_amd.cpp` (rows `fpk` and `frames` in `CHECKS[]`; the stub line for `frames`), `tests/amd/test_selftest_cli.sh` (one line per name), `.github/workflows/amd.yml` (no new job; `-Icsrc` already covers the directory).
+On `amd/p2-t47`. It produced `fp_types.hpp`, `fp_stubs.hpp`, `fp_launch.hpp`, `fp_case.hpp`, `csrc/amd/checks_fp.hpp`, `tests/amd/test_fp_types.cpp`, the `fpk` and `frames` rows of `selftest_amd.cpp`, and the `k_amd_fp_` grep in `amd.yml`. Three interfaces differ from revision 1 and are kept: `fp_<kind>_wg` is `template <int W>`; `fp_run_standalone` takes the device copies; `FpKindInfo::fill(FpCase&, seed)` returns the `FpStage`. The scratch buffer `hyper` is `hyp` (a Windows macro). `task-47-report.md` is the reference.
 
-**Interfaces:** Produces everything in "Shared interfaces". `fp_stubs.hpp` has one line per kind, `FP_STUB(<kind>)`, which defines `fp_ref_`, `fp_<kind>_wg` and the wrapper as bodies that set `io->abort`. A kernel task deletes its own line. `checks_fp.hpp` holds `static Res fpk(Ctx& x)` and a table `FpKindInfo { const char* name; uint32_t max_ulp; void (*fill)(FpCtx&, uint64_t seed); FpOut (*out)(const FpCtx&); }`, one line per kind, null `fill` for a stub.
+### Task 47a (fix): types for revision 2 (CI)
 
-`fpk`, for each built kind and each T in {1, 2, 4, 8, 16, 64} the kind supports: fill a one-layer synthetic model and inputs from the seed; run the stage on the card through its wrapper; run `fp_ref_<kind>` on the host; compare. Then place token 0 in every slot of every T and compare its output with the T=1 output bit for bit.
+Task 47 is built. This is a fix on that code, on a branch cut from `amd/p2-t48`. It runs first, beside 48a.
 
-- [ ] **Step 1: Write the failing tests** in `test_fp_types.cpp`
+**Files:** Modify `csrc/amd/fast/fp_types.hpp`, `fp_stubs.hpp`, `fp_launch.hpp` (the kind list only), `fp_case.hpp`, `csrc/amd/checks_fp.hpp`, `tests/amd/test_fp_types.cpp`.
 
-```cpp
-void test_scratch_offsets_are_64bit_and_disjoint();     // every FpScratch buffer at FP_MAX_T; no overlap; offsets are size_t
-void test_kind_table_has_every_kind_once();             // KIND_COUNT rows, names unique
-void test_stub_sets_abort();                            // fp_ref_ of a stubbed kind sets io->abort and writes nothing
-void test_standalone_order_is_program_order();          // a host double of the launcher sees stages 0..n-1 in order
-void test_width_choice();                               // T = 1..8 -> 8; T = 16, 64, 128 -> 16
-```
+**Interfaces:** Everything in "Shared interfaces" that Task 47 did not build:
 
-- [ ] **Step 2: Push; CI `host-cpp` fails** (headers missing).
-- [ ] **Step 3: Implement.** `fpk` prints one JSON line per kind in the built check format; a stubbed kind prints `"built": false` and does not fail the check.
-- [ ] **Step 4: CI green.** `selftest_amd --list` ends with `fpk frames`.
-- [ ] **Step 5: Commit** `git commit -m "Add fast-path types, standalone launcher and the fpk check"`.
-
-### Task 48: Integer decode per type (CI)
-
-**Files:** Create `csrc/amd/fast/fp_dec.hpp`, `tests/amd/test_fp_dec.cpp`.
-
-**Interfaces:** Consumes `iq3_unpack`, `iq3_presigned` (built, `arith_host.hpp`). Produces `struct FpSub { int8_t q[32]; float dw, mw; uint8_t n, q_unsigned; }` and `Q4AMD_FN int fp_dec_sub(uint32_t type, const uint8_t* row, int sub, FpSub* out)` (returns 0, or -1 for an unknown type), `Q4AMD_FN bool fp_type_known(uint32_t type)`, `Q4AMD_FN bool fp_type_float(uint32_t type)`, `Q4AMD_FN int fp_sub_len(uint32_t type)`. Integer types: Q8_0, Q6_K (sub-blocks of 16), Q5_K, Q4_K (unsigned, with `mw`), IQ4_XS, IQ4_NL, Q4_0, IQ3_XXS. Float types: F32 and BF16, known but not decoded here (Task 49 gives them a plain FP32 chain). `dw` and `mw` are the type's own scale products, computed in FP32 in GGML's order. The test oracle is `gguf_trunk::dequant_block` (built) and, for IQ3_XXS, `iq3_dot_f64`.
+- The 37 kinds, their names, one `FP_STUB` line and one `FP_KIND_INFO` row each.
+- `FpStage` with `dep[4]` and `FP_NO_DEP = 0xFFFF`; still 32 bytes.
+- `FpStep` with `chain`, `pend_buf`, `pend_path[8]`, `depth[]`; `void fp_step_fill(FpStep&)` computes `depth` from `parent` and fails on `parent[i] >= i`; `fp_anc`.
+- `FpDims`; `fp_buf_bytes(b, dims)`, `fp_buf_off(b, dims)`, `fp_scratch_bytes(dims)`, `fp_scratch_bind(s, base, dims)`. The X-list gains a class column and the buffers of the table above. `FP_SCRATCH_BYTES` goes.
+- `fp_grid`, per the contract table; an unknown kind returns 0.
+- `FpKindInfo` gains `uint32_t max_q` and `uint64_t (*macs)(const FpCase&)`. Every `max_ulp` and `max_q` is 0. `fpk` compares `FP_I8` outputs within `max_q` and reports `q_flips`; its T list gains 130 (three segments) for kinds whose `fill` supports a chain, with slots 0, 63, 64 and 129 in the invariance pass.
 
 - [ ] **Step 1: Write the failing tests**
 
 ```cpp
-void test_each_type_matches_dequant_block();  // per type, 4,096 random blocks: q*dw - mw against gguf_trunk::dequant_block per weight, relative error <= 1e-5
-void test_iq3_codes_equal_iq3_unpack();       // q[] and dw equal iq3_unpack's m[] and d*(2s+1)/4, bit for bit
-void test_integer_ranges();                   // |q| <= 127; IQ3_XXS |q| <= 62; Q4_K, Q5_K q >= 0 and q_unsigned set
-void test_unknown_type_is_refused();          // IQ2_XS, IQ3_S, IQ1_M -> -1 and fp_type_known false; F32, BF16 -> -1, known and float
+void test_scratch_scales_with_dims();          // {128, 2048}, {64, 512}, {8, 0}: every buffer disjoint, size_t offsets, per-row buffers hold max(max_t, pf_chunk)
+void test_no_slot_buffer();                    // the names slot, sh_out, normed, pend_kv are gone
+void test_stage_is_32_bytes_with_four_deps();
+void test_step_fill_depth_and_anc();           // a chain, a comb, a 3-leaf tree; parent[i] >= i is refused
+void test_chain_step_ignores_parents();        // chain = 1, T = 2048: fp_anc(i, d) == d
+void test_grid_matches_contract();             // every row of the contract table at T = 1, 8, 16, 130, 2048
+void test_kind_table_has_every_kind_once();    // 37 rows
+void test_q_bound_is_separate();               // an I8 output off by 1 fails at max_q 0, passes at 1, and counts q_flips
 ```
 
-- [ ] **Step 2: Push; `host-cpp` fails.**
-- [ ] **Step 3: Implement.** GGML block layouts are in `csrc/ggml_iq_common.cuh:30-130`; read them, do not include that file (it is device-only).
-- [ ] **Step 4: CI green.**
-- [ ] **Step 5: Commit** `git commit -m "Add fast-path integer decode per GGML type"`.
+- [ ] **Step 2: Commit and push** `git commit -m "Add failing type tests for revision 2"`. Verify (CI): `host-cpp` red.
+- [ ] **Step 3: Implement.** Built tests that name a removed buffer or the old `dep` are updated, not deleted.
+- [ ] **Step 4: Commit and push** `git commit -m "Size scratch at load, split the kinds and widen stage deps"`. Verify (CI): all jobs green; the spill report lists 74 `k_amd_fp_*` kernels with zero scratch.
 
-### Task 49: Quantise, norm and the two product bodies (CI)
+### Task 48: Integer decode per type (CI). Built.
 
-**Files:** Create `csrc/amd/fast/fp_q8.hpp`, `fp_prod.hpp`, `tests/amd/test_fp_prod.cpp`.
+On `amd/p2-t48`. It produced `fp_dec.hpp` and `tests/amd/test_fp_dec.cpp`: `FpSub`, `fp_dec_sub`, `fp_dec_blk(type, blk, j, out)`, `fp_blk_bytes`, `fp_blk_subs`, `fp_sub_len`, `fp_type_known`, `fp_type_float`, for Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS, IQ4_NL, Q4_0 and IQ3_XXS. A weight is `q[i] * dw - mw`; `mw` is positive. Q8_0 decodes over [-128, 127]. `fp_dec_blk` is forced inline on the device. `task-48-report.md` is the reference.
 
-**Interfaces:** Consumes Task 48. Produces:
+### Task 48a (fix): the table clash, the layout and IQ3_S (CI)
 
-- `Q4AMD_FN float fp_tree_sum(const float* v, int n)` (decision 4); `Q4AMD_FN void fp_q8_quant(const float* x, int n, int8_t* q, float* scale, int* xsum)` (blocks of 32, the reference's scale rule from `k_hc_mix_finalize_q8`); `Q4AMD_FN void fp_rmsnorm_2048(const uint16_t* x_bf16, const float* w, uint16_t* y_bf16)`.
-- `Q4AMD_FN float fp_row_chain(uint32_t type, const uint8_t* row, int k, const int8_t* xq, const float* xs, const int* xsum)`: the host form of decision 3 for one token and one row. `Q4AMD_FN float fp_row_float(uint32_t type, const uint8_t* row, int k, const uint16_t* x_bf16)`: F32 and BF16 tensors (the router), one `fmaf` per column in ascending order; the same body at every T.
-- `template <int C> __device__ void fp_rows_c8(const FpW&, int row0, int rows, const int8_t* xq, const float* xs, const int* xsum, float* y, uint32_t* lds)`: C in 1..8, `y` is [rows][C].
-- `__device__ void fp_rows_w16(const FpW&, int row0, int rows, const int* tok, int n_tok, const int8_t* xq, const float* xs, const int* xsum, float* y, uint32_t* lds)`: tiles of 16 tokens from the list, K-slices of 256 columns in LDS.
-- Host models of both, `fp_model_c8` and `fp_model_w16`, which follow the device tiling with `dp4a_ss` and the built WMMA emulation.
+Task 48 is built. This is a fix on that code, on a branch cut from `amd/p2-t48`. It runs first, beside 47a. Task 49 starts from both.
+
+**Files:** Modify `csrc/amd/arith_host.hpp`, `csrc/amd/fast/fp_dec.hpp`, `tests/amd/test_fp_dec.cpp`. Create `tests/amd/test_fp_tables_tu.cpp`.
+
+**Interfaces:**
+
+- **The `NGRID_IQ1S` clash.** `arith_host.hpp` defines the global `constexpr int NGRID_IQ1S` under `Q4AMD_WITH_IQ3_TABLES`, and `csrc/ggml_iq_tables.cuh:10` defines the same name. Fix: `arith_host.hpp` wraps its line in `#ifndef Q4AMD_HAVE_NGRID_IQ1S`. A translation unit that already has the engine's tables defines that macro before any fast header; Task 62 does so in `engine_iq.cu`, inside `#ifdef Q4_AMD_HIP`. `ggml_iq_tables.cuh` is not edited.
+- **The layout (decision 9).** `Q4AMD_FN const uint8_t* fp_blk_at(const FpW&, uint32_t row, uint32_t b)`, `Q4AMD_FN size_t fp_w_bytes(uint32_t type, uint32_t n, uint32_t k)`, and host-only `void fp_repack(uint32_t type, uint32_t n, uint32_t k, const uint8_t* src_rows, uint8_t* dst)`.
+- **IQ3_S** joins the integer types: block of 110 B, sub-blocks of 32, `dw = d * (float)(1 + 2 * s)`, codes from `q4iq::h_iq3s_grid` with their sign bits.
+
+- [ ] **Step 1: Write the failing tests**
+
+```cpp
+// test_fp_tables_tu.cpp: defines NGRID_IQ1S and Q4AMD_HAVE_NGRID_IQ1S as the engine will, then includes fp_dec.hpp; it must compile and link
+void test_layout_round_trips();          // every type, n in {16, 64, 260, 2048}: fp_dec_blk at fp_blk_at(row, b) on the repacked tensor equals fp_dec_sub on the raw row
+void test_layout_adds_no_bytes();        // fp_w_bytes == n * raw row bytes, n = 260 included
+void test_tile_blocks_are_contiguous();  // the 16 blocks of one tile and one block column are one byte range
+void test_iq3s_matches_dequant_block();  // 4,096 random blocks, bit for bit; |q| <= 15
+```
+
+- [ ] **Step 2: Commit and push** `git commit -m "Add failing layout, IQ3_S and table-clash tests"`. Verify (CI): `host-cpp` red.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Commit and push** `git commit -m "Define the tile-major layout, add IQ3_S and guard NGRID_IQ1S"`. Verify (CI): all jobs green.
+
+### Task 49: Bit-exact maths, quantise, norm and the two product bodies (CI)
+
+**Files:** Create `csrc/amd/fast/fp_math.hpp`, `fp_q8.hpp`, `fp_prod.hpp`, `tests/amd/test_fp_prod.cpp`.
+
+**Interfaces:** Consumes Tasks 47a and 48a. Produces:
+
+- `fp_math.hpp`: `Q4AMD_FN float fp_exp_neg(float)`, `fp_sigmoid`, `fp_silu`, `Q4AMD_FN void fp_sincos(double ang, float* sn, float* cs)`, `fp_rint`, `fp_inv_sqrt(float)` (`1.0f / sqrtf`), BF16 and FP16 conversions as bit operations.
+- `fp_q8.hpp`: `Q4AMD_FN float fp_tree_sum(const float* v, int n)` and `fp_tree_finish(const float* partials, int n_partials)` (decision 4: finishing the per-tile partials equals the whole tree); `Q4AMD_FN void fp_q8_quant(const float* x32, FpQ8* out)` (the reference's scale rule from `k_hc_mix_finalize_q8`).
+- `fp_prod.hpp`: `Q4AMD_FN float fp_row_chain(const FpW&, uint32_t row, const FpQ8* x)`, the host form of decision 3. `Q4AMD_FN float fp_row_float(const FpW&, uint32_t row, const uint16_t* x_bf16)` for F32 and BF16 tensors (the router): one `fmaf` per column in ascending order, the same body at every T.
+- `template <int C> __device__ void fp_rows_c8(const FpW&, int row0, int rows, const FpQ8* x, int x_stride, float* y, uint32_t* lds)`: C in {1, 2, 4, 8}; `y` is [rows][C].
+- `__device__ void fp_rows_w16(const FpW&, int row0, int rows, const int* tok, int n_tok, const FpQ8* x, int x_stride, float* y, uint32_t* lds)`: tiles of 16 tokens from the list, K-slices of 256 columns in LDS.
+- Host models `fp_model_c8` and `fp_model_w16`, which follow the device tiling with `dp4a_ss` and the built WMMA emulation.
 
 Start from built, zero-scratch code: `k_amd_fc_sudot4` (`checks_dot2.hpp`) for `c8`; `k_amd_cgemm_i8` and `cgemm_decode.hpp` for `w16`.
 
@@ -237,83 +388,88 @@ Start from built, zero-scratch code: `k_amd_fc_sudot4` (`checks_dot2.hpp`) for `
 
 ```cpp
 void test_chain_equals_iq3_row_int8();        // IQ3_XXS rows: fp_row_chain == iq3_row_int8, bit for bit
-void test_c8_equals_chain_every_slot();       // C = 1..8, every slot, every type: bits equal fp_row_chain
-void test_w16_equals_chain();                 // T = 16, 17, 64, 128, shuffled token lists: bits equal fp_row_chain
+void test_c8_equals_chain_every_slot();       // C = 1, 2, 4, 8; T = 1..8; every slot; every type: bits equal fp_row_chain
+void test_w16_equals_chain();                 // T = 9, 15, 16, 17, 64, 128, shuffled token lists: bits equal fp_row_chain
 void test_c8_and_w16_agree();                 // the same token through both bodies: equal bits (rule K9)
-void test_partial_tile_does_not_leak();       // T = 17: tokens 17..31 of the last tile never reach y
-void test_tree_sum_is_fixed();                // n = 256, 2048, 8192: equals the written-out tree; differs from a left fold on a chosen input
-void test_quant_matches_reference_rule();     // scale and int8 values for edge blocks: all zero, one huge value, NaN
-void test_float_row_is_one_ascending_chain();  // F32 and BF16 rows: equals the written-out loop; equal in every slot
+void test_partial_tile_does_not_leak();       // T = 9, 15, 17: tokens past T never reach y
+void test_q8_minus_128_weights();             // Q8_0 rows of 0x80: both bodies equal the chain
+void test_tree_sum_is_fixed();                // n = 128, 256, 2048, 8192 and n = 100 (padded): the written-out tree; differs from a left fold on a chosen input
+void test_tree_finish_equals_whole();         // 64 partials of 32 values finish to fp_tree_sum of the 2,048
+void test_quant_matches_reference_rule();     // edge blocks: all zero, one huge value, NaN
+void test_float_row_is_one_ascending_chain(); // F32 and BF16 rows, equal in every slot
+void test_exp_and_sincos_are_close_and_fixed(); // within 2 ulp of libm over a sweep; pinned bit patterns for 32 inputs, positions to 1,048,575
 ```
 
 - [ ] **Step 2: Push; `host-cpp` fails.**
 - [ ] **Step 3: Implement.** `fmaf` is written out; nothing relies on contraction.
-- [ ] **Step 4: CI green**, zero scratch for the instantiations `fpk` uses.
-- [ ] **Step 5: Commit** `git commit -m "Add fast-path quantise, norm and product bodies"`.
+- [ ] **Step 4: CI green.** A probe kernel per body with the runtime type switch is in the spill report with zero scratch; its VGPR count goes in the task report. If scratch shows, or the count passes 96: the wrapper takes the type as a third template argument for the types `check-model` lists. Report that before coding it.
+- [ ] **Step 5: Commit** `git commit -m "Add fast-path maths, quantise, norm and product bodies"`.
 
-### Task 50: Load-time repack and the type check (CI)
+### Task 50: Load plan, type check and the VRAM need (CI)
 
 **Files:** Create `csrc/amd/fast/fp_pack.hpp`, `tests/amd/test_fp_pack.cpp`.
 
-**Interfaces:** Consumes Task 48 and `gguf_trunk.hpp`. Produces `struct FpPlan { std::vector<FpTensorPlan> t; uint64_t weight_bytes, scratch_bytes; }`, `bool fp_plan(const gguf_trunk::TrunkReader&, int max_seq, int kv_mode, FpPlan&, std::string& err)` and `void fp_repack_row(uint32_t type, const uint8_t* src, uint8_t* dst)`. Rule K3: operand order, zero extra bytes. `fp_plan` runs before any allocation.
+**Interfaces:** Consumes Tasks 47a, 48a and `gguf_trunk.hpp`. Produces `struct FpPlan { std::vector<FpTensorPlan> t; FpDims dims; uint64_t weight_bytes, kv_bytes, state_bytes, scratch_bytes, io_bytes, need_bytes; std::vector<std::string> unknown; }` and `bool fp_plan(const gguf_trunk::TrunkReader&, int max_seq, int kv_mode, FpDims, bool has_dflash, bool sampling, FpPlan&, std::string& err)`. It runs before any allocation. `kv_bytes` and `state_bytes` mirror the engine's own allocations (`allocate_states_and_scratch` and the KV loop) for the sections of `AMD_SECS`. `need_bytes` adds `FP_RUNTIME_MIB`. On an unknown type it fills `unknown` with every `<tensor>: <type>` and fails.
 
 - [ ] **Step 1: Write the failing tests**
 
 ```cpp
-void test_repack_round_trips();               // per type: fp_dec_sub on the repacked row equals GGML order through the plan's permutation
-void test_repack_adds_no_bytes();             // dst size == src size for every type
-void test_unknown_type_names_the_tensor();    // a trunk with one IQ2_XS dense tensor: false, err has the tensor name and "IQ2_XS"; F32 and BF16 tensors are planned
+void test_unknown_types_are_all_named();      // a trunk with IQ2_XS and IQ1_M tensors: false; err names both tensors and both types; F32, BF16 and IQ3_S are planned
 void test_missing_tensor_is_named();
-void test_need_counts_slots_and_pending();    // scratch_bytes includes slot [128, 8, 2048] FP32, pending rows, and no BLAS scratch
+void test_kv_bytes_per_mode();                // 524,288 INT8: 10,880 B per token + 330; 1,048,576 INT4: 5,760 + 330
+void test_need_counts_every_part();           // need == the sum of the parts + runtime; scratch follows FpDims; no BLAS scratch
+void test_need_grows_with_pf_chunk();         // 2,048 against 8,192
 void test_mtp_layer_is_tolerated();           // a trunk with blk.40: planned as skipped, not an error
+void test_plan_bytes_equal_repacked_bytes();  // weight_bytes == the sum of fp_w_bytes
 ```
 
 - [ ] **Step 2: Push; `host-cpp` fails.**
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: CI green.**
-- [ ] **Step 5: Commit** `git commit -m "Add fast-path load plan and repack"`.
+- [ ] **Step 5: Commit** `git commit -m "Add fast-path load plan and VRAM need"`.
 
 ### Tasks 51 to 57: decode stages (CI; parallel, one header each)
 
-Each task creates its header and `tests/amd/test_<header>.cpp`, deletes its lines in `fp_stubs.hpp`, and fills its `FpKindInfo` rows. Each consumes Tasks 47 and 49. Shared steps:
+Each task creates its header and `tests/amd/test_<header>.cpp`. It also modifies `fp_stubs.hpp`, `csrc/amd/checks_fp.hpp` and, if needed, its scratch group (see "File Structure"). Each consumes Tasks 47a and 49. Shared steps:
 
-- [ ] **Step 1: Write the failing tests** listed in the task's row, plus `test_ref_is_batch_invariant` (token 0 in every slot of T = 2, 4, 8, 16, 64 equals T=1, bit for bit) and `test_tree_node_equals_its_chain` where the row says "tree".
+- [ ] **Step 1: Write the failing tests** listed in the task's row, plus `test_ref_is_batch_invariant` (token 0 in every slot of T = 2, 4, 8, 9, 16, 64, and in slots 0, 63, 64 and 129 of a 130-token chain, equals T=1, bit for bit), `test_tree_node_equals_its_chain` where the row says "tree", and `test_grid_is_fp_grid` (the header decodes `task` as the contract says).
 - [ ] **Step 2: Push; `host-cpp` fails.**
-- [ ] **Step 3: Implement** `fp_ref_<kind>`, `fp_<kind>_wg` and the wrappers, mirroring the named reference kernels (decision 2).
-- [ ] **Step 4: CI green**, zero scratch for every new wrapper; the spill report's VGPR count for the `_c8` wrappers goes in the task report.
+- [ ] **Step 3: Implement** `fp_ref_<kind>`, `fp_<kind>_wg`, `fp_fill_<kind>`, `fp_out_<kind>` and the wrappers, mirroring the named reference kernels (decision 2).
+- [ ] **Step 4: CI green**, zero scratch for every new wrapper; the VGPR count of the `W = 8` wrappers goes in the task report.
 - [ ] **Step 5: Commit** `git commit -m "Add fast-path <name> stages"`.
 
-| Task | Header | Kinds | `max_ulp` | Tests beyond the shared two |
-|---|---|---|---|---|
-| 51 | `fp_hc.hpp` | `EMBED`, `HC_DOWN`, `HC_UP`, `BLOCK_OUT` | 0, 4, 0, 0 | `test_embed_reads_staged_rows` (rows come from `io`, never from a device embedding table); `test_tap_layers` (taps written at layers 20, 24, 28, 32, 36 only); `test_combine_keeps_cvec_term` |
-| 52 | `fp_gdn.hpp` | `GDN_IN`, `GDN_CORE` | 4, 4 | tree; `test_pending_rows_equal_eager_commit` (n_pending 0..8 applied in the state stage gives the state an eager commit gives, bit for bit); `test_verify_does_not_write_state`; `test_writing_step_writes_each_row_once` |
-| 53 | `fp_qsa.hpp` | `QSA_IN`, `QSA_ATT` | 0, 4 | tree; `test_kv_rows_int8_and_int4_match_reference_layout` (512 and 256 B per token, 32 B of scales each); `test_offsets_at_position_1048575` (both modes, `size_t`); `test_dense_and_sparse_lists_agree_at_2051` (same items, same bits); `test_window_sees_earlier_window_rows` |
-| 54 | `fp_idx.hpp` | `QSA_SEL` | 0 | `test_selection_equals_topk512_exact` (65,536 and 131,072 groups, 8 queries); `test_ties_nan_and_zero_scores`; `test_fewer_than_512_groups_lists_all`; `test_window_crossing_2051` (tokens below run dense, tokens above select); `test_sel_from_overrides` |
-| 55 | `fp_moe.hpp` | `MOE_GATE`, `MOE_EXP`, `MOE_SUM` | 4, 4, 0 | `test_router_top8_ties_to_lower_id`; `test_slot_sum_order_is_fixed` (rule K10: a shuffled expert order gives equal bits); `test_expert_shared_by_tokens_decodes_once` (host model counts decodes); `test_mixed_expert_types` |
-| 56 | `fp_head.hpp` | `HEAD`, `HEAD_MERGE` | 0, 0 | `test_argmax_ties_to_lower_id`; `test_no_logit_row_on_argmax_mode` (rule K12); `test_top64_mode_fills_sample_logits_16_rows_at_a_time`; `test_head_mode` (sampling off, or on without top-k: argmax; top-k needed or trace: top 64) |
-| 57 | `fp_ple.hpp` | `PLE` | 4 | tree; `test_row_formats_iq4nl_q8_bf16`; `test_prev_commit_only_on_writing_step` |
+| Task | Header | Kinds | Tests beyond the shared ones |
+|---|---|---|---|
+| 51 | `fp_hc.hpp` | `EMBED`, `HC_DOWN`, `HC_UP`, `HC_CVEC`, `BLOCK_OUT` | `test_embed_reads_staged_rows`; `test_tap_layers` (taps at layers 20, 24, 28, 32, 36 only); `test_every_hyp_writer_writes_partials`; `test_down_finishes_norm_from_partials` (equals a whole-vector norm); `test_cvec_stage_equals_reference_projection`; `test_block_out_prologue_gdn_and_qsa` |
+| 52 | `fp_gdn.hpp` | `GDN_IN`, `GDN_CORE` | tree; `test_conv_in_prologue_equals_one_pass`; `test_pending_rows_equal_eager_commit` (n_pending 0 to 8: the state equals an eager commit's, bit for bit); `test_verify_writes_only_post_pending_rows`; `test_no_pending_no_write_on_verify`; `test_window_rows_go_to_the_other_buffer`; `test_writing_step_writes_each_row_once`; `test_save_rows_per_layer` |
+| 53 | `fp_qsa.hpp` | `QSA_IN`, `QSA_ATT`, `QSA_MERGE` | tree; `test_kv_rows_int8_and_int4_match_reference_layout` (512 and 256 B per token, 32 B of scales each); `test_offsets_at_position_1048575` (both modes, `size_t`); `test_siblings_use_their_own_slots`; `test_logical_position_drives_rope_and_mask`; `test_split_bounds_depend_on_n_items_only` (T = 1, 8, 128, dense and sparse); `test_dense_and_sparse_lists_agree_at_2051`; `test_spec_group_key_equals_committed_key`; `test_verify_never_writes_group_keys`; `test_window_sees_earlier_window_rows` |
+| 54 | `fp_idx.hpp` | `QSA_SCORE`, `QSA_PICK` | `test_selection_equals_topk512_exact` (65,536 and 131,072 groups, 8 queries); `test_ties_nan_and_zero_scores`; `test_fewer_than_512_groups_lists_all`; `test_window_crossing_2051` (per token); `test_in_window_group_competes` (a group ended at node 3 is a candidate for nodes 3 to 7 on its path, and for no sibling branch); `test_nospec_and_window_give_equal_sel`; `test_pick_lds_is_a_histogram` (LDS use at most 4 KiB); `test_two_query_tiles_equal_one`; `test_sel_from_overrides` |
+| 55 | `fp_moe.hpp` | `MOE_GATE`, `MOE_GU`, `MOE_OUT` | `test_router_top8_ties_to_lower_id`; `test_slot_sum_order_is_fixed` (rule K10: a shuffled expert order gives equal bits); `test_by_slot_equals_by_expert`; `test_expert_shared_by_tokens_decodes_once` (host model counts decodes, both stages); `test_mixed_expert_types`; `test_act_is_q8_and_lds_under_24_kib`; `test_out_writes_hyp_and_partials` |
+| 56 | `fp_head.hpp` | `HEAD`, `HEAD_MERGE` | `test_argmax_ties_to_lower_id`; `test_no_logit_row_on_argmax_mode` (rule K12); `test_logit_mode_16_rows_at_a_time` (T = 1, 16, 17, 64); `test_argmax_equals_argmax_of_logits` (the two modes agree, lower id on ties); `test_head_mode` |
+| 57 | `fp_ple.hpp` | `PLE_KV`, `PLE_GATE`, `PLE_CONV` | tree; `test_row_formats_iq4nl_q8_bf16_q4_0`; `test_gate_norms_finish_from_partials`; `test_prev_commit_only_on_writing_step` |
 
 Notes that decide something:
 
-- **52.** `GDN_CORE` keeps the recurrence grid (32 by 16 workgroups of 8 rows). Each workgroup reads its rows once, applies pending rows, runs the window, and on a writing step writes them once.
-- **54.** Scores for all T queries in one pass over the keys; selection while scoring is the builder's choice, the result is `topk512_exact`'s.
-- **56.** In top-64 mode the stage writes `d_sample_logits` and the engine then runs the engine's own `k_logits_topk64_stage1` and `stage2`, unchanged, so sampling and rejection sampling keep their exact code. This is the GEN_S fix: a temperature-0 `GEN_S` request no longer pays for logits and a top 64.
-- **57.** Q4_0 rows are Wave B (decision table, `check-model`).
+- **52.** `GDN_CORE` keeps the recurrence grid. Stripe 0 of each head writes that head's window rows. Decision 10 is its contract.
+- **54.** `QSA_SCORE` makes one pass over the committed keys for the tile's queries, then scores `spec_gk`. `QSA_PICK` is a radix select over the query's score row: histogram passes on the float bits, then one pass in index order.
+- **56.** In logit mode the stage writes `d_sample_logits` and the engine then runs its own `k_logits_topk64_stage1` and `stage2`, unchanged, so sampling and rejection sampling keep their exact code. This is the GEN_S fix: a temperature-0 `GEN_S` request no longer pays for logits and a top 64.
 
-### Task 58: Decode program builder (CI; parallel with 51 to 57)
+### Task 58: Decode program builder (CI; parallel, after 47a)
 
 **Files:** Create `csrc/amd/fast/fp_program.hpp`, `tests/amd/test_fp_program.cpp`.
 
-**Interfaces:** Produces `int fp_build_forward(const FpStep&, bool run_head, FpStage* out, int cap)` for nospec steps and verify windows. Each stage's `dep` is the last stage that writes what it reads; a stage that overwrites reused scratch depends on every stage still reading the old contents (the tape's rule, `tape.hpp`).
+**Interfaces:** Produces `int fp_build_forward(const FpStep&, const FpDims&, bool run_head, bool cvec, FpStage* out, int cap)` for nospec steps and verify windows. `n_tasks` comes from `fp_grid`. A stage's `dep[]` names the last writers of what it reads, and every stage still reading a buffer it overwrites; stages already ordered through another dep are left out. A stage that would need more than four fails the build.
 
 - [ ] **Step 1: Write the failing tests**
 
 ```cpp
-void test_layer_pattern();                    // QSA kinds where l % 4 == 3; PLE only at layer 1; taps flagged at 20..36
-void test_stage_counts();                     // dense step: 40 * 10 + 1 (PLE) + 1 (EMBED) + head stages; sparse adds 10 QSA_SEL
-void test_no_layer_stage_is_one_task_wide();  // every per-layer stage has n_tasks >= 16 at T = 1 (EMBED and HEAD_MERGE excepted)
-void test_deps_cover_scratch_reuse();         // replay the program on a model of scratch: no stage reads a buffer a later-ordered writer could have overwritten
-void test_dense_below_2052_sparse_above();    // step.sparse chosen per step as the engine chooses use_sparse
+void test_layer_pattern();                    // QSA kinds where l % 4 == 3; PLE at layer 1; taps at 20..36
+void test_stage_counts();                     // dense 418, sparse 438, T = 128: 438 and 478, cvec +40, no head -4
+void test_narrow_stages_are_the_listed_ones(); // at T = 1 only QSA_PICK, HEAD_MERGE, PLE_GATE have fewer than 16 tasks
+void test_deps_cover_scratch_reuse();         // replay the program on a model of scratch in any dep-respecting order: every read sees its writer
+void test_no_stage_needs_five_deps();
+void test_sparse_flag_is_any_token_past_2050(); // pos0 + max depth >= 2051, as the engine's cur_pos + T > 2051 for a chain
+void test_query_tiles();                      // T = 65: two tiles; T = 64: one
 ```
 
 - [ ] **Step 2: Push; `host-cpp` fails.**
@@ -321,11 +477,17 @@ void test_dense_below_2052_sparse_above();    // step.sparse chosen per step as 
 - [ ] **Step 4: CI green.**
 - [ ] **Step 5: Commit** `git commit -m "Add fast-path decode program builder"`.
 
-### Task 59: Snapshot gating function and AMD defaults (CI; parallel)
+### Task 59: Snapshot gating, the KV choice and the DXGI budget (CI; parallel)
 
-**Files:** Modify `csrc/amd/snap_trace.hpp`, `csrc/amd/defaults_amd.hpp`, `tests/amd/test_snap_trace.cpp`, `tests/amd/test_defaults_amd.cpp`.
+**Files:** Create `csrc/amd/dxgi_budget.hpp`. Modify `csrc/amd/checks_paging.hpp` (includes it; no behaviour change), `csrc/amd/snap_trace.hpp`, `csrc/amd/defaults_amd.hpp`, `tests/amd/test_snap_trace.cpp`, `tests/amd/test_defaults_amd.cpp`.
 
-**Interfaces:** Produces `inline bool snap_due(bool armed, bool done, int cur_pos, int snap_at, bool has_dflash, bool snap_df, bool df_window, int df_ctx_len)`, the expression of `amd_after_step` (`engine_iq.cu:934`) as a function, unchanged in meaning; `kv_mode_default(max_seq)` returning 1 up to 524,288 and 2 above; `constexpr int REF_BLAS_SCRATCH_MIB = 288`, added to each `BANDS` need for the reference. Task 62 makes the engine call `snap_due`.
+**Interfaces:**
+
+- `inline bool snap_due(bool armed, bool done, int cur_pos, int snap_at, bool has_dflash, bool snap_df, bool df_window, int df_ctx_len)`: the expression of `amd_after_step` as a function, unchanged in meaning. Task 62 makes the engine call it.
+- `struct KvPick { int mode; const char* reason; }` and `inline KvPick fp_kv_pick(int req_mode, int max_seq, uint64_t need_int8, uint64_t need_int4, uint64_t budget)`: decision 8. `mode` is 0 for a refusal.
+- `inline uint64_t fp_budget_bytes(uint64_t hip_free, bool has_dxgi, uint64_t dxgi_budget, uint64_t dxgi_usage)`: decision 8, less `VRAM_RESERVE_MIB`, never below 0.
+- `constexpr int REF_BLAS_SCRATCH_MIB = 288`, added to each `BANDS` need for the reference.
+- `kv_mode_default` is not changed.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -333,32 +495,45 @@ void test_dense_below_2052_sparse_above();    // step.sparse chosen per step as 
 void test_snap_due_waits_for_position();
 void test_snap_due_waits_for_complete_drafter_window();   // df_ctx_len != cur_pos -> false; nospec (snap_df false) -> true
 void test_snap_due_fires_once();
-void test_kv_default_512k_int8();                         // 65,536 -> 1; 524,288 -> 1; 524,289 -> 2; 1,048,576 -> 2
+void test_kv_pick_default_is_int8_to_512k();              // fits: {1, "default"} at 65,536 and 524,288; 524,289 -> {2, "default"}
+void test_kv_pick_falls_to_int4_when_int8_does_not_fit(); // {2, "fit"}
+void test_kv_pick_refuses_when_nothing_fits();            // mode 0
+void test_kv_pick_never_overrides_a_flag();               // --kv int8 that does not fit: mode 0, not INT4
+void test_budget_takes_the_smaller_and_the_reserve();     // DXGI under HIP free; DXGI absent; usage over budget -> 0
 void test_band_need_counts_blas_scratch();
 ```
 
 - [ ] **Step 2: Push; `host-cpp` fails.**
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: CI green.**
-- [ ] **Step 5: Commit** `git commit -m "Add snap_due and the owner's KV default"`.
+- [ ] **Step 4: CI green.** `paging` still lists and runs as before.
+- [ ] **Step 5: Commit** `git commit -m "Add snap_due, the KV choice and the DXGI budget helper"`.
 
 ### Task 60: Trace tools for the fast path (local; parallel)
 
 **Files:** Modify `tools/amd/trace.py`, `tests/test_amd_trace.py`.
 
-**Interfaces:** Produces `layers(ref_file, cand_file, B)` (per layer 0..40: `max_abs`, `rel_rms`, and `first_over`, the first layer whose `rel_rms` passes 1e-2), `snapdiff(a, b)` (per section: `max_rel`, `equal`), `invariance(dirs)` (per position, the `tf` rows of every directory must be equal as text), `sel_overlap(ref, cand)` (median and minimum overlap per QSA layer), and a `paths` check inside `compare` (`same_path` true fails a non-exact compare). CLI subcommands of the same names. The 1e-2 is a proposal, tightened after the first on-card run, as the parent does for its own bounds.
+**Interfaces:** CLI subcommands of the same names.
 
-- [ ] **Step 1: Write the failing tests** `test_layers_names_first_bad_layer`, `test_layers_rejects_size_mismatch`, `test_snapdiff_reports_each_section`, `test_invariance_names_position_and_window`, `test_invariance_needs_equal_positions`, `test_sel_overlap_ignores_dense_layers`, `test_compare_refuses_same_path`, `test_compare_accepts_old_trace_without_path_only_with_exact`.
+- `compare` gains a `paths` check: two traces with the same `path` fail a non-exact compare unless `--allow-same-path`.
+- `layers(ref_file, cand_file, B)`: per layer 0..40 `max_abs`, `rel_rms`, and `first_over`, the first layer whose `rel_rms` passes 1e-2.
+- `snapdiff(a, b, max_rel=None, max_q=None)`: per section `max_rel`, `max_q` (largest int8 or int4 code difference), `diff_share`, `equal`. With thresholds it fails on a float section over `max_rel` or an integer section over `max_q`, and names the section. Without, it only reports.
+- `invariance(dirs)`: per position, the `tf` rows of every directory must be equal as text.
+- `sel_overlap(ref, cand)`: median and minimum overlap per QSA layer, from `sel.bin`.
+- `argmax(dir)`: in every record the output id is the id of the largest top-64 logit, the lower id on ties.
+- `draft(ref, cand)`: per drafted position, the top id is equal where the reference's margin is over 0.1; worst value difference over shared ids; share of equal `tree` lists.
+- The bounds 1e-2 (`layers`) and the `snapdiff` and `draft` thresholds the runs pass are proposals, tightened after the first on-card run, as the parent does for its own.
+
+- [ ] **Step 1: Write the failing tests** `test_layers_names_first_bad_layer`, `test_layers_rejects_size_mismatch`, `test_snapdiff_reports_each_section`, `test_snapdiff_threshold_names_the_section`, `test_snapdiff_int_sections_use_max_q`, `test_invariance_names_position_and_window`, `test_invariance_needs_equal_positions`, `test_sel_overlap_reads_sel_bin_and_ignores_dense`, `test_compare_refuses_same_path`, `test_compare_allow_same_path`, `test_compare_accepts_old_trace_without_path_only_with_exact`, `test_argmax_catches_a_wrong_id_and_a_tie`, `test_draft_margin_rule`.
 - [ ] **Step 2: Run** `python -m unittest tests.test_amd_trace -v`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** the same. Expected: OK.
-- [ ] **Step 5: Commit** `git commit -m "Add layer, snapshot, invariance and selection compares"`.
+- [ ] **Step 5: Commit** `git commit -m "Add layer, snapshot, invariance, selection, argmax and draft compares"`.
 
-### Task 61: Check `frames`, frame pacing against kernel length (CI, then home; parallel)
+### Task 61: Check `frames`, frame pacing against kernel length (CI, then home; after 47a)
 
-**Files:** Create `csrc/amd/checks_frames.hpp`; delete the `frames` stub line in `selftest_amd.cpp`.
+**Files:** Create `csrc/amd/checks_frames.hpp`; replace the `frames` stub line in `selftest_amd.cpp` with its include.
 
-**Interfaces:** `static Res frames(Ctx& x)`. Collector C4. Kernels of 8, 16, 33, 50, 100 and 150 ms, back to back for 60 s each (10 s with `--quick`), the queue flushed between launches. Dropped and late frames come from `DwmGetCompositionTimingInfo` before and after each length. Metrics: `dropped[6]`, `late[6]`, `safe_ms` (the longest length with zero added dropped frames), `max_launch_ms`. Off Windows the frame fields are null. Run with a video playing; on a static desktop it passes by itself.
+**Interfaces:** `static Res frames(Ctx& x)`. Collector C4. Kernels of 8, 16, 33, 50, 100 and 150 ms, back to back for 60 s each (10 s with `--quick`), with `hipStreamSynchronize` between launches. Dropped and late frames come from `DwmGetCompositionTimingInfo` before and after each length. Metrics: `dropped[6]`, `late[6]`, `safe_ms` (the longest length with zero added dropped frames), `max_launch_ms`. A second pass repeats the 16 ms length with the event flush of decision 11 in place of the sync and reports `event_flush_ms`, the host time of 100 launches; it does not affect `pass`. Off Windows the frame fields are null. Run with a video playing; on a static desktop it passes by itself.
 
 - [ ] **Step 1: Add** `frames` to the CLI test: listed, prints one JSON line, refuses without a device.
 - [ ] **Step 2: Push; `hip-selftest` fails** (stub).
@@ -368,62 +543,70 @@ void test_band_need_counts_blas_scratch();
 
 ### Task 62: Seam, part 1: load, forward, head (CI)
 
-**Files:** Create `csrc/amd/fast/fast_path.hpp`. Modify `csrc/engine_iq.cu` (inside `#ifdef Q4_AMD_HIP`), `tests/amd/test_engine_flags.sh`.
+**Files:** Create `csrc/amd/fast/fast_path.hpp`. Modify `csrc/engine_iq.cu` (inside `#ifdef Q4_AMD_HIP`), `tests/amd/test_engine_flags.sh`, `.github/workflows/amd.yml` (one line: `grep -F k_amd_fp_ spills.md`).
 
-**Interfaces:** Consumes Tasks 47 to 59. Produces:
+**Interfaces:** Consumes Tasks 47a to 59. Produces:
 
 ```cpp
 struct FastPath {
-  bool load(const gguf_trunk::TrunkReader&, const FpState&, const FpIo&, int max_seq, int kv_mode, size_t free_bytes, std::string& err);
-  void forward(const FpStep&, bool run_head, hipStream_t);    // builds the program, runs it standalone
-  void head(int rows, int head_mode, hipStream_t);
+  bool load(const gguf_trunk::TrunkReader&, const FpPlan&, const FpState&, const FpIo&, std::string& err);
+  void forward(FpStep, bool run_head, hipStream_t);           // fills depth, builds or reuses the program, uploads the step, runs it
+  void head(int rows, int head_mode, hipStream_t);            // logit mode: 16 rows per launch, then the engine's top-64 stages
   void flush(hipStream_t);                                    // no pending rows yet: a no-op until Task 65
-  double max_launch_ms() const;
+  double max_launch_ms() const;                               // decision 11
 };
 ```
 
 Engine edits, all guarded:
 
+- `#define Q4AMD_HAVE_NGRID_IQ1S` before the fast includes (Task 48a).
 - `--amd-path`, `--amd-follow`, `--amd-window`, `--amd-tree`, `--trace-sel`, `--amd-sel-from`; `--caps` adds `fast`; the fast-mode refusals of "Shared formats".
-- `init`: with `fast`, call `fp_plan` first; refuse when `weight_bytes + scratch_bytes` passes free VRAM less `VRAM_RESERVE_MIB`; skip the reference repack and scratch; call `load`.
-- `forward_target_body` and `launch_output_hc_and_lmhead`: dispatch to `forward` and `head`. `matmul_iq`: with `fast`, `die("reference kernel on the fast path: " + W.name)`.
-- `amd_after_step` calls `snap_due`. `amd_record` writes `path`, and `sel` under `--trace-sel`. `amd_hyper_copy` reads the fast `hyper` in fast mode, so `--trace-layers-step` works on both paths.
+- `init`, with `fast`: `fp_plan` for INT8 and for INT4; `fp_budget_bytes` from `hipMemGetInfo` and `PagingDxgi`; `fp_kv_pick`; print the `[fast]` plan line; refuse with both needs printed when the pick is 0. Then skip the reference repack and scratch, allocate, `load`, and print `vram_used_mib`.
+- `forward_target_body` and `launch_output_hc_and_lmhead`: dispatch to `forward` and `head`. `matmul_iq`: with `fast`, `die("reference kernel on the fast path: " + W.name)`. A step with `pos0 + T > max_seq` dies with both numbers.
+- `amd_after_step` calls `snap_due`. `amd_record` writes `path`, and `sel_off` under `--trace-sel` (both paths). `amd_hyper_copy` reads the fast `hyp` in fast mode, so `--trace-layers-step` works on both paths. Under `--trace` the head runs argmax, then logits.
 - Seam sites not built yet (`dflash2_draft_body`, `dflash2_commit_ctx`, `commit_verify_state_body`, `dump_logits`, `profile_step_latency`, prefill above 8 tokens) stop with `not built on the fast path: <site>`. Prefill in fast mode runs as nospec steps until Task 71.
 
-- [ ] **Step 1: Write the failing cases** in `test_engine_flags.sh`: `--caps` has `fast`; `--amd-path bogus` exits 2; `--amd-path fast --kv bf16` exits 2; each refused flag with `fast` exits 2 and names itself; `--amd-window` without `--amd-follow` exits 2.
+- [ ] **Step 0: List the launch sites.** Every `<<<` and `matmul_iq` reachable from the forward, head, draft, commit and prefill bodies goes in the task report with the kind that replaces it, or the stop that guards it. A site with neither is a finding to report before coding.
+- [ ] **Step 1: Write the failing cases** in `test_engine_flags.sh`: `--caps` has `fast`; `--amd-path bogus` exits 2; `--amd-path fast --kv bf16` exits 2; each refused flag with `fast` exits 2 and names itself; `--amd-window` without `--amd-follow` exits 2; `--amd-sel-from` with `--amd-path ref` exits 2.
 - [ ] **Step 2: Push; `hip-linux` fails** on the new cases.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: CI green.** The engine's spill report lists the `k_amd_fp_*` wrappers with zero scratch.
 - [ ] **Step 5: Commit** `git commit -m "Add the fast-path seam for load, forward and head"`.
 
-### Task 63: Home runs for the fast path (local, then home; parallel with 62)
+### Task 63: Home runs for the fast path (local, then home; after 60)
 
 **Files:** Modify `tools/amd/run.py`, `docs/amd/HOME_RUNS.md`, `tests/test_amd_run_subcommands.py`.
 
-**Interfaces:** Consumes `_caps`, `_engine`, `_selftest`, `_checks`, `Run`, `trace` (Task 60). New subcommands in `SUBCOMMANDS`; each starts with `caps` and needs the token `fast`. `gate-a` and `gate-b` gain `--path fast`, which adds `--amd-path fast` and the same `caps` step.
+**Interfaces:** Consumes `_caps`, `_engine`, `_selftest`, `_checks`, `Run`, `trace` (Task 60). New subcommands in `SUBCOMMANDS`; each starts with `caps` and needs the token `fast`. Every one fails on `max_launch_ms` over 250 and runs `trace argmax` on every fast trace. `gate-a` and `gate-b` gain `--path fast`, which adds `--amd-path fast` and the same `caps` step.
 
 | Subcommand | Steps | Pass rule |
 |---|---|---|
-| `fast-kernels` | `selftest --check r0,fpk,frames` | every built kind: `max_ulp` within its bound, `invariant` true, `max_launch_ms` under 250. Reports `tmac_s`, `stage_us`, `gdn_core_ms`, `safe_ms` |
-| `fast-smoke` | reference: 3 prompts (short, 2K, 8K), `--mode nospec --max-new 4 --snap-save --trace --trace-layers-step 0`; fast: `--snap-load`, `--amd-follow <ref>`, same flags; `trace compare`, `trace layers` | `compare` passes; `first_over` is null on all 3; no launch over 250 ms. Reports ms per token against 5.62 |
-| `fast-invariance` | fast, from one snapshot, 64 tokens followed at `--amd-window` 1, 2, 4, 8, 16 and at 3 tree specs; `trace invariance` | every position equal across all runs; the two T=1 runs equal (determinism) |
-| `fast-replay` | reference traces and snapshots over the Gate A board and one snapshot each at 128K and 246K (`--quick`: 200 steps, no long snapshots); fast follows each; `compare`, `snapdiff`, `sel_overlap` | at least 2,000 steps; `compare` passes on each; overlap and state differences reported |
-| `fast-prefill` | fast: a 2K and a 20K prompt prefilled by chunks, and the same tokens followed at window 1; `compare` on the first generated token, `snapdiff` | `compare` passes. Reports tok/s against 12,069 and `nongemm_ms` per 2K chunk against 25.5 |
+| `fast-kernels` | `selftest --check r0,fpk,frames` | every built kind: `max_ulp` 0, `q_flips` 0, `invariant` true, `max_launch_ms` under 250. Reports `tmac_s`, `stage_us`, `gdn_core_ms`, `safe_ms` |
+| `fast-smoke` | reference, 3 prompts (short, 2K, 8K): `--mode nospec --max-new 4 --trace --trace-sel --trace-layers-step 0`, once with `--snap-save` at the prompt's end and once at 4 tokens later; fast: `--snap-load`, `--amd-follow <ref>`, `--amd-sel-from <ref>`, same flags, `--snap-save` after the 4 steps; `compare`, `layers`, `snapdiff` with thresholds on the later snapshots | `compare` passes on all 4 steps; `first_over` is null; `snapdiff` passes; `vram_used_mib` within 256 of the plan. Reports ms per token against 5.62 |
+| `fast-invariance` | fast, from one snapshot, 64 tokens followed at `--amd-window` 1, 2, 4, 8, 16 and at 3 tree specs, from a start below and a start across position 2,051; `invariance` | every position equal across all runs; the two T=1 runs equal (determinism) |
+| `fast-replay` | reference traces (`--trace-sel --trace-draft`) and snapshots over the Gate A board and one snapshot each at 128K and 246K (`--quick`: 200 steps, no long snapshots); fast follows each with `--amd-sel-from`; `compare`, `snapdiff`, `draft`. Then, from the long snapshots, fast again with its own selection; `sel_overlap` | at least 2,000 steps; `compare`, `snapdiff` and `draft` pass on each. `sel_overlap`, and `compare` on the own-selection run, are reported |
+| `fast-prefill` | fast: a 2K and a 20K prompt prefilled by chunks, and the same tokens followed at window 1 (`--quick`: 2K only; the 20K leg is about 20,000 single steps, a few minutes); `compare --allow-same-path` on the first generated token; `snapdiff` with thresholds. Then the reference's prefill of the 2K prompt; `snapdiff` and `compare` against it | the fast-against-fast `compare` and `snapdiff` pass. Reports tok/s against 12,069, `nongemm_ms` per 2K chunk against 25.5, and per section the drift against the reference |
 
 - [ ] **Step 1: Write the failing tests** (doubles as in the file)
 
 ```python
 class Fast(EngineBase):
     def test_fast_runs_fail_at_caps_on_old_engine(self):      # AMD_CAPS lacks "fast" -> failed_step "caps", no engine step
-    def test_fast_smoke_passes_follow_and_snapshot(self):     # argv has --amd-path fast, --amd-follow, --snap-load
-    def test_fast_smoke_fails_on_first_over(self):            # layers reports first_over 17 -> failed_step "layers", results name layer 17
+    def test_fast_smoke_passes_follow_snapshot_and_sel_from(self):
+    def test_fast_smoke_fails_on_first_over(self):            # first_over 17 -> failed_step "layers", results name layer 17
+    def test_fast_smoke_fails_on_snapdiff_section(self):      # gdn_state over the bound -> failed_step "snapdiff"
+    def test_fast_smoke_fails_on_vram_over_plan(self):
     def test_fast_smoke_fails_on_same_path(self):
-    def test_fast_invariance_runs_five_windows_and_trees(self):
+    def test_fast_runs_fail_on_argmax_mismatch(self):
+    def test_fast_invariance_runs_five_windows_trees_and_both_starts(self):
     def test_fast_replay_needs_2000_steps(self):              # 1,500 steps -> failed
     def test_fast_replay_quick_skips_long_snapshots(self):
+    def test_fast_replay_reports_overlap_without_judging_it(self):
+    def test_fast_replay_fails_on_draft(self):
     def test_fast_kernels_stub_kind_is_reported_not_failed(self):
     def test_fast_kernels_fails_over_250ms(self):
-    def test_fast_prefill_reports_nongemm_budget(self):       # nongemm_ms 30 -> status ok, meets_25p5 false
+    def test_fast_prefill_allows_same_path(self):
+    def test_fast_prefill_reports_nongemm_budget_and_ref_drift(self):   # nongemm_ms 30 -> status ok, meets_25p5 false
     def test_gate_a_path_fast_adds_flag_and_caps(self):
     def test_gate_b_path_fast_adds_flag_and_caps(self):
 ```
@@ -432,38 +615,42 @@ class Fast(EngineBase):
 - [ ] **Step 3: Implement**, and add `HOME_RUNS.md` steps 12 to 16 (one line each, in the order of the table, then `gate-a --path fast`).
 - [ ] **Step 4: Run** `python -m unittest discover -s tests -v`. Expected: OK but the 19 known errors.
 - [ ] **Step 5: Commit** `git commit -m "Add fast-path home runs"`.
-- [ ] **Step 6 (home, M1):** `fast-kernels`, then `fast-smoke`.
+- [ ] **Step 6 (home, M1):** read `check-model` for both files (decision 12); then `fast-kernels`, then `fast-smoke`.
 
 ### Task 64: Drafter and selectors (CI; parallel with 65)
 
-**Files:** Create `csrc/amd/fast/fp_draft.hpp`, `tests/amd/test_fp_draft.cpp`; delete the `DF_*` stub lines.
+**Files:** Create `csrc/amd/fast/fp_draft.hpp`, `tests/amd/test_fp_draft.cpp`. Modifies the three shared files.
 
-**Interfaces:** Kinds `DF_BODY` (5 Q4_0 layers, block of 8), `DF_HEAD` (98,304 ids, top 16 per position into `d_df_top16_i`, `d_df_top16_v`), `DF_SELECT` (mirrors `k_df_selector_greedy_iq` and `k_df_selector_tree_iq`, including the pair term), `DF_CTX` (mirrors `dflash2_commit_ctx`). Mirrors `dflash2_draft_body` (`engine_iq.cu:3521`). The drafter's products use `fp_rows_c8<8>`.
+**Interfaces:** Mirrors `dflash2_draft_body` and `dflash2_commit_ctx`. Kinds, one stage each per drafter layer unless said: `DF_EMBED` (once), `DF_COEF` (the conv coefficient product; twice per layer, `arg[2]` says which), `DF_QKV` (conv and quantise in its prologue, the product, per-head norm and RoPE), `DF_ATT`, `DF_MERGE`, `DF_O` (product, conv, add, norm partials), `DF_GU` (product and SwiGLU), `DF_DN` (product, conv, add, norm partials), `DF_HEAD` (once: the 98,304-id head parts and the selector projection), `DF_SELECT` (once, one workgroup: merges the parts into the top 16 per position, then `k_df_selector_greedy_iq` or `k_df_selector_tree_iq`, including the pair term), `DF_CTX` (two stages: the `df_fc` product and norm; then the five layers' key and value products and stores). The drafter's products use `fp_rows_c8<8>`.
 
-- [ ] **Step 1: Write the failing tests** `test_top16_ties_to_lower_id`, `test_selector_tree_matches_host_rule` (verify length and `TreeSpecIQ` for chosen confidences), `test_ctx_commit_window_slides_at_2048`, `test_draft_reads_no_target_state` (the model's `FpState` target pointers are null).
+- [ ] **Step 0: Audit.** Check this split against every launch of the two reference bodies; add the kinds' rows to the contract table. A barrier this list misses is reported before coding.
+- [ ] **Step 1: Write the failing tests** `test_top16_ties_to_lower_id`, `test_selector_tree_matches_host_rule` (verify length and `TreeSpecIQ` for chosen confidences), `test_ctx_commit_window_slides_at_2048`, `test_draft_reads_no_target_state` (the model's `FpState` target pointers are null), `test_draft_program_is_43_stages`.
 - [ ] **Step 2: Push; `host-cpp` fails.**
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: CI green.**
 - [ ] **Step 5: Commit** `git commit -m "Add fast-path drafter stages"`.
 
-### Task 65: Commit and lazy commit (CI; parallel with 64)
+### Task 65: Commit and lazy commit (CI; parallel with 64; after 52, 53, 57)
 
-**Files:** Create `csrc/amd/fast/fp_commit.hpp`, `tests/amd/test_fp_commit.cpp`; delete the `CM_*` stub lines.
+**Files:** Create `csrc/amd/fast/fp_commit.hpp`, `tests/amd/test_fp_commit.cpp`. Modifies the three shared files.
 
-**Interfaces:** Mirrors `commit_verify_state_body` (`engine_iq.cu:3965`). Kinds `CM_GDN` (flush: `GDN_CORE`'s state stage with no window), `CM_CONV` (GDN and PLE conv state), `CM_KV` (compaction along the accepted path), `CM_IDX` (indexer groups and tail). Host: `struct FpPending { int n; }`, `void fp_pending_set(FpScratch&, int n_acc, const int8_t* path)` (keeps the accepted tokens' k, v, beta and decay in the pending buffer), `bool fp_must_flush(FpFlushWhy)` with `enum FpFlushWhy { SNAPSHOT, TRACE_HASH, PREFIX_CACHE, REQUEST_END, ACCEPT_OVER_8, STATE_DUMP, PREFILL }`.
+**Interfaces:** Mirrors `commit_verify_state_body`. Kinds `CM_GDN` (direct commit from `gdn_save`, or the flush when there is no path), `CM_CONV` (GDN conv state from `gdn_save`, PLE conv state from `ple_gvn`, `ple_prev`), `CM_KV` (compaction along the accepted path), `CM_IDX` (indexer groups and tail from `idx_save`). Host: `struct FpPending { uint8_t n, buf; int8_t path[8]; }`, `void fp_pending_set(FpPending&, int T, int n_acc, const int8_t* path)` (decision 10: lazy only when T is at most 8), `void fp_pending_apply(const FpPending&, FpStep&)`, `bool fp_must_flush(FpFlushWhy)` with `enum FpFlushWhy { SNAPSHOT, TRACE_HASH, PREFIX_CACHE, REQUEST_END, STATE_DUMP }`. Its first step adds the kinds' rows to the contract table.
 
 - [ ] **Step 1: Write the failing tests**
 
 ```cpp
-void test_lazy_equals_eager_over_rounds();    // 50 random rounds: state after flush == eager commit each round, bit for bit
+void test_lazy_equals_eager_over_rounds();    // 50 random rounds, chains and trees: state after flush == eager commit each round, bit for bit
+void test_pending_never_exceeds_8();          // 50 rounds accepting 8: n stays 8, the buffer index alternates
 void test_every_flush_reason_flushes();       // each FpFlushWhy leaves n == 0 and the state written
-void test_accept_over_8_commits_directly();   // a burst accepting 9..128 flushes first, then writes in place
+void test_burst_accept_commits_directly();    // T = 16..128, accepting 1..128: pending applied by the pass, then CM_GDN; n == 0 after
+void test_cm_gdn_runs_before_cm_conv();       // the program's deps; a swapped order changes the state
 void test_kv_compaction_follows_tree_path();  // rows of rejected nodes are not kept; accepted rows land at pos..pos+n
-void test_pending_buffer_survives_next_projection();   // the next pass's GDN_IN overwrites qkvz; pending rows are intact
+void test_idx_commit_equals_nospec_keys();    // groups ended in the accepted path equal the keys nospec writes
+void test_offsets_at_position_1048575();      // CM_KV and CM_IDX, both KV modes
 ```
 
 - [ ] **Step 2: Push; `host-cpp` fails.**
-- [ ] **Step 3: Implement.** Layer 0 is not double-buffered here: the standalone launcher has no abort. The second buffer comes with the tape (Wave B, Task B1).
+- [ ] **Step 3: Implement.**
 - [ ] **Step 4: CI green.**
 - [ ] **Step 5: Commit** `git commit -m "Add fast-path commit and lazy commit"`.
 
@@ -471,9 +658,9 @@ void test_pending_buffer_survives_next_projection();   // the next pass's GDN_IN
 
 **Files:** Modify `csrc/amd/fast/fp_program.hpp`, `fast_path.hpp`, `csrc/engine_iq.cu`, `tests/amd/test_fp_program.cpp`, `tests/amd/test_engine_flags.sh`.
 
-**Interfaces:** Produces `fp_build_draft`, `fp_build_commit(int n_acc, bool tree)`, and `FastPath::draft(int ctx_len, hipStream_t)`, `commit(int n_acc, const int8_t* path, int base_pos, hipStream_t)`, `df_commit_ctx(int n_tok, int base_pos, int skip, hipStream_t)`, a real `flush`. Engine: dispatch `dflash2_draft_body`, `dflash2_commit_ctx`, `commit_verify_state_body`, `dump_logits`, `profile_step_latency`; call `flush` at every `FpFlushWhy` site; with `--trace`, flush before each record.
+**Interfaces:** Produces `fp_build_draft`, `fp_build_commit(int T, int n_acc, bool tree, bool lazy)`, and `FastPath::draft(int ctx_len, hipStream_t)`, `commit(int T, int n_acc, const int8_t* path, int base_pos, hipStream_t)`, `df_commit_ctx(int n_tok, int base_pos, int skip, hipStream_t)`, a real `flush`. `forward` applies the pending rows to each step. Engine: dispatch `dflash2_draft_body`, `dflash2_commit_ctx`, `commit_verify_state_body`, `dump_logits`, `profile_step_latency`; call `flush` at every `FpFlushWhy` site; with `--trace`, flush before each record; `--trace-draft` on both paths.
 
-- [ ] **Step 1: Write the failing tests** `test_commit_program_runs_after_verify_reads`, `test_draft_program_has_no_target_state_dep`, `test_burst_programs_use_w16` (T = 16, 32, 64, 128), `test_tree_program_carries_parents`; flag cases: `--amd-path fast --mode hybrid` and `--dump-logits` are accepted.
+- [ ] **Step 1: Write the failing tests** `test_commit_program_runs_after_verify_reads`, `test_lazy_commit_is_5_stages_and_direct_6`, `test_draft_program_has_no_target_state_dep`, `test_burst_programs_use_w16` (T = 16, 32, 64, 128), `test_tree_program_carries_parents_and_depth`; flag cases: `--amd-path fast --mode hybrid`, `--dump-logits` and `--trace-draft` are accepted.
 - [ ] **Step 2: Push; CI fails.**
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: CI green.**
@@ -484,26 +671,24 @@ void test_pending_buffer_survives_next_projection();   // the next pass's GDN_IN
 - [ ] **Step 1:** `fast-kernels` (now with the draft and commit kinds).
 - [ ] **Step 2:** `fast-invariance`. Expected: every position equal.
 - [ ] **Step 3:** `gate-a --path fast --quick` (short, 10K and 20K prompts). Expected: 0 mismatches for `dflash2` and `hybrid` against `nospec`.
-- [ ] **Step 4:** `fast-replay --quick`. Expected: `compare` passes.
-- [ ] **Step 5:** `r9 --path fast` is not added; tokens per round come from the Gate A logs. Report them beside the reference's R9 figures, and the round time against 9.20 ms. A miss is a result.
+- [ ] **Step 4:** `fast-replay --quick`. Expected: `compare`, `snapdiff` and `draft` pass.
+- [ ] **Step 5:** `r9 --path fast` is not added; tokens per round come from the Gate A logs. Report them beside the reference's R9 figures, and the round time against 9.20 ms with the stage count. A miss is a result.
 
-### Tasks 68 to 70: prefill stages (CI; parallel, one header each)
+### Task 69: The GDN chunk form (CI; parallel with 64, 65)
 
-Same five steps as Tasks 51 to 57. Each consumes Tasks 47 and 49. Dense prefill products need no new kernel: they are `fp_rows_w16`.
+**Files:** Create `csrc/amd/fast/fp_pf_gdn.hpp`, `tests/amd/test_fp_pf_gdn.cpp`. Modifies the three shared files.
 
-| Task | Header | Kind | Mirrors | Tests beyond `test_ref_is_deterministic` |
-|---|---|---|---|---|
-| 68 | `fp_pf_moe.hpp` | `PF_MOE` | `k_moe_group_tokens_wl`, `k_moe_gu_silu_s8tc_pf_stile`, `k_moe_down_s8tc_pf_stile` | `test_equals_decode_moe_bit_for_bit` (the same token through `MOE_EXP` and `PF_MOE`); `test_tiles_step_16`; `test_gate_held_in_16_kib` (LDS use at most 24 KiB); `test_queue_is_longest_first_and_order_free`; `test_slot_cells_as_rule_k10` |
-| 69 | `fp_pf_gdn.hpp` | `PF_GDN` | `k_pf_gdn_conv1d_silu_par_iq`, `k_pf_gdn_wy_prep_iq`, `k_pf_gdn_wy_state_and_out_iq` | `test_state_close_to_sequential` (relative difference at most 1e-4 on random chunks of 64 to 2,048; a proposal); `test_chunk_of_one_equals_decode`; `test_chunk_boundaries_do_not_change_bits` given the same chunk-64 grid |
-| 70 | `fp_pf_qsa.hpp` | `PF_QSA` | `k_qsa_idx_score_s8tc_batched`, the prefill forms of `k_qsa_gqa8_f16tc_iq` | `test_causal_inside_chunk`; `test_keys_read_once_per_chunk` (host model counts key passes); `test_selection_equals_decode_selection`; `test_offsets_at_position_1048575` |
+**Interfaces:** Same five steps as Tasks 51 to 57, with `test_ref_is_deterministic` in place of the invariance test. Kinds `PF_GDN_PREP` (32 heads x chunks of 64: conv and SiLU in its prologue, then the WY factors; mirrors `k_pf_gdn_conv1d_silu_par_iq` and `k_pf_gdn_wy_prep_iq`) and `PF_GDN_OUT` (mirrors `k_pf_gdn_wy_state_and_out_iq`; writes `core`, `core_ss` and the state). They replace `GDN_CORE` in a prefill chunk of 64 tokens or more. Its first step adds the rows to the contract table and the WY buffers, sized by `pf_chunk`, to the scratch list.
+
+Tests: `test_state_close_to_sequential` (relative difference at most 1e-4 against `GDN_CORE` on random chunks of 64 to 2,048; a proposal); `test_chunk_of_one_equals_decode`; `test_chunk_boundaries_do_not_change_bits` given the same chunk-64 grid; `test_pending_rows_applied_first`.
 
 ### Task 71: Seam, part 3: prefill, and M3 (CI, then home)
 
 **Files:** Modify `csrc/amd/fast/fp_program.hpp`, `fast_path.hpp`, `csrc/engine_iq.cu`, `tests/amd/test_fp_program.cpp`.
 
-**Interfaces:** Produces `fp_build_prefill(int B, int pos, bool is_last, bool sparse, FpStage*, int cap)` and `FastPath::prefill_chunk(int B, int pos, bool is_last, bool sparse, hipStream_t)`. The engine's chunk loop (`engine_iq.cu:3737`) dispatches to it, with its `dflash2_commit_ctx` call. One launch per stage, and the queue is flushed after each layer, so no submission can pass 250 ms. Timers around the `PF_GDN` and `PF_QSA` launches give `nongemm_ms` per chunk (C31).
+**Interfaces:** Produces `fp_build_prefill(int B, int pos, bool is_last, const FpDims&, FpStage*, int cap, int* sync_after, int* n_sync)` and `FastPath::prefill_chunk(int B, int pos, bool is_last, hipStream_t)`. The chunk is a chain step that writes state: the decode kinds with `W = 16`, `MOE_GU` by expert, QSA in query tiles of 64, `PF_GDN_*` for the recurrence, the head only on the last chunk. `sync_after` lists the stages decision 11 syncs behind. The engine's chunk loop dispatches to it, with its `dflash2_commit_ctx` call. Timers around the `PF_GDN_*` and QSA launches give `nongemm_ms` per chunk (C31).
 
-- [ ] **Step 1: Write the failing tests** `test_prefill_program_has_no_head_before_last_chunk`, `test_prefill_flushes_each_layer`, `test_prefill_chunk_sizes` (256 to 8,192 as `pf_chunk_valid`), `test_prefill_sets_flush_reason`.
+- [ ] **Step 1: Write the failing tests** `test_prefill_program_has_no_head_before_last_chunk`, `test_prefill_syncs_each_layer_and_every_8_query_tiles`, `test_prefill_chunk_sizes` (256 to 8,192 as `pf_chunk_valid`; a chunk over `dims.pf_chunk` is refused), `test_prefill_flushes_pending_first`, `test_prefill_uses_decode_kinds_but_gdn`, `test_prefill_dense_below_2051_has_no_scoring`.
 - [ ] **Step 2: Push; `host-cpp` fails.**
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: CI green.**
@@ -512,17 +697,17 @@ Same five steps as Tasks 51 to 57. Each consumes Tasks 47 and 49. Dense prefill 
 
 ## Order and parallel work
 
-| Group | Tasks | Shares files with |
+| Group | Tasks | Notes |
 |---|---|---|
-| 1, alone | 47 | |
-| 2, chain | 48, then 49 | |
-| 3, side by side after 49 | 50, 51, 52, 53, 54, 55, 56, 57, 58 | only `fp_stubs.hpp` and the `FpKindInfo` table, one line each |
-| 3, side by side from the start | 59, 60, 61, 63 | nothing in common |
-| 4 | 62 | the only task editing `engine_iq.cu` in M1 |
-| 5, side by side | 64, 65, and 68, 69, 70 | one stub line each |
-| 6, chain | 66, 67, then 71 | `engine_iq.cu`, `fp_program.hpp`, `fast_path.hpp` |
+| 0, side by side | 47a, 48a | both cut from `amd/p2-t48`; no file in common |
+| 1 | 49 | needs 47a and 48a |
+| 1, side by side | 58, 61 (after 47a); 59, 60 (from the start); 63 (after 60) | nothing in common |
+| 2, side by side after 49 | 50, 51, 52, 53, 54, 55, 56, 57 | share only their own lines of `fp_stubs.hpp`, `checks_fp.hpp` and the scratch list |
+| 3 | 62 | the only task editing `engine_iq.cu` in M1; then the M1 home runs |
+| 4, side by side | 64, 65, 69 | 65 after 52, 53 and 57 |
+| 5, chain | 66, 67, then 71 | `engine_iq.cu`, `fp_program.hpp`, `fast_path.hpp` |
 
-Up to nine implementers in group 3 and five in group 5. Only Tasks 62, 66 and 71 touch `engine_iq.cu`, and they run one after another.
+Up to eight implementers in group 2 and three in group 4. Only Tasks 62, 66 and 71 touch `engine_iq.cu`, and they run one after another.
 
 ## Wave B: decision table
 
@@ -530,33 +715,33 @@ A row is built only when its verdict arrives. `no_data` never builds; the run is
 
 | # | Verdict or measurement | Keep / pass | Drop / fail |
 |---|---|---|---|
-| B1 | R1b (`risk`): zero aborts, resets and checksum errors, no step over 50 ms | Build the tape launcher (task below). It becomes the decode harness | The standalone launcher stays (D1(b)). HumanEval and raw are restated from R1's launch cost. B3, B4 and B17 are dropped (spec 3B) |
+| B1 | R1b (`risk`): zero aborts, resets and checksum errors, no step over 50 ms | Build the tape launcher (task below). It becomes the decode harness | The standalone launcher stays (D1(b)). HumanEval and raw are restated from R1's launch cost times the stage counts of decision 7. B3, B4 and B17 are dropped (spec 3B) |
 | B2 | `handoff`; `fresh` | `handoff` keep: rule K7's form in B1 (one acquire, then plain loads, 128-bit loads included). `fresh` keep: fresh scratch blocks as an option, judged again on round time | `handoff` drop or `no_data`: every shared load in B1 is a per-word device-scope load, as the built tape does |
 | B3 | `n2` (R1m: p99 under 100 us, p99.9 under 120 us, zero stale reads, zero aborts) and R3a, after B1 | Round train with the host mailbox: draft, verify, accept and commit on one tape; `mbox_*` with `DeviceSysAtomics` on every call; one request outstanding; layer 0 double-buffered | Two syncs per round stay. A VRAM PLE row cache only on the owner's word |
 | B4 | `n1_tape` (25% less wall time at 192 workgroups); `n1_touch` (1.3x); router recall at least 80% | LOAD tasks on the tape: own-tile form on `n1_tape`; touch form on `n1_touch` (not with B10); the expert predictor only with recall | Not built |
-| B5 | `stage_us` from `fast-kernels` and `fast-smoke` (C1) | At most 5 us: merge stages toward six per layer, one merge per task, each judged on round time ("Not settled", item 1). Between 5 and 8: the same, and the owner sees the restated round | Above 8 us: the decode floors are restated before more decode work |
+| B5 | `stage_us` from `fast-kernels` and `fast-smoke` (C1) | At most 5 us: merges below ten per GDN layer, one per task, each judged on round time; every one re-reads weights or narrows a stage ("Not settled", item 1). Between 5 and 8: the same, and the owner sees the restated round | Above 8 us: the decode floors are restated before more decode work |
 | B6 | `fewcol` (best exact primitive at 6.4 T MAC/s useful, 4 columns) | In bursts and prefill, experts with 8 or fewer tokens go to `fp_rows_c8`, the rest to `w16` (rule K9) | Bursts keep `w16` tiles for every expert; the peak floor is restated |
 | B7 | `lut` (1.10x in-register decode) | A pre-signed 16 KiB LDS table variant of `fp_rows_c8` for IQ3_XXS; test: bits equal `fp_row_chain` | Not built |
 | B8 | `dot2acc` and `k9_dot2`, both keep | dot2acc chains in `fp_rows_c8`, mul and add per column as Task 36 found; test: bits equal the `sudot4` body | Not built. Either one alone is a drop |
-| B9 | `exact_prefill_goal`, with `nongemm_ms` from `fast-prefill` (C31, bar 25.5 ms per 2K chunk) | `stretch`: tune `w16` (rules K1 to K3), then `PF_GDN` and `PF_QSA` against 25.5 ms. `gemm_go_10` keep counts only if `nongemm_ms` is at most 17 | `short`: the prefill floor is restated to the measured rate and the owner decides. `stop`: the same, with the WMMA peak. No lossy arm is taken |
+| B9 | `exact_prefill_goal`, with `nongemm_ms` from `fast-prefill` (C31, bar 25.5 ms per 2K chunk) | `stretch`: tune `w16` (rules K1 to K3); a prefill `MOE_GU` with the LDS-held intermediate and longest-first queues; a one-split prefill attention; then `PF_GDN_*`, all against 25.5 ms. Each keeps decode's bits or is judged by `fast-prefill`. `gemm_go_10` keep counts only if `nongemm_ms` is at most 17 | `short`: the prefill floor is restated to the measured rate and the owner decides. `stop`: the same, with the WMMA peak. No lossy arm is taken |
 | B10 | `f16_arm` (1.10x the int8 form); `k9_f16`; `ring` | The FP16-activation prefill arm with the per-tile overflow guard, then a Gate B run that must hold 148. With `k9_f16` drop the primitive is fixed per tensor. `ring` keep: the ring variant | Not built |
-| B11 | `n8` (R11c within rate, second pass under 5%), then overflow under 2% (C12) on real keys from `--dump-idx` | Threshold-carry in `QSA_SEL`: cap 4,096, overflow takes the full pass, all window tokens use the committed threshold; test: equals `topk512_exact` for any `t0` | The full exact pass stays |
-| B12 | `overlap` (C30): median overlap with the reference's bin rule | 90% or more: the [Call] stands | Under 90%: the owner is told before Phase 3; the needle test and long-context Gate B decide. If they fail: the bin rule of spec 1.5 as one host function and the `QSA_SEL` epilogue |
-| B13 | `pq` (10% or less at about 250K) | Certified indexer search in front of `QSA_SEL`, bounds rounded outward | Not built |
-| B14 | `kvunion` (50% or less) | Union gather in `QSA_ATT`; each node keeps its own item order | Not built |
+| B11 | `n8` (R11c within rate, second pass under 5%), then overflow under 2% (C12) on real keys from `--dump-idx` | Threshold-carry in `QSA_SCORE` and `QSA_PICK`: cap 4,096, overflow takes the full pass, all window tokens use the committed threshold; test: equals `topk512_exact` for any `t0` | The full exact pass stays |
+| B12 | `overlap` (C30) and `sel_overlap` from `fast-replay`: median overlap with the reference's bin rule | 90% or more: the [Call] stands | Under 90%: the owner is told before Phase 3; the needle test and long-context Gate B decide. If they fail: the bin rule of spec 1.5 as one host function and the `QSA_PICK` body |
+| B13 | `pq` (10% or less at about 250K) | Certified indexer search in front of `QSA_SCORE`, bounds rounded outward | Not built |
+| B14 | `kvunion` (50% or less) | Union gather in `QSA_ATT`; each node keeps its own item order and splits | Not built |
 | B15 | `n5` (hashes and first-token logits equal), then C13 (prefill, decode, second prefill) | Layer-39 elision per token in `fp_build_prefill`; off for logprobs and echo | Not built |
 | B16 | `union` (3% more tokens per ms on code or chat) | Union-priced term in `DF_SELECT`; drafts only | Not built |
 | B17 | `anchor` (0.30 on code or 0.50 on chat at K = 4), after B1 | Draft under the verify tail | Not built |
 | B18 | `shortlist` (0.65% or less); `tree-log` oracle (5% or more on code); `miss_depth_hist`; C18 (under 1% of rounds) | Shortlist head in `DF_HEAD`; a trained re-rank head (its own plan); a top-20 head; the compact 98,304-id head stays | Each not built; C18 over 1%: the full head, +0.165 GiB |
-| B19 | `ntload`; `phase` | Nontemporal loads for once-per-step weight streams in `fp_prod.hpp`; expert start phases in `fp_pack.hpp` | Not built |
-| B20 | `affinity`; `setprio`, then the C9 sweep (10% more T MAC/s) | Shader-array affinity for `PF_MOE`; priority ping-pong | Not built |
+| B19 | `ntload`; `phase`; C33 `tmac_s` | Nontemporal loads for once-per-step weight streams in `fp_prod.hpp`; expert start phases; a lane-order repack inside the block, with its own decode and a bits-equal test | Not built |
+| B20 | `affinity`; `setprio`, then the C9 sweep (10% more T MAC/s) | Shader-array affinity for `MOE_GU` by expert; priority ping-pong | Not built |
 | B21 | `n4` (15% over IU8 on streamed data) | Nibble-split IU4 for the Q4_0 drafter and 4-bit KV attention | Not built |
-| B22 | `paging`, `paging_1m`, and the VRAM the fast load prints | Both keep: all-VRAM for the 512K INT8 default and for 1M INT4 | A drop is re-read against the printed need. If it still does not fit: 1M stays opt-in and unproven, and tiered KV (technique 15) gets its own plan |
+| B22 | `paging`, `paging_1m`, and the need and use the fast load prints | Both keep: all-VRAM for the 512K INT8 default and for 1M INT4 | A drop is re-read against the printed need. If it still does not fit: 1M stays opt-in and unproven, and tiered KV (technique 15) gets its own plan |
 | B23 | R9 (`r9`): chat at least 2.2 and code at least 3.0 tokens per round | DFlash2 stays the drafter | Below: MTP (D10) gets its own plan in Phase 2. Chat below 1.8: MTP first, and the budget is redone |
 | B24 | R3a | With B3: the embedding is read through the mapped pointer | Staged rows stay, as built |
-| B25 | `check-model` PLE type; `classes` | PLE type Q4_0: Q4_0 rows in `fp_ple.hpp`. A dense type outside Task 48's set: its `fp_dec_sub` case and tests | Nothing |
+| B25 | `check-model` PLE type; `classes` | PLE type Q4_0: the host loader's `PLE_FMT_Q4_0` (old Task 17); the fast kernel already reads it. A dense type outside Task 48a's set (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M): its `fp_dec_blk` case and tests | Nothing |
 | B26 | `primeq`: IU8 WMMA or `sudot4` differs from the host | | A failed check. Stop and tell the owner: decision 3 rests on it |
-| B27 | `frames` `safe_ms` | Launch length for the tape and for merged prefill launches is at most `safe_ms` | Under 16 ms: one stage per launch stays in prefill |
+| B27 | `frames` `safe_ms` and `event_flush_ms` | Launch length for the tape and for merged prefill groups is at most `safe_ms`. The event flush replaces prefill's per-layer sync only if a run with it shows no group over 250 ms | Under 16 ms: one layer per sync stays in prefill |
 
 ### Task B1: Tape launcher (CI, then home). Picked by R1b pass.
 
@@ -564,13 +749,15 @@ A row is built only when its verdict arrives. `no_data` never builds; the run is
 
 **Interfaces:** Consumes `tape_claim`, `tape_wait`, `tape_publish` (`tape.hpp`), the `_wg` bodies, the programs. Produces `void fp_program_to_tape(const FpStage*, int n, TapeTask*, TapeState*)` and two kernels, `k_amd_fp_tape_c8` (decode kinds) and `k_amd_fp_tape_w16` (burst kinds), each a claim loop over a switch on `kind`. Rules:
 
+- A stage waits on each of its `dep[]` in turn.
 - Hand-off per B2. After `tape_wait`'s acquire, stage data is read with plain loads, 128-bit loads included (the ledger's carry). `--amd-handoff atomic` keeps per-word loads for debugging.
 - Waits are bounded by `tape_wait` (20 ms of device time without progress). An aborted draft or verify is retried once. An abort in a pass that applies pending rows after layer 0, in commit, nospec or prefill fails the request (the [Call] of rule K5).
-- Layer 0's lazy write goes to a second 2 MiB buffer with a pointer swap at the end of the round.
+- Layer 0's post-pending write goes to a second 2 MiB buffer with a pointer swap at the end of the round.
 - Commit stages run beside the next draft (rule K6); only `DF_CTX` comes before the drafter's attention.
 - One step per launch. Never longer than B27 allows.
+- The switch over 37 kinds is the VGPR risk. The first step is a spill report of the empty claim loop over the built bodies; if either kernel shows scratch, the tape is split into more kernels by kind group before anything else is written.
 
-- [ ] **Step 1: Write the failing tests** `test_tape_equals_standalone_on_host` (HostAtomics, 1, 2, 7 and 16 worker threads, every decode program: outputs equal the standalone order, bit for bit; under TSan), `test_abort_before_layer1_leaves_state_untouched`, `test_abort_after_layer0_reports_commit_abort`, `test_layer0_swap`, `test_program_to_tape_keeps_deps`.
+- [ ] **Step 1: Write the failing tests** `test_tape_equals_standalone_on_host` (HostAtomics, 1, 2, 7 and 16 worker threads, every decode program: outputs equal the standalone order, bit for bit; under TSan), `test_abort_before_layer1_leaves_state_untouched`, `test_abort_after_layer0_reports_commit_abort`, `test_layer0_swap`, `test_program_to_tape_keeps_every_dep`.
 - [ ] **Step 2: Push; `host-cpp` fails.**
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: CI green**: zero scratch for both tape kernels; the workflow asserts `buffer_gl1_inv` then `buffer_gl0_inv` after the wait in their listings, as it does for the built tape.
@@ -586,20 +773,54 @@ A row is built only when its verdict arrives. `no_data` never builds; the run is
 | Technique 14's other arms (4-bit activations, router-mass truncation), N7 and every lm_head bound, sensitivity requant | Lossy against a margin of zero, or parked in the spec |
 | Fused top-64 for sampling (rule K12) | No floor metric samples |
 | GDN prefill by WMMA triangular inverse (Carbon #7), Blelloch scan (T4) | Change the sum order; wait for C31 |
+| The LDS-held MoE intermediate (technique 6) | Wave A stores the quantised `act` so that expert down can fuse with the sum and the combine. B9 |
 | Elastic KV (L2), D5, a larger 3-bit share | Phases 3 and 4 of the parent |
 | The reference path's collector flags on the fast path | Refused in fast mode until a Wave B row needs one |
 | Making `fast` the default path | The owner's word, after M3 |
 
 ## Not settled
 
-1. **Six stages per layer.** The spec's 825 to 910 tok/s on HumanEval assumes 240 stages per step. This plan has 400: ten dependency levels per layer, with every narrow step folded into a wide one. At 4 us per stage that is about 0.64 ms more per pass, which puts the round at about 8.5 to 9.3 ms against 9.20. Each further merge found here re-reads weights (for example GDN projections per value head read q and k twice). So the merges are B5, judged on measured stage cost, not planned blind.
-2. **Dense tensor types of the IQ3_XXS track.** Not in the repo. Task 48 builds eight integer types, Task 49 adds F32 and BF16, and the fast loader refuses the rest by name (B25). The engine's own loader accepts five more (IQ3_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M).
-3. **Three bounds are proposals:** per-layer `rel_rms` 1e-2 (Task 60), `max_ulp` 4 for stages that call `expf` (Tasks 51 to 57), GDN chunk state 1e-4 (Task 69). They are tightened after the first on-card run.
-4. **Wave B rows other than B1** fix files, rule and numbers, not TDD steps. Those are written when the verdict arrives.
-5. **The home artifact.** The owner asked to hold the collectors merge until day one. `amd/p2` is cut from `amd/p1b`, so its artifact carries both; which artifact the first home session uses is the owner's call.
+1. **Stage count against the round floor.** The spec's 825 to 910 tok/s assumes 240 stages per pass. The audit gives 418, and 10 per GDN layer is the true dependency depth: every further merge re-reads weights or puts a whole vector in one workgroup. At 4 us per stage the round is 8.3 to 9.4 ms against 9.20. The 4 us is Caminus's Linux figure; `stage_us` (C1) measures ours, and B5 decides.
+2. **Wave A's speed.** One Windows launch per stage, 466 per round, at R1's cost. Not known. Wave A is judged on correctness; its speed is reported.
+3. **Bit-exact host and device.** Decision 2 rests on the build flags, on `fmaf`, and on correctly rounded divide and square root on the card. The first `fast-kernels` run decides. A kind that shows a difference gets a written bound in `max_ulp` or `max_q`, never a silent one.
+4. **`fp_sincos` against the reference's `__sincosf`.** A new polynomial. Its error enters RoPE at up to 1M positions; `fast-smoke` and the needle test see it.
+5. **The drafter's stage split** (Task 64) is read from the launch list, not from every kernel body. Its Step 0 audits it. The GDN recurrence's own norms and the WY kernels were not read line by line either; Tasks 52 and 69 do.
+6. **Dense tensor types of the IQ3_XXS track.** Not in the repo. Nine integer types, F32 and BF16 load; IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M are refused by name. `check-model` on the owner's file settles it (decision 12).
+7. **The end of the context.** What the engine does with a window when `cur_pos + T` would pass `max_seq` was not traced. The fast path stops the process there; Task 62 reports what the reference does.
+8. **The VRAM plan against the real load.** `fp_plan` mirrors the engine's allocations by hand; `FP_RUNTIME_MIB` is assumed. The load prints both figures and `fast-smoke` checks them.
+9. **Two register risks.** The runtime type switch in the product bodies (Task 49 has the fallback), and `GDN_CORE` with pending rows, window, tree and write-back in one body (Task 52 reports its VGPRs).
+10. **`BLOCK_OUT`'s prologue in bursts.** Every row-tile task redoes the GDN gate for its tokens. Small at T=8; at T=64 it may cost a few tenths of a millisecond per pass. `fpk` shows it; a gate stage of its own is the fallback, at +30 stages.
+11. **A non-blocking flush** on the Windows HIP SDK is unverified (decision 11, B27).
+12. **Proposed bounds:** per-layer `rel_rms` 1e-2, the `snapdiff` and `draft` thresholds (Tasks 60, 63), GDN chunk state 1e-4 (Task 69). They are tightened after the first on-card run.
+13. **Wave B rows other than B1** fix files, rule and numbers, not TDD steps. Those are written when the verdict arrives.
+14. **The home artifact.** The owner asked to hold the collectors merge until day one. `amd/p2` is cut from `amd/p1b`, so its artifact carries both; which artifact the first home session uses is the owner's call.
+
+## Review dispositions
+
+Neon's review of revision 1 had no code access. Each finding was checked. Fixed in the text above and not listed here: scratch sizing (critical 1), the binding contract and pointers (3), joins (6), the lazy write-back (7), in-window groups (8b), the full VRAM budget, DXGI and the fitted KV choice (10), the min-term sign and Q8_0 range, tree depth and positions, the fixed splits and tree padding, score scratch and query tiles, the flush and the timer, `--allow-same-path`, `--amd-sel-from`, the argmax check, the drafter replay, `snapdiff` thresholds and prefill drift, Q4_0 PLE rows, `checks_fp.hpp` in file lists, 63 after 60, 61 after 47, and all six minors.
+
+Rejected or narrowed:
+
+- **Critical 2, in part.** `QSA_ATT`, `QSA_SEL`, `PLE`, `DF_BODY` and the prefill kinds did hide barriers and are split. `HC_DOWN`, `HC_UP` and the norms are not: a reduction that crosses tiles is finished by the consumer from per-tile partials (decision 2), so it needs no stage. `MOE_EXP`'s barrier is real and is removed by the fusion, not by a split. `PF_MOE` and `PF_QSA` are dropped, not split.
+- **Critical 4.** Already built: `fp_<kind>_wg` is `template <int W>` (`task-47-report.md`).
+- **Critical 5, narrowed.** That one decoder cannot read raw and repacked rows holds only for a lane-order repack. The layout chosen moves whole GGML blocks, and `fp_dec_blk` reads a block "wherever it sits" (commit `ad017bc`). Task 48a defines it before Task 49.
+- **Critical 7, second half, narrowed.** Task 47 already had per-layer pending buffers. The gap was who fills them; the ping-pong pair fills them from `GDN_CORE` with no copy.
+- **Critical 8a, direction.** A window crossing 2,051 never ran its later tokens dense: the step flag is set when any token is past the line (`engine_iq.cu`, `bool sparse = (cur_pos + T > 2051)`), and tokens below it get every group listed (`kernels_iq_sm86.cuh`, `k_qsa_topk_512grp_iq`: `valid_g <= GRP_BUDGET`), with the same items and split size as dense (`kernels_iq_w4.cuh`, `n_items` and `chunk` in `k_qsa_gqa8_f16tc_iq`). The per-token rule is now written down and tested.
+- **Critical 9, other fix.** No gate is held in LDS at all. The intermediate is the quantised `act` in scratch, as the reference's `d_moe_inter_q8` between `k_moe_gu_silu_q8_t1` and `k_moe_down_t1`. Decode and prefill then share bits.
+- **Critical 11, narrowed.** The risk is real and is restated. The count is 418 dense, not 450 to 600. The proposed fusion is taken.
+- **Reserved speculative slots past `max_seq`.** Rejected. The KV buffers are the engine's, sized for exactly `max_seq` (`engine_iq.cu`, the KV cache loop), and snapshots carry that layout. Speculative rows sit at `pos0 + i` inside them, as in the reference (`store_pos = base_pos + b`).
+- **32 KiB of top-512 candidates at T=8.** Rejected as stated. `QSA_PICK` is one workgroup per query and selects by radix passes over the score row; its LDS is a histogram.
+- **Per-type wrappers in Wave A.** Not now. The switch is per row tile over specialised bodies; Task 49's spill report is the gate and names the fallback. The tape's VGPR budget is B1's first step.
+- **`fpk` tolerances.** Float and int8 bounds are separate fields, but both are 0: the maths is bit-exact by construction (decision 2), following the engine's own `exp_neg_bitexact_f32`.
+- **Task 64 before R9.** Kept in Wave A (decision 12).
+- **`dep` as dead code if R1b fails.** Rejected. `test_deps_cover_scratch_reuse` checks scratch reuse for the standalone order too.
+- **Stage tasks edit `fp_launch.hpp`.** They do not; its dispatch is generated from the kind list.
+- **Five missing types could stop M1.** Narrowed: IQ3_S is added; the other four are refused by name and built on `check-model`'s word.
+
+What Neon could not check: the engine picks sparse per step (above). The built helpers' signatures are in the two task reports. The reference's reductions were read for the hyper-connections, PLE, QSA and MoE; the drafter and the GDN kernels are "Not settled", item 5. CI compiles `csrc/amd/fast/` into `selftest_amd` since Task 47 and into the engine from Task 62, with the zero-scratch grep in both. The seam's completeness is Task 62's Step 0.
 
 ## Self-review
 
-- **Spec coverage.** Rules K1, K3, K9, K11: Tasks 48 to 50. K2, K4: Task 49's `w16`, Task 68. K5: Tasks 52, 65, B1. K6, K7: B1, B2. K8: Tasks 53, 54, 58. K10: Tasks 55, 68. K12 and the GEN_S fix: Task 56. Top-512 [Call]: Task 54, B12. Int8 prefill [Call]: decision 6, Tasks 68 to 71. Section 3B: the standalone launcher is Wave A itself. Parent seam list: Tasks 62, 66, 71. 10.1: Tasks 60, 63. KV decision: Task 59. 250 ms and frames: Tasks 61, 71, B27.
-- **Ledger carries.** GEN_S: 56. Snapshot gating test: 59. 128-bit loads: B1. 288 MiB BLAS scratch: 59, 62. Trace additions: "Shared formats", 62. C30: B12. C31: 71, B9. C33 and C1: `fpk` metrics. C4: 61. C12: B11. C13: B15. C15: 53, 70. C18: B18. C9: B20. PLE Q4_0 (old Task 17): B25. R9 and MTP: B23. 64-bit offsets: 47, 53.
-- **Types.** `FpStage`, `FpStep`, `FpCtx`, `fp_<kind>_wg` and `fp_ref_<kind>` are used with one spelling throughout. `FastPath` gains methods in Tasks 62, 66 and 71 and none is renamed.
+- **Spec coverage.** Rules K1, K9, K11: Tasks 48, 48a, 49. K3: 48a, 50. K2, K4: Task 49's `w16`, Task 55's by-expert mode. K5: Tasks 52, 65, B1. K6, K7: B1, B2. K8: Tasks 53, 54, 58. K10: Task 55. K12 and the GEN_S fix: Task 56. Top-512 [Call]: Task 54, B12. Int8 prefill [Call]: decision 6, Tasks 69, 71. Section 3B: the standalone launcher is Wave A itself. Parent seam list: Tasks 62, 66, 71. 10.1: Tasks 60, 63. KV decision: decision 8, Tasks 50, 59, 62. 250 ms and frames: decision 11, Tasks 61, 71, B27.
+- **Ledger carries.** GEN_S: 56. Snapshot gating test: 59. 128-bit loads: B1. 288 MiB BLAS scratch: 59, 62. Trace additions: "Shared formats", 62, 66. C30: B12. C31: 71, B9. C33 and C1: `fpk` metrics. C4: 61. C12: B11. C13: B15. C15: 53, 65. C18: B18. C9: B20. PLE Q4_0 (old Task 17): 57, B25. R9 and MTP: decision 12, B23. 64-bit offsets: 47a, 53, 65. `NGRID_IQ1S`: 48a, 62.
+- **Types.** `FpStage`, `FpStep`, `FpDims`, `FpCtx`, `fp_grid`, `fp_<kind>_wg` and `fp_ref_<kind>` are used with one spelling throughout. `FastPath` gains methods in Tasks 62, 66 and 71 and none is renamed.
