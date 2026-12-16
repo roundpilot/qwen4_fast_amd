@@ -1,6 +1,7 @@
 // Host test for csrc/amd/defaults_amd.hpp.
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include "amd/defaults_amd.hpp"
 
 static int g_fail = 0;
@@ -35,6 +36,28 @@ int main() {
     CHECK(plan_alloc_bytes(20 * GiB, 21.9) == 19 * GiB);
     CHECK(plan_alloc_bytes(512 * MiB, 21.1) == 0);
     CHECK(plan_alloc_bytes(1024 * MiB, 21.1) == 0);
+    // KV choice (decision 8)
+    const uint64_t N8 = 20 * GiB, N4 = 18 * GiB;
+    CHECK(fp_kv_pick(0, 65536, N8, N4, 24 * GiB).mode == 1 && !std::strcmp(fp_kv_pick(0, 65536, N8, N4, 24 * GiB).reason, "default"));
+    CHECK(fp_kv_pick(0, 524288, N8, N4, N8).mode == 1);
+    CHECK(fp_kv_pick(0, 524289, N8, N4, 24 * GiB).mode == 2 && !std::strcmp(fp_kv_pick(0, 524289, N8, N4, 24 * GiB).reason, "default"));
+    CHECK(fp_kv_pick(0, 524288, N8, N4, N8 - 1).mode == 2 && !std::strcmp(fp_kv_pick(0, 524288, N8, N4, N8 - 1).reason, "fit"));
+    CHECK(fp_kv_pick(0, 524288, N8, N4, N4 - 1).mode == 0);
+    CHECK(fp_kv_pick(0, 1048576, N8, N4, N4).mode == 2);
+    CHECK(fp_kv_pick(0, 1048576, N8, N4, N4 - 1).mode == 0);
+    CHECK(fp_kv_pick(1, 524288, N8, N4, N8 - 1).mode == 0);  // a flag is never overridden
+    CHECK(fp_kv_pick(1, 1048576, N8, N4, N8).mode == 1 && !std::strcmp(fp_kv_pick(1, 1048576, N8, N4, N8).reason, "flag"));
+    CHECK(fp_kv_pick(2, 65536, N8, N4, N4).mode == 2 && fp_kv_pick(2, 65536, N8, N4, N4 - 1).mode == 0);
+    // budget: the smaller of HIP free and DXGI headroom, less the reserve
+    const uint64_t R = (uint64_t)VRAM_RESERVE_MIB * MiB;
+    CHECK(fp_budget_bytes(24 * GiB, false, 0, 0) == 24 * GiB - R);
+    CHECK(fp_budget_bytes(24 * GiB, true, 20 * GiB, 2 * GiB) == 18 * GiB - R);
+    CHECK(fp_budget_bytes(10 * GiB, true, 20 * GiB, 2 * GiB) == 10 * GiB - R);
+    CHECK(fp_budget_bytes(24 * GiB, true, 2 * GiB, 3 * GiB) == 0);
+    CHECK(fp_budget_bytes(512 * MiB, false, 0, 0) == 0);
+    // the reference's BLAS scratch counts in every band
+    CHECK(REF_BLAS_SCRATCH_MIB == 288);
+    for (const BandPlan& b : BANDS) CHECK(band_total_bytes(b) == band_need_bytes(b.need_gib + 288.0 / 1024.0) && band_total_bytes(b) > band_need_bytes(b.need_gib) + 288 * MiB - ALLOC_GRANULE);
     if (g_fail) { std::printf("%d failed\n", g_fail); return 1; }
     std::printf("ok\n");
     return 0;

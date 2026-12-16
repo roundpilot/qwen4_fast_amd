@@ -120,6 +120,16 @@ int main(int argc, char** argv) {
     CHECK(fnv1a64("a", 1) == 0xaf63dc4c8601ec8cull, "fnv of a");
     CHECK(fnv1a64("b", 1, fnv1a64("a", 1)) == fnv1a64("ab", 2), "fnv chaining");
 
+    CHECK(!snap_due(true, false, 99, 100, false, false, true, 99), "waits for the position");
+    CHECK(snap_due(true, false, 100, 100, false, false, true, 0), "fires at the position");
+    CHECK(!snap_due(false, false, 200, 100, false, false, true, 0), "not armed");
+    CHECK(!snap_due(true, true, 200, 100, false, false, true, 0), "fires once");
+    CHECK(!snap_due(true, false, 100, 100, true, true, true, 90), "drafter window not at cur_pos");
+    CHECK(!snap_due(true, false, 100, 100, true, true, false, 100), "drafter window incomplete");
+    CHECK(snap_due(true, false, 100, 100, true, true, true, 100), "drafter window complete");
+    CHECK(snap_due(true, false, 100, 100, true, false, false, 90), "nospec snapshot ignores the drafter");
+    CHECK(snap_due(true, false, 100, 100, false, true, false, 90), "no drafter loaded");
+
     std::error_code ec;
     const fs::path d = fs::temp_directory_path(ec) / ("test_snap_trace_" + std::to_string((uint64_t)(uintptr_t)&g_fail));
     fs::remove_all(d, ec);
