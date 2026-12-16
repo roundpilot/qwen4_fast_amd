@@ -55,6 +55,7 @@ __global__ __launch_bounds__(256) void k_amd_handoff(uint32_t* rings, uint32_t* 
             nbad = 0;
         }
         __syncthreads();
+        if (writer || mode < 2) q4amd::wg_acquire_after_barrier();  // mode 2 and 3 readers keep no acquire at all: the controls
         if (!go) return;
         if (writer) {
             *reinterpret_cast<uint4*>(w) = make_uint4(want(0), want(1), want(2), want(3));

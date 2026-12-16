@@ -75,6 +75,9 @@ struct DeviceSysAtomics : DeviceAtomics {
     }
     __device__ static void acquire(uint32_t*) { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); }
 };
+
+// Every thread, right after the __syncthreads that follows a one-thread acquire wait: L0 is per CU and a WGP-mode workgroup spans two.
+Q4AMD_FN void wg_acquire_after_barrier() { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); }
 #endif
 
 // Next task index in tape order, or -1 when none is left; the index alone is handed out, so relaxed suffices.

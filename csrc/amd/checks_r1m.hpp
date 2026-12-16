@@ -45,6 +45,7 @@ __global__ __launch_bounds__(q4amd::R1B_WORDS) void k_amd_tape_mbox(q4amd::TapeS
             claim = ok ? i : -1;
         }
         __syncthreads();
+        wg_acquire_after_barrier();
         const int i = claim;
         if (i < 0) return;
         const TapeTask k = tasks[i];

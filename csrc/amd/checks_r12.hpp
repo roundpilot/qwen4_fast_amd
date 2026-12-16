@@ -93,6 +93,7 @@ __global__ __launch_bounds__(256) void k_amd_touch_read(const uint4* buf, size_t
             o[1] = (unsigned long long)wall_clock64();
         }
         __syncthreads();
+        q4amd::wg_acquire_after_barrier();
         if (!go) return;
         const uint32_t s = r12_block_sum(r12_sum(buf + (w / 4 + q / 2) % q * part, part), red);
         if (t == 0) {
@@ -173,6 +174,7 @@ __global__ __launch_bounds__(256) void k_amd_tape_load(q4amd::TapeState* st, con
         if (k.stage % 2 == 0) {
             if (t == 0) ok = tape_wait<A>(st, k.dep_stage, stall_ticks);
             __syncthreads();
+            wg_acquire_after_barrier();
             if (!ok) break;
             const uint32_t v = r12_narrow_stage(k.stage, k.dep_stage == TAPE_NO_DEP ? nullptr : outs + k.dep_stage * W, iters,
                                                 reinterpret_cast<uint32_t*>(tile));
@@ -219,6 +221,7 @@ __global__ __launch_bounds__(256) void k_amd_tape_load(q4amd::TapeState* st, con
             if (ok) dep = outs[k.dep_stage * W];  // after tape_wait's acquire in this thread
         }
         __syncthreads();
+        wg_acquire_after_barrier();
         if (!ok) break;
         uint32_t acc = 0;
         if (lds) {

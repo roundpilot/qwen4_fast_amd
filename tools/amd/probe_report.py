@@ -11,6 +11,9 @@ _DOT2ACC = re.compile(r"v_dot2acc_f32_f16(?:_e32|_e64)?")
 # Kernels the format names (Tasks 36 and 37); one absent from the build is listed as null.
 EXPECTED = ([f"k_amd_fc_{k}<{c}>" for k in ("sudot4", "lut", "dot2") for c in (1, 2, 4, 8)] + ["k_amd_fc_iu8<4>", "k_amd_fc_iu8<8>"]
             + [f"k_amd_cgemm_{n}" for n in ("i8", "f16", "ring_decode", "ring_mm")])
+# Kernels where thread 0 waits with an acquire and the workgroup reads after a barrier.
+WAITERS = ("k_amd_handoff", "k_amd_tape_load", "k_amd_tape_mbox", "k_amd_tape_step", "k_amd_touch_read")
+_VLOAD = ("global_load_", "flat_load_", "buffer_load_")
 
 
 def functions(text):
@@ -51,6 +54,24 @@ def pair_counts(lines):
     return c
 
 
+def barrier_inv(lines):
+    """True when every s_barrier after a wait (s_sleep and buffer_gl0_inv since the last barrier) meets a buffer_gl0_inv before the next vector load, and one does."""
+    waits, ok, pending, sleep, inv = 0, True, False, False, False
+    for l in lines:
+        m = _mnemonic(l)
+        if m == "s_barrier":
+            if sleep and inv:
+                waits, pending = waits + 1, True
+            sleep = inv = False
+        elif m == "s_sleep":
+            sleep = True
+        elif m == "buffer_gl0_inv":
+            inv, pending = True, False
+        elif m.startswith(_VLOAD) and pending:
+            ok = pending = False
+    return waits > 0 and ok
+
+
 def report(disasm_text, source):
     funcs = functions(disasm_text)
     kernels = {n: pair_counts(ls) for n, ls in funcs.items() if n.startswith(("k_amd_fc_", "k_amd_cgemm_"))}
@@ -69,6 +90,7 @@ def report(disasm_text, source):
         "handoff_inv": None if ho is None else any(_mnemonic(a) == "buffer_gl1_inv" and _mnemonic(b) == "buffer_gl0_inv"
                                                    for a, b in zip(ho, ho[1:])),
         "hwid_reg": None if hw is None else any(re.search(r"\bHW_REG_HW_ID1\b", l) for l in hw),
+        "barrier_inv": {k: None if (ls := _lines(funcs, k)) is None else barrier_inv(ls) for k in WAITERS},
     }
 
 

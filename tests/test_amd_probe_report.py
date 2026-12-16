@@ -62,6 +62,7 @@ class T(unittest.TestCase):
     def test_absent_kernel_is_null(self):
         r = P.report(kernel("k_amd_other", ["s_endpgm"]), "linux")
         self.assertEqual((r["nt_bits"], r["nt_loads"], r["handoff_inv"], r["hwid_reg"]), (None, None, None, None))
+        self.assertEqual(r["barrier_inv"], {k: None for k in P.WAITERS})
         self.assertIsNone(r["kernels"]["k_amd_fc_sudot4<4>"])
         self.assertIsNone(r["kernels"]["k_amd_fc_iu8<8>"])
         self.assertIsNone(r["kernels"]["k_amd_cgemm_ring_mm"])
@@ -86,6 +87,36 @@ class T(unittest.TestCase):
     def test_hwid_reg_names_the_register(self):
         self.assertIs(P.report(DISASM, "linux")["hwid_reg"], True)
         self.assertIs(P.report(kernel("k_amd_hwid", ["s_getreg_b32 s0, hwreg(HW_REG_HW_ID)"]), "linux")["hwid_reg"], False)
+
+    def test_barrier_inv_needs_gl0_inv_between_wait_barrier_and_vector_load(self):
+        wait = ["s_sleep 1", "global_load_b32 v1, v0, s[0:1] glc", "buffer_gl1_inv", "buffer_gl0_inv", "s_waitcnt lgkmcnt(0)", "s_barrier"]
+        fence = ["buffer_gl1_inv", "buffer_gl0_inv"]
+        load = ["global_load_b128 v[0:3], v4, s[0:1]"]
+        cases = [
+            (wait + fence + load, True),
+            (wait + ["ds_load_b32 v1, v0"] + load + fence, False),
+            (wait + ["ds_load_b32 v1, v0", "s_barrier"] + fence + ["flat_load_b32 v1, v[2:3]"], True),
+            (wait + ["buffer_load_b32 v1, off, s[4:7], 0"], False),
+            (wait + ["global_load_b32 v1, v0, s[0:1] glc"] + fence, False),
+            (wait + ["s_load_b64 s[0:1], s[4:5], null"] + fence + load, True),
+            # the fence's own gl0_inv does not make the next barrier a wait, nor does a poll without an acquire
+            (wait + fence + load + ["s_barrier"] + load + ["s_sleep 1", "s_barrier"] + load, True),
+            # no wait barrier found: nothing shows the fence
+            (["s_sleep 1", "s_barrier"] + load, False),
+            (fence + ["s_barrier"] + load, False),
+            (wait[:-1] + fence + load, False),
+        ]
+        for body, want in cases:
+            self.assertIs(P.barrier_inv(body), want, body)
+
+    def test_barrier_inv_reports_each_waiter(self):
+        wait = ["s_sleep 1", "buffer_gl1_inv", "buffer_gl0_inv", "s_barrier"]
+        text = (kernel("k_amd_handoff", wait + ["buffer_gl1_inv", "buffer_gl0_inv", "global_load_b128 v[0:3], v4, s[0:1]"])
+                + kernel("k_amd_tape_step", wait + ["global_load_b32 v1, v0, s[0:1] glc"]))
+        r = P.report(text, "linux")["barrier_inv"]
+        self.assertEqual(set(r), set(P.WAITERS))
+        self.assertEqual(set(P.WAITERS), {"k_amd_handoff", "k_amd_tape_step", "k_amd_tape_mbox", "k_amd_tape_load", "k_amd_touch_read"})
+        self.assertEqual((r["k_amd_handoff"], r["k_amd_tape_step"], r["k_amd_tape_load"]), (True, False, None))
 
     def test_cli_writes_source(self):
         with tempfile.TemporaryDirectory() as d:
