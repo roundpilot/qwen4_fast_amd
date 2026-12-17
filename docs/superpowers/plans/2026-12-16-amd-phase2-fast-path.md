@@ -6,12 +6,19 @@
 
 **Revision 2 of this plan, 2026-12-16.** It answers Neon's review of revision 1 (`docs/superpowers/research/2026-12-16-neon-review-phase2-plan.md`: 11 critical, 15 important, 6 minor). Every finding was checked against the code or worked through. "Review dispositions" at the end lists what was rejected or narrowed.
 
-| Tasks | State |
+**Revision 3, 2026-12-17.** It adds the useful ideas of the open-source engine qwengine as our own designs, from the spec's revision 5 (techniques 22 to 28, rules K13 to K16, collectors C34 to C39, and its section 3C, which is the review).
+
+- **[Owner, 2026-12-17]** "Re-implement ideas, add to design/plan. Let's not copy any code." qwengine's code is a source of ideas only. No task below may copy, port or paste qwengine code, headers or tables, and no implementer needs to open its repository. Each task is written from our own design, so no Apache NOTICE is needed.
+- **New in Wave A:** Tasks 72, 73 and 74 (measures and model-free collectors). Decisions 13 to 15. One more shared step in the stage tasks.
+- **New in Wave B:** rows B28 to B34. B3, B9 and B18 are amended.
+- **Building is paused until the owner's first home run** (owner, 2026-12-16). Every task not built is written to be built at home, where host C++ runs.
+
+| Tasks | State (from the ledger) |
 |---|---|
-| 47 | Built on `amd/p2-t47` (`2ea2347..2620b2e`). Text below is as built |
-| 48 | Built on `amd/p2-t48` (`dbecdd9..ad017bc`, the fix round included). Text below is as built |
-| 47a, 48a | **Fix tasks on built code.** New in this revision. They run first |
-| 49 to 67, 69, 71 | Held until now. Rewritten below; build from this text only |
+| 47, 47a, 48, 48a, 58, 59, 60, 61, 63 | Built and merged in `amd/p2` (`2400265`), CI green. Text below is the brief they were built from; the task reports hold what differs |
+| 49 | Built and merged. One host test is red on g++ and MSVC: `test_exp_and_sincos_are_close_and_fixed` (pinned bits came from an emulation). It is fixed first at home |
+| 50 to 57, 62, 64 to 67, 69, 71 | Not built. Build from this text |
+| 72, 73, 74 | New in revision 3. Not built |
 | 68, 70 | Dropped. Prefill MoE and prefill QSA run through the decode kinds (decision 6) |
 
 The ledger is `.superpowers/sdd/2026-12-16-amd-phase2-fast-path/progress.md`. Signatures of built code are in `task-47-report.md` and `task-48-report.md` there.
@@ -20,13 +27,13 @@ The ledger is `.superpowers/sdd/2026-12-16-amd-phase2-fast-path/progress.md`. Si
 
 **Tech Stack:** C++17, HIP (ROCm 7.x, gfx1100, wave32), `sudot4` and IU8 WMMA builtins, Python 3.13 stdlib, GitHub Actions (`amd.yml`).
 
-**Spec:** `docs/superpowers/specs/2026-12-15-amd-novel-techniques.md`, revision 4 (rules K1 to K12 in 3A, section 3B, the [Call]s in 1.5, K1 and K5, verdicts in 6, collectors in 7). Parent: `docs/superpowers/specs/2026-12-14-amd-7900xtx-port-design.md` (floor in 2, rules 1 to 6 in 6.2, tolerances in 10.1, Gate B in 10.2, KV decision in 9). Verdict names: `docs/superpowers/plans/2026-12-15-amd-phase1b-collectors.md`, Task 45. Repo rules: `AGENTS.md` section 7.
+**Spec:** `docs/superpowers/specs/2026-12-15-amd-novel-techniques.md`, revision 5 (rules K1 to K16 in 3A, section 3B, the qwengine review in 3C, the [Call]s in 1.5, K1 and K5, verdicts in 6, collectors in 7). Parent: `docs/superpowers/specs/2026-12-14-amd-7900xtx-port-design.md` (floor in 2, rules 1 to 6 in 6.2, tolerances in 10.1, Gate B in 10.2, KV decision in 9). Verdict names: `docs/superpowers/plans/2026-12-15-amd-phase1b-collectors.md`, Task 45. Repo rules: `AGENTS.md` section 7.
 
 **Base:** branch `amd/p1b` at `9766ca2` (collectors, CI green). Integration branch `amd/p2`. One branch per task, `amd/p2-t<N>`. Engine edits are anchored by function name, not line number: the numbers move after Task 62. Fixes made on `amd/p1b` after day one are merged into `amd/p2` before the M1 home runs. Never push to `main`. This document lives on `amd/7900xtx-design`.
 
 ## Waves and milestones
 
-- **Wave A (Tasks 47 to 71): build now.** Every outcome of the home and day-one runs needs these. No task reads a measured number.
+- **Wave A (Tasks 47 to 74): build first.** Every outcome of the home and day-one runs needs these, or they are collectors that need no fast-path kernel. No task reads a measured number.
 - **Wave B: waits.** Each row of the decision table names the verdict that picks it.
 - **M1:** one token through all 40 layers on the fast path, from a reference snapshot, inside the trace tolerances. After Task 63.
 - **M2:** speculative rounds. Gate A inside the fast path. After Task 67.
@@ -57,6 +64,8 @@ The ledger is `.superpowers/sdd/2026-12-16-amd-phase2-fast-path/progress.md`. Si
 - No number from CI is a performance result. Only saved home logs under `benchmarks/a2a_rx7900xtx_heretic_v3/` are quoted.
 - Python is stdlib only. Code comments are one line. Commit messages are plain, no attribution lines.
 - Network: `127.0.0.1` only. Never contact 172.27.48.154. No ping or scan.
+- qwengine is a source of ideas only (owner, 2026-12-17). No code, header or table of it is copied, ported or pasted. Nobody fetches its repository for a task here.
+- A proposal source that remembers an earlier request is off by default and is named in every result line (rule K15). What is drafted never depends on a clock (rule K16).
 
 ## Design decisions this plan settles
 
@@ -176,6 +185,18 @@ The spec's 825 to 910 tok/s assumes 240 stages per pass; its unfused case has 48
 - **Types:** Task 48a adds IQ3_S, the type most likely to sit beside IQ3_XXS. IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M stay refused at load, by tensor name and type, before any allocation. The owner's `check-model` output for both files is read before Task 62 merges; a type outside the set gets its `fp_dec_blk` case then (B25).
 - **DFlash2 does not wait for R9.** M2 cannot test Gate A without a drafter, and the reference's drafter is the only one a replay can check. If R9 says drop before Task 64 starts, stop and ask the owner. Verify, trees, commit and lazy commit serve MTP too.
 
+**13. Bytes and rate per stage (rule K13).** Bytes per token were the only measure. Now every kind declares the bytes its stage reads and writes, and `fpk` prints its rate.
+
+- `fp_bytes_<kind>(const FpCase&)` counts weights at file width, state and KV. Scratch is not counted.
+- The rate is measured cold. A stage that runs twice on the same weights reads them from the 96 MiB cache. So the pass cycles the stage's weight pointers through copies that total at least 512 MiB, with `fp_relocate`. The stream baseline reads the same copies.
+- Per kind at T = 1 and 8: `gbs` is bytes over stage time; `gbs_net` takes off the time of an empty stage on the same grid; `bw_share` is `gbs_net` over the stream rate. Classes: `ok` at 0.90 or more, `work` from 0.75, `miss` under 0.75 (assumed bars; spec technique 22).
+- It is a result, never part of `pass`.
+- **Tiling is free, the chain is not (rule K14).** B28 may change rows per task, unrolling and the decode form per shape. It may not change a column order, a sub-block order or a tree. Every such change keeps the bits of `fp_row_chain`.
+
+**14. KV modes.** Modes 1 (INT8) and 2 (INT4) are Wave A, as decision 1 says. Mode 3, `int4h`, is the rotated 4-bit form of spec technique 24. It exists only if B30 is built. The default profile stays 512K with INT8. The arithmetic replay against the reference stays in modes 1 and 2, because a reference snapshot cannot be loaded in mode 3. `fp_kv_pick` never picks mode 3 by itself: it is chosen with `--kv int4h` only.
+
+**15. Side stages.** Wave A's launcher runs stages in program order on one stream. The program's `dep[]` already says which stages are independent. Whether a second stream is worth using is measured first, model-free (Task 73). The two-stream launcher is B29. The tape (B1) needs nothing for this: it runs any stage whose dependencies are done.
+
 ## Review Focus
 
 Most likely first. Each has a pinning test in the named task.
@@ -210,10 +231,14 @@ New, under `csrc/amd/fast/` unless a path is given.
 | `fast_path.hpp` | host class `FastPath`, the seam's target | 62, 66, 71 |
 | `fp_draft.hpp`, `fp_commit.hpp` | drafter and selectors; commit and lazy commit | 64, 65 |
 | `fp_pf_gdn.hpp` | the GDN chunk form | 69 |
+| `fp_bw.hpp` | bytes and rate per stage (rule K13) | 72 |
+| `csrc/amd/checks_streams.hpp`, `csrc/amd/checks_vmm.hpp` | selftest checks `streams` (C35) and `vmm` (C39) | 73 |
 
 Changed: `csrc/engine_iq.cu` (Tasks 62, 66, 71 only, all inside `#ifdef Q4_AMD_HIP`), `csrc/amd/arith_host.hpp` (48a), `csrc/amd/snap_trace.hpp`, `csrc/amd/defaults_amd.hpp` and `csrc/amd/checks_paging.hpp` (59), `csrc/amd/selftest_amd.cpp` (47, 61), `tools/amd/trace.py` (60), `tools/amd/run.py` and `docs/amd/HOME_RUNS.md` (63), `.github/workflows/amd.yml` (47, 62).
 
-**Every stage task (51 to 57, 64, 65, 69) also modifies:** `fp_stubs.hpp` (deletes its own lines), `csrc/amd/checks_fp.hpp` (fills its own rows) and, if it needs a buffer, its own group in `fp_types.hpp`'s scratch list. Lines and rows are separated by blank lines, so merges do not collide. None edits `fp_launch.hpp`.
+Changed in revision 3's tasks: `csrc/amd/checks_fp.hpp`, `tools/amd/probe_report.py` (72; `amd.yml` only if its probe step names kernels one by one, which the task reports); `csrc/amd/selftest_amd.cpp`, `tests/amd/test_selftest_cli.sh` (73); `tools/amd/offline.py` (74); `tools/amd/run.py` and `tests/test_amd_run_subcommands.py` (72, 73 and 74, one function and one test class each).
+
+**Every stage task (51 to 57, 64, 65, 69) also modifies:** `fp_stubs.hpp` (deletes its own lines), `csrc/amd/checks_fp.hpp` (fills its own rows, the `bytes` hook included once Task 72 has merged) and, if it needs a buffer, its own group in `fp_types.hpp`'s scratch list. Lines and rows are separated by blank lines, so merges do not collide. None edits `fp_launch.hpp`.
 
 ## Shared interfaces (Tasks 47 and 47a define them; every later task uses them)
 
@@ -295,7 +320,10 @@ FP_WRAPPER(<kind>)   // template <int W> __global__ k_amd_fp_<kind>(const FpCtx*
 - **Flags (AMD build):** `--amd-path ref|fast`; `--amd-follow <dir>` (a step's input ids come from that directory's `steps.jsonl`); `--amd-window <T>` (with `--amd-follow`: tokens run as verify windows of T, each followed by a commit of all T; one `tf` record per token with its top 64); `--amd-tree <spec>` (with `--amd-window`: the window uses that 8-node parent list); `--trace-sel`; `--trace-draft`; `--amd-sel-from <dir>` (QSA selection is read from that trace's `sel.bin`; fast only).
 - **Fast-mode refusals:** `--trace-u`, `--trace-router`, `--trace-tree-experts`, `--dump-idx` and `--pf-elide-last` are argument errors with `--amd-path fast` until a Wave B task builds them.
 - **Engine lines:** `[fast] vram_need_mib=<n> vram_budget_mib=<n> budget_src=dxgi|hip kv=<mode> kv_reason=<r>` before allocation; `[fast] vram_used_mib=<n> stages_per_step=<n>` after load; `[fast] max_launch_ms=<x>` at exit.
-- **`fpk` metrics:** per kind `max_ulp`, `q_flips`, `invariant`, `max_launch_ms`, `tmac_s` where the kind has a `macs` hook (C33), `stage_us` (C1), `gdn_core_ms` at T = 8, 32, 64 (C14's time).
+- **`fpk` metrics:** per kind `max_ulp`, `q_flips`, `invariant`, `max_launch_ms`, `tmac_s` where the kind has a `macs` hook (C33), `stage_us` (C1), `gdn_core_ms` at T = 8, 32, 64 (C14's time). From Task 72, per kind at T = 1 and 8 where it has a `bytes` hook: `bytes`, `empty_us`, `stream_gbs`, `gbs`, `gbs_net`, `bw_share`, `bw_class` (C34).
+- **Selftest checks added:** `streams` (C35) and `vmm` (C39), both in `day-one`.
+- **Offline verbs added:** `kvrot` (C36), `trim` (C37), `rowset` (C38).
+- **Reserved for Wave B, not parsed in Wave A:** `--kv int4h` (B30), `--df-cost <file>` (B31), `--df-ctx-rows <n>` (B32), `--kv-paged` (B33), `--amd-streams 1|2` (B29).
 
 ---
 
@@ -434,7 +462,7 @@ Each task creates its header and `tests/amd/test_<header>.cpp`. It also modifies
 
 - [ ] **Step 1: Write the failing tests** listed in the task's row, plus `test_ref_is_batch_invariant` (token 0 in every slot of T = 2, 4, 8, 9, 16, 64, and in slots 0, 63, 64 and 129 of a 130-token chain, equals T=1, bit for bit), `test_tree_node_equals_its_chain` where the row says "tree", and `test_grid_is_fp_grid` (the header decodes `task` as the contract says).
 - [ ] **Step 2: Push; `host-cpp` fails.**
-- [ ] **Step 3: Implement** `fp_ref_<kind>`, `fp_<kind>_wg`, `fp_fill_<kind>`, `fp_out_<kind>` and the wrappers, mirroring the named reference kernels (decision 2).
+- [ ] **Step 3: Implement** `fp_ref_<kind>`, `fp_<kind>_wg`, `fp_fill_<kind>`, `fp_out_<kind>`, `fp_bytes_<kind>` (decision 13; with a test that it equals the bytes the host reference touches in weights, state and KV) and the wrappers, mirroring the named reference kernels (decision 2). Shapes and the type are template constants of each body where the kind has one shape (rule K14).
 - [ ] **Step 4: CI green**, zero scratch for every new wrapper; the VGPR count of the `W = 8` wrappers goes in the task report.
 - [ ] **Step 5: Commit** `git commit -m "Add fast-path <name> stages"`.
 
@@ -450,7 +478,7 @@ Each task creates its header and `tests/amd/test_<header>.cpp`. It also modifies
 
 Notes that decide something:
 
-- **52.** `GDN_CORE` keeps the recurrence grid. Stripe 0 of each head writes that head's window rows. Decision 10 is its contract.
+- **52.** `GDN_CORE` keeps the recurrence grid. Stripe 0 of each head writes that head's window rows. Decision 10 is its contract. The step, the fold of pending rows and (in Task 65) `CM_GDN` call one inline function, `Q4AMD_FN void fp_gdn_col(float* row, const float* k, float v, float beta, float decay)`, for a column's decay, dot and update (rule K5, revision 5). Add `test_fold_step_and_commit_share_fp_gdn_col`: the three paths give equal bits on 4,096 random columns. If the built reference splits the column differently, keep its operation order and report the signature used.
 - **54.** `QSA_SCORE` makes one pass over the committed keys for the tile's queries, then scores `spec_gk`. `QSA_PICK` is a radix select over the query's score row: histogram passes on the float bits, then one pass in index order.
 - **56.** In logit mode the stage writes `d_sample_logits` and the engine then runs its own `k_logits_topk64_stage1` and `stage2`, unchanged, so sampling and rejection sampling keep their exact code. This is the GEN_S fix: a temperature-0 `GEN_S` request no longer pays for logits and a top 64.
 
@@ -695,19 +723,148 @@ Tests: `test_state_close_to_sequential` (relative difference at most 1e-4 agains
 - [ ] **Step 5: Commit** `git commit -m "Add fast-path prefill to the seam"`.
 - [ ] **Step 6 (home, M3), in order:** `fast-kernels`; `fast-prefill`; `gate-a --path fast` (full board with 128K, 246K and 500K); `fast-replay`; `gate-b --path fast`; `h2h` run 1. Expected: Gate A 0 mismatches; `compare` passes; Gate B within 2 problems of the reference per suite and at least 148/164 on the IQ3_XXS track. Speeds are reported against the floor table with their logs.
 
+### Task 72: Bytes and rate per stage in `fpk` (CI, then home; after 47a)
+
+Collector C34, rule K13, decision 13. Built before the stage tasks, so each of them fills its own `bytes` hook.
+
+**Files:** Create `csrc/amd/fast/fp_bw.hpp`, `tests/amd/test_fp_bw.cpp`. Modify `csrc/amd/checks_fp.hpp`, `tools/amd/probe_report.py`, `tests/test_amd_probe_report.py`, `tools/amd/run.py` (`cmd_fast_kernels` only), `tests/test_amd_run_subcommands.py`.
+
+**Interfaces:**
+
+- `FpKindInfo` gains `uint64_t (*bytes)(const fp::FpCase&)`, null when not counted. Every row gets a null until its stage task fills it.
+- `fp_bw.hpp`: `struct FpBw { double gbs, gbs_net, share; bool ok; };` and `Q4AMD_FN FpBw fp_bw(uint64_t bytes, double stage_us, double empty_us, double stream_gbs)`; `ok` is false when the net time is not positive. `inline const char* fp_bw_class(double share)` returns `ok`, `work` or `miss` at 0.90 and 0.75. `inline int fp_bw_copies(uint64_t bytes, uint64_t free_bytes)`: copies of the stage's weights so that they total at least 512 MiB, at most half of free VRAM, at least 2.
+- Device: `k_amd_fp_bw_stream` (128-bit loads over one copy, XOR-folded so the loads are kept) and `k_amd_fp_bw_empty` (the same grid, returns at once). Both zero scratch.
+- `fpk`: for each kind with a `bytes` hook, at T = 1 and 8: build the case, make the copies, run the stage once per copy with the weight pointers moved by `fp_relocate`, and take the median stage time; then the empty kernel on the same grid, then the stream kernel over the same copies. Metrics as in "Shared formats".
+- `k_amd_fp_probe_tab16`: a 16-entry code table held in two 64-bit registers, selected by shift and mask. `probe_report.report` gains the key `has_vperm`: whether `v_perm_b32` appears in that kernel's listing. It is recorded for B28, not judged.
+- `fast-kernels`: `results.bw` lists the kinds by lost time (`stage_us - bytes / stream_gbs`), largest first, and the verdict `bw` is `miss` if any kind is `miss`, else `work` if any is `work`, else `ok`; `no_data` when no kind has a hook. It never changes `status`.
+
+- [ ] **Step 1: Write the failing tests**
+
+```cpp
+void test_bw_net_takes_off_the_empty_stage();       // 10 MB in 20 us with 4 us empty: gbs 500, gbs_net 625
+void test_bw_not_ok_when_net_time_is_not_positive();
+void test_bw_classes_at_0p75_and_0p90();            // 0.749 miss, 0.75 work, 0.90 ok
+void test_bw_copies_pass_512_mib_and_fit();         // 9.6 MB stage: 56 copies; capped at half of free VRAM; never under 2
+void test_null_bytes_hook_is_not_counted();
+```
+
+```python
+class FastBw(EngineBase):
+    def test_fast_kernels_lists_kinds_by_lost_time(self):
+    def test_fast_kernels_bw_miss_does_not_fail_the_run(self):     # bw_class miss -> status ok, verdict bw == "miss"
+    def test_fast_kernels_bw_no_data_without_hooks(self):
+class Probe(unittest.TestCase):
+    def test_report_has_vperm_true_and_false(self):
+```
+
+- [ ] **Step 2: Push; `host-cpp` and `python` fail.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: CI green.** The two new kernels and the probe show zero scratch.
+- [ ] **Step 5: Commit** `git commit -m "Report bytes and rate per stage in fpk"`.
+- [ ] **Step 6 (home, with M1):** `fast-kernels`. Read `results.bw` beside `stage_us`. The numbers go to B5 and B28.
+
+### Task 73: Checks `streams` and `vmm` (CI, then home; parallel)
+
+Collectors C35 and C39. Both are model-free and run in `day-one`.
+
+**Files:** Create `csrc/amd/checks_streams.hpp`, `csrc/amd/checks_vmm.hpp`. Modify `csrc/amd/selftest_amd.cpp` (two includes and two rows of the check table), `tests/amd/test_selftest_cli.sh`, `tools/amd/run.py` (`cmd_day_one` and `_DAY_ONE` only), `tests/test_amd_run_subcommands.py`, `docs/amd/HOME_RUNS.md` (the `day-one` line names the two checks).
+
+**Interfaces:**
+
+- `static Res streams(Ctx& x)`. It reuses `Strm`, `Evt` and `Graph` of `selftest_amd.cpp`, as R2 does. Kernels: `k_amd_streams_read` (streams a slab; the grid is given) and `k_amd_streams_spin` (one workgroup, bounded arithmetic for about 2 ms). Two slabs of 256 MiB.
+  - Half-width pair: both kernels at `occ_grid / 2`, each on its own slab. `serial_ms` on one stream; `two_ms` on two streams with one fork and one join event. `overlap = serial_ms / two_ms`.
+  - Narrow beside full: `full_ms`, `narrow_ms`, `both_ms`. `narrow_hidden = 1 - (both_ms - full_ms) / narrow_ms`.
+  - Event cost: 1,000 fork and join pairs around empty kernels against the same launches on one stream: `pair_us`.
+  - The half-width pair again through `hipStreamBeginCapture` and `hipGraphLaunch`: `graph_overlap`, `graph_us` per launch against `direct_us`.
+  - `equal`: the XOR folds match in every form. Medians of 20 runs. `max_launch_ms`.
+  - `meets_1p5x`, `meets_hidden_0p8`, `meets_pair_20us`, `graph_ok` (`graph_overlap >= 1.5` and `graph_us <= direct_us`).
+  - `pass` is `equal` and no launch over 250 ms.
+- `static Res vmm(Ctx& x)`. The four calls (`hipMemAddressReserve`, `hipMemCreate`, `hipMemMap`, `hipMemSetAccess`) and their release calls are looked up by name at run time in the loaded HIP runtime (`GetProcAddress` on Windows, `dlsym` elsewhere), with our own declarations. So the check builds against any SDK.
+  - `supported` is false, with `reason`, when a symbol is missing or a call returns not-supported. That is a result: `pass` stays true.
+  - Otherwise: reserve 6 GiB of addresses; find `granularity`, the smallest of 64 KiB, 2 MiB and 32 MiB that `hipMemCreate` accepts; map 64 steps of 32 MiB, timing each (`grow_ms_p50`, `grow_ms_p99`); a kernel writes a pattern across each boundary and a second kernel reads it back (`equal`); the base address is read before and after (`addr_stable`); a mapped 256 MiB span streams against a plain `hipMalloc` slab (`stream_ratio`); unmap and release, then `usage_returned` from DXGI (null off Windows).
+  - `meets_all`: `supported`, `equal`, `addr_stable`, `stream_ratio >= 0.97`, `grow_ms_p99 < 20`, and `usage_returned` not false.
+  - It allocates 2 GiB at most and frees it. `pass` is false only on unequal data, a moved address or a launch over 250 ms.
+- `day-one`: both checks join the selftest list. `_DAY_ONE` gains `("streams", "streams", ...)` as keep only when `meets_1p5x`, `meets_hidden_0p8` and `meets_pair_20us` all hold; `("streams_graph", "streams", "graph_ok")`; `("vmm", "vmm", "meets_all")`. A selftest without the checks gives `no_data`, as for the others.
+
+- [ ] **Step 1: Write the failing tests.** CLI: `streams` and `vmm` are listed, print one JSON line each, and refuse without a device.
+
+```python
+class DayOneR3(EngineBase):
+    def test_day_one_runs_streams_and_vmm(self):
+    def test_streams_keep_needs_overlap_hidden_and_pair(self):    # any one false -> drop
+    def test_streams_graph_is_its_own_verdict(self):
+    def test_vmm_unsupported_is_drop_not_a_failed_run(self):
+    def test_old_selftest_gives_no_data_for_both(self):
+```
+
+- [ ] **Step 2: Push; `hip-selftest` and `python` fail.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: CI green,** zero scratch for the new kernels.
+- [ ] **Step 5: Commit** `git commit -m "Add the streams and vmm checks"`.
+- [ ] **Step 6 (home, first session):** `day-one`. The verdicts `streams`, `streams_graph` and `vmm` pick B29 and B33.
+
+### Task 74: Offline measures `kvrot`, `trim` and `rowset` (local, then home; parallel)
+
+Collectors C36 (its offline half), C37 and C38. Python stdlib only. They read what the reference path writes, so they need no fast-path kernel.
+
+**Files:** Modify `tools/amd/offline.py`, `tests/test_amd_offline.py`, `tools/amd/run.py` (`cmd_offline` only), `tests/test_amd_run_subcommands.py`.
+
+**Interfaces:**
+
+- `had256(v)`: 256 floats in place. Eight stages, half-width 1, 2, 4 to 128; in each stage the pairs `(i, i + h)` in ascending `i`; each result rounded to FP32 with `_f32`; then every value times 1/16. This order is the contract B30's `fp_had256` must copy.
+- `kv_rot(snapshot_path, sample=4096, seed=0)`: reads the header with `trace.read_snapshot_header` and refuses a snapshot whose KV mode is not BF16. It samples K and V rows of one head (256 values) across layers and positions. Each row is quantised three ways by the reference's rule (blocks of 32; scale `amax / 7` or `amax / 127`; round to nearest even; clamp to 7 or 127): INT4, INT4 after `had256` (and rotated back after dequantising), INT8. Returns per plane (`k`, `v`) the median and p99 relative RMS error of each, `ratio = int4h / int4` on the medians, and the verdict `kvrot`: `keep` when one plane's ratio is at most 0.85 and neither is above 1.0; `no_data` under 1,024 rows.
+- `trim_sim(records, cost, folds=None)`: `cost` is `{"t1_ms", "t8_ms", "draft_ms", "commit_ms"}`. `step[n]` is `(t8_ms - t1_ms) / 7` for every n (linear; assumed). `rate` is the log's tokens per round over the full round time. Trees are rebuilt from the candidate rows as `build_union` does, adding a node only while its path probability is at least `rate * step[n]`. Accepted tokens come from `verify`. Greedy rounds only. Returns tokens per millisecond for the full tree and the trimmed one, `gain`, mean nodes, and the verdict `trim` at 3%, per domain.
+- `rowset(records, steps, sizes=(4096, 32768, 98304), ctx_cap=512, static="ids")`: for each S, the fixed part is ids below S (or the S most frequent of the fit fold with `static="freq"`, which is the old shortlist). Four arms: fixed only; plus up to `ctx_cap` most recent distinct context ids outside it; plus the previous verify's top 64; plus both. Per arm `lost_share` as `shortlist_coverage` counts it. `recovered_share` is the fixed-only loss minus the with-context loss at S = 98,304. Verdicts: `rowset_ctx` keep at `recovered_share >= 0.005`; `rowset_small` keep with the smallest S whose best arm has `lost_share <= 0.0065`, named in the result. `shortlist_coverage` stays as it is.
+- CLI verbs `kvrot`, `trim` (with `--cost <json>`) and `rowset`.
+- `cmd_offline`: one more reference run, `--kv bf16 --max-seq 32768` on the 16K prompt with `--snap-save`, then `kvrot`; one `--profile-step` run whose T=1, T=8, draft and commit times are parsed into the cost file, then `trim` on code and chat; `rowset` on the code and chat logs it already writes. The four new verdicts join `verdicts`. A missing log is `no_data` for its verb, as now.
+
+- [ ] **Step 1: Write the failing tests**
+
+```python
+class KvRot(unittest.TestCase):
+    def test_had256_twice_is_identity_within_2_ulp(self):
+    def test_had256_of_one_spike_is_flat(self):                 # e_0 -> 256 values of 1/16
+    def test_rotation_helps_a_spiky_row_and_not_a_flat_one(self):  # ratio < 0.85 on one outlier per block; about 1.0 on uniform noise
+    def test_quant_rule_matches_reference(self):                # amax/7, ties to even, clamp, zero row
+    def test_refuses_a_non_bf16_snapshot(self):
+    def test_no_data_under_1024_rows(self):
+class Trim(unittest.TestCase):
+    def test_zero_cost_keeps_the_full_tree(self):
+    def test_high_cost_trims_to_the_first_node(self):
+    def test_gain_on_low_acceptance_rounds_and_none_on_full_accepts(self):
+    def test_sampled_rounds_are_skipped(self):
+class RowSet(unittest.TestCase):
+    def test_context_rows_recover_an_out_of_head_id(self):
+    def test_cap_keeps_the_most_recent_512(self):
+    def test_s_98304_fixed_only_equals_c18_count(self):         # misses == accepted ids at or past 98,304 outside the tail
+    def test_freq_static_at_4096_equals_shortlist_coverage(self):
+    def test_smallest_passing_s_is_named(self):
+class OfflineR3(EngineBase):
+    def test_offline_adds_the_bf16_snapshot_run_and_kvrot(self):
+    def test_offline_parses_profile_step_into_the_cost_file(self):
+    def test_offline_missing_snapshot_is_no_data_for_kvrot_only(self):
+```
+
+- [ ] **Step 2: Run** `python -m unittest tests.test_amd_offline tests.test_amd_run_subcommands -v`. Expected: FAIL.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `python -m unittest discover -s tests -v`. Expected: OK but the known errors.
+- [ ] **Step 5: Commit** `git commit -m "Add the kvrot, trim and rowset offline measures"`.
+- [ ] **Step 6 (home, with the reference path):** `offline`. The verdicts `kvrot`, `trim`, `rowset_ctx` and `rowset_small` pick B30, B31 and B32.
+
 ## Order and parallel work
 
 | Group | Tasks | Notes |
 |---|---|---|
 | 0, side by side | 47a, 48a | both cut from `amd/p2-t48`; no file in common |
 | 1 | 49 | needs 47a and 48a |
-| 1, side by side | 58, 61 (after 47a); 59, 60 (from the start); 63 (after 60) | nothing in common |
-| 2, side by side after 49 | 50, 51, 52, 53, 54, 55, 56, 57 | share only their own lines of `fp_stubs.hpp`, `checks_fp.hpp` and the scratch list |
+| 1, side by side | 58, 61 (after 47a); 59, 60 (from the start); 63 (after 60) | nothing in common. All built |
+| 1b, side by side, first at home | 72, 73, 74 | cut from `amd/p2`. They share `tools/amd/run.py` and `tests/test_amd_run_subcommands.py`, one function and one test class each; 72 and 73 share no C++ file (`checks_fp.hpp` against `selftest_amd.cpp`). 72 merges before group 2 starts |
+| 2, side by side after 49 and 72 | 50, 51, 52, 53, 54, 55, 56, 57 | share only their own lines of `fp_stubs.hpp`, `checks_fp.hpp` and the scratch list |
 | 3 | 62 | the only task editing `engine_iq.cu` in M1; then the M1 home runs |
 | 4, side by side | 64, 65, 69 | 65 after 52, 53 and 57 |
 | 5, chain | 66, 67, then 71 | `engine_iq.cu`, `fp_program.hpp`, `fast_path.hpp` |
 
-Up to eight implementers in group 2 and three in group 4. Only Tasks 62, 66 and 71 touch `engine_iq.cu`, and they run one after another.
+Up to three implementers in group 1b, eight in group 2 and three in group 4. Only Tasks 62, 66 and 71 touch `engine_iq.cu`, and they run one after another. Tasks 73 and 74 block nothing in Wave A; only their verdicts are waited for, by Wave B.
 
 ## Wave B: decision table
 
@@ -717,13 +874,13 @@ A row is built only when its verdict arrives. `no_data` never builds; the run is
 |---|---|---|---|
 | B1 | R1b (`risk`): zero aborts, resets and checksum errors, no step over 50 ms | Build the tape launcher (task below). It becomes the decode harness | The standalone launcher stays (D1(b)). HumanEval and raw are restated from R1's launch cost times the stage counts of decision 7. B3, B4 and B17 are dropped (spec 3B) |
 | B2 | `handoff`; `fresh` | `handoff` keep: rule K7's form in B1 (one acquire, then plain loads, 128-bit loads included). `fresh` keep: fresh scratch blocks as an option, judged again on round time | `handoff` drop or `no_data`: every shared load in B1 is a per-word device-scope load, as the built tape does |
-| B3 | `n2` (R1m: p99 under 100 us, p99.9 under 120 us, zero stale reads, zero aborts) and R3a, after B1 | Round train with the host mailbox: draft, verify, accept and commit on one tape; `mbox_*` with `DeviceSysAtomics` on every call; one request outstanding; layer 0 double-buffered | Two syncs per round stay. A VRAM PLE row cache only on the owner's word |
+| B3 | `n2` (R1m: p99 under 100 us, p99.9 under 120 us, zero stale reads, zero aborts) and R3a, after B1 | Round train with the host mailbox: draft, verify, accept and commit on one tape; `mbox_*` with `DeviceSysAtomics` on every call; one request outstanding; layer 0 double-buffered. The accept stage writes `n_pending`, `pend_buf` and `pend_path` to a device word that `GDN_CORE` reads after its acquire (rule K5, revision 5); test: the tape's state equals the host-carried form, bit for bit | Two syncs per round stay. A VRAM PLE row cache only on the owner's word |
 | B4 | `n1_tape` (25% less wall time at 192 workgroups); `n1_touch` (1.3x); router recall at least 80% | LOAD tasks on the tape: own-tile form on `n1_tape`; touch form on `n1_touch` (not with B10); the expert predictor only with recall | Not built |
 | B5 | `stage_us` from `fast-kernels` and `fast-smoke` (C1) | At most 5 us: merges below ten per GDN layer, one per task, each judged on round time; every one re-reads weights or narrows a stage ("Not settled", item 1). Between 5 and 8: the same, and the owner sees the restated round | Above 8 us: the decode floors are restated before more decode work |
 | B6 | `fewcol` (best exact primitive at 6.4 T MAC/s useful, 4 columns) | In bursts and prefill, experts with 8 or fewer tokens go to `fp_rows_c8`, the rest to `w16` (rule K9) | Bursts keep `w16` tiles for every expert; the peak floor is restated |
 | B7 | `lut` (1.10x in-register decode) | A pre-signed 16 KiB LDS table variant of `fp_rows_c8` for IQ3_XXS; test: bits equal `fp_row_chain` | Not built |
 | B8 | `dot2acc` and `k9_dot2`, both keep | dot2acc chains in `fp_rows_c8`, mul and add per column as Task 36 found; test: bits equal the `sudot4` body | Not built. Either one alone is a drop |
-| B9 | `exact_prefill_goal`, with `nongemm_ms` from `fast-prefill` (C31, bar 25.5 ms per 2K chunk) | `stretch`: tune `w16` (rules K1 to K3); a prefill `MOE_GU` with the LDS-held intermediate and longest-first queues; a one-split prefill attention; then `PF_GDN_*`, all against 25.5 ms. Each keeps decode's bits or is judged by `fast-prefill`. `gemm_go_10` keep counts only if `nongemm_ms` is at most 17 | `short`: the prefill floor is restated to the measured rate and the owner decides. `stop`: the same, with the WMMA peak. No lossy arm is taken |
+| B9 | `exact_prefill_goal`, with `nongemm_ms` from `fast-prefill` (C31, bar 25.5 ms per 2K chunk) | `stretch`: tune `w16` (rules K1 to K3); a prefill `MOE_GU` with the LDS-held intermediate and longest-first queues; a one-split prefill attention; then `PF_GDN_*`, all against 25.5 ms. For `PF_GDN_PREP`: one prepare per key head serving its two value heads, and chunk stripes sized to stay in the 96 MiB cache (spec 3C; prefill only, judged by `fast-prefill` and Task 69's 1e-4 bound). Each keeps decode's bits or is judged by `fast-prefill`. `gemm_go_10` keep counts only if `nongemm_ms` is at most 17 | `short`: the prefill floor is restated to the measured rate and the owner decides. `stop`: the same, with the WMMA peak. No lossy arm is taken |
 | B10 | `f16_arm` (1.10x the int8 form); `k9_f16`; `ring` | The FP16-activation prefill arm with the per-tile overflow guard, then a Gate B run that must hold 148. With `k9_f16` drop the primitive is fixed per tensor. `ring` keep: the ring variant | Not built |
 | B11 | `n8` (R11c within rate, second pass under 5%), then overflow under 2% (C12) on real keys from `--dump-idx` | Threshold-carry in `QSA_SCORE` and `QSA_PICK`: cap 4,096, overflow takes the full pass, all window tokens use the committed threshold; test: equals `topk512_exact` for any `t0` | The full exact pass stays |
 | B12 | `overlap` (C30) and `sel_overlap` from `fast-replay`: median overlap with the reference's bin rule | 90% or more: the [Call] stands | Under 90%: the owner is told before Phase 3; the needle test and long-context Gate B decide. If they fail: the bin rule of spec 1.5 as one host function and the `QSA_PICK` body |
@@ -732,7 +889,7 @@ A row is built only when its verdict arrives. `no_data` never builds; the run is
 | B15 | `n5` (hashes and first-token logits equal), then C13 (prefill, decode, second prefill) | Layer-39 elision per token in `fp_build_prefill`; off for logprobs and echo | Not built |
 | B16 | `union` (3% more tokens per ms on code or chat) | Union-priced term in `DF_SELECT`; drafts only | Not built |
 | B17 | `anchor` (0.30 on code or 0.50 on chat at K = 4), after B1 | Draft under the verify tail | Not built |
-| B18 | `shortlist` (0.65% or less); `tree-log` oracle (5% or more on code); `miss_depth_hist`; C18 (under 1% of rounds) | Shortlist head in `DF_HEAD`; a trained re-rank head (its own plan); a top-20 head; the compact 98,304-id head stays | Each not built; C18 over 1%: the full head, +0.165 GiB |
+| B18 | `tree-log` oracle (5% or more on code); `miss_depth_hist` | A trained re-rank head (its own plan); a top-20 head. The shortlist head and C18 moved to B32 in revision 3 | Each not built |
 | B19 | `ntload`; `phase`; C33 `tmac_s` | Nontemporal loads for once-per-step weight streams in `fp_prod.hpp`; expert start phases; a lane-order repack inside the block, with its own decode and a bits-equal test | Not built |
 | B20 | `affinity`; `setprio`, then the C9 sweep (10% more T MAC/s) | Shader-array affinity for `MOE_GU` by expert; priority ping-pong | Not built |
 | B21 | `n4` (15% over IU8 on streamed data) | Nibble-split IU4 for the Q4_0 drafter and 4-bit KV attention | Not built |
@@ -742,6 +899,13 @@ A row is built only when its verdict arrives. `no_data` never builds; the run is
 | B25 | `check-model` PLE type; `classes` | PLE type Q4_0: the host loader's `PLE_FMT_Q4_0` (old Task 17); the fast kernel already reads it. A dense type outside Task 48a's set (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M): its `fp_dec_blk` case and tests | Nothing |
 | B26 | `primeq`: IU8 WMMA or `sudot4` differs from the host | | A failed check. Stop and tell the owner: decision 3 rests on it |
 | B27 | `frames` `safe_ms` and `event_flush_ms` | Launch length for the tape and for merged prefill groups is at most `safe_ms`. The event flush replaces prefill's per-layer sync only if a run with it shows no group over 250 ms | Under 16 ms: one layer per sync stays in prefill |
+| B28 | `bw` from `fast-kernels` (C34): a kind in class `miss` or `work`, largest lost time first | One lever per kind and commit, in `fp_dec.hpp`, `fp_prod.hpp` and the kind's header: the two-register table for 16-entry codes (`fp_dec_tab16`); shape and type as template constants; rows per task in `fp_grid` swept at home (`fpk --rows <n>`); a variable permute only if `has_vperm`. Tests: `test_tab16_equals_fp_dec_blk` (every code, IQ4_NL and IQ4_XS), bits equal `fp_row_chain`, `test_grid_matches_contract` updated with the new rows per task, zero scratch. A lever is kept at 5% more `gbs_net` for its kind and twice the run-to-run noise | Every kind `ok`: nothing. A lever under 5%: reverted |
+| B29 | `streams` keep (Task 73: overlap 1.5x, narrow hidden to 80%, 20 us or less per pair). Matters only while the standalone launcher is the harness, so first if B1 drops | `fp_side_mark(FpStage*, int n, uint8_t* side)` in `fp_program.hpp`: a stage is a side stage when no later main-chain stage before its join depends on it; in Wave A's programs that is `PLE_KV`, the commit stages beside the next draft, and `DF_CTX`'s product stage for all window nodes (its store stage waits for the accept). `fp_run_two_stream(...)` in `fp_launch.hpp`: side stages on stream 2 between a fork and a join event taken from `dep[]`; `--amd-streams 1\|2`, default 1 until a home run passes. Tests: `test_side_marks_are_the_listed_stages`, `test_two_stream_order_respects_every_dep` (host model, any interleaving), `test_one_stream_equals_two_streams` on every program; home: `fast-invariance` and `gate-a --path fast --quick` equal with 1 and 2, round time reported. Graph capture is used only with `streams_graph` keep and R2 equal | One stream stays. On the tape nothing is needed |
+| B30 | `kvrot` keep (Task 74), then the owner's word that the 1M mode may change format | KV mode 3, `--kv int4h` (decision 14, spec technique 24). `fp_math.hpp`: `Q4AMD_FN void fp_had256(float v[256])` in the order of `offline.had256`. `fp_qsa.hpp`: K after norm and RoPE, V and q rotated in `QSA_IN`; the output rotated back in `QSA_MERGE` before the gate. `fp_pack.hpp`, `defaults_amd.hpp` (`fp_kv_pick` takes mode 3 only from the flag), `snap_trace.hpp` (mode 3 in the header; a mode mismatch is still refused), `engine_iq.cu` (the flag, inside `#ifdef Q4_AMD_HIP`; with `--amd-path ref` it is an argument error), `tools/amd/trace.py` (`kv_err`: worst and median top-64 logit difference of a fast run against a reference INT8 trace it followed after prefilling the prompt itself), `tools/amd/run.py` (`gate-a` and `gate-b` take `--kv int4h`; `fast-kvrot` runs `kv_err` for INT4 and `int4h` at 128K and 246K). Tests: `test_had256_matches_offline_order`, `test_rotate_twice_within_2_ulp`, `test_rotated_dot_equals_plain_within_bound` (quantisation bypassed), `test_mode3_rows_are_288_bytes_per_head`, `test_rotation_is_batch_invariant`, `test_snapshot_mode3_refused_by_mode2`. Home, in order: `fast-invariance` and `gate-a --path fast` in mode 3 (0 mismatches); `fast-kvrot`; `gate-b --path fast` in INT8, INT4 and `int4h` with the needle at 256K and 512K, and at 1M on the 1M profile. Keep as the 1M mode's format when `int4h` is within 2 problems of INT8 per suite, at most 1 below INT4 on any suite, passes every needle INT4 passes, and its median `kv_err` is at most 0.9 of INT4's. The 512K INT8 default does not change | Not built, or built and left as a flag nobody defaults to. INT8 rotation is not built |
+| B31 | `trim` keep (Task 74: 3% more tokens per ms on code or chat), compared with `union` (B16): the larger gain is built, not both | Cost-table stop rule in `DF_SELECT` (`fp_draft.hpp`): `--df-cost <file>` holds `rate` and `step[7]`, written by the home run and fixed for the process (rule K16); greedy only, sampling keeps the full tree; no file means the full tree. Tests: `test_no_cost_file_is_the_full_tree`, `test_stop_rule_matches_offline_trim_sim`, `test_sampling_ignores_the_cost_file`, `test_same_inputs_same_tree_across_runs`; home: `gate-a --path fast` with the file (0 mismatches) and tokens per ms beside the run without it | Not built |
+| B32 | `rowset_ctx` keep (recovers 0.5% or more); `rowset_small` keep (lost share 0.65% or less at a smaller S) | `rowset_ctx`: a per-request part in `DF_HEAD` (`fp_draft.hpp`): the host lists up to 512 most recent distinct context ids outside the fixed head (`fp_ctx_rows` in `fast_path.hpp`, `--df-ctx-rows <n>`, default 0), the stage scores them from the full lm_head rows through `fp_rows_c8`, and `DF_SELECT` merges them as one more part, ties to the lower id. `rowset_small`: the fixed head is built at the S the verdict names; `fp_plan` counts the smaller head. Tests: `test_ctx_part_scores_equal_full_head_rows`, `test_merge_ties_to_lower_id_with_ctx_part`, `test_ctx_list_is_recent_distinct_and_outside_the_head`, `test_zero_ctx_rows_is_todays_draft`; home: `gate-a --path fast` (0 mismatches), tokens per round beside the run without | Neither keep: the 98,304-id head stays as it is. `rowset` shows over 1% of rounds lost at S = 98,304 and the context rows do not recover them: the full head, +0.165 GiB (the old C18 rule) |
+| B33 | `vmm` keep (Task 73) and `paging` keep | Demand-paged KV for the fast path (spec technique 27): `csrc/amd/kv_paged.hpp` with `struct KvPaged`, `bool kv_paged_reserve(...)`, `bool kv_paged_grow(KvPaged&, int need_tokens, uint64_t budget, std::string& err)` in steps of 65,536 tokens, buffers under the granularity mapped at load; the engine's KV, scale and indexer-key allocations go through it in fast mode with `--kv-paged`, inside `#ifdef Q4_AMD_HIP`; `forward` and `prefill_chunk` call `grow` before a step that passes the mapped limit, with no kernel in flight; `fp_plan` still requires the full need; a refused growth ends the request with `context limit: VRAM` and leaves the state intact; snapshot load maps up to its position first. Tests: `test_grow_steps_and_never_shrinks`, `test_grow_refused_over_budget_keeps_state`, `test_addresses_do_not_move`, `test_plan_still_needs_the_full_kv`, `test_snapshot_load_maps_to_cur_pos`; home: `fast-smoke` and `gate-a --path fast --quick` with the flag equal to without; `vram_used_mib` at a short context reported | The up-front sizing of decision 8 stays |
+| B34 | The owner's word, with a logged set of real sessions | Cross-request ring (spec technique 28): host only, off by default, `ring=off\|cold\|warm ring_tokens=<n>` in every result line, refused when the server is bound off localhost, never warm in HumanEval, Gate A, Gate B or a floor figure (rule K15) | Not built. This is the expected outcome |
 
 ### Task B1: Tape launcher (CI, then home). Picked by R1b pass.
 
@@ -777,6 +941,11 @@ A row is built only when its verdict arrives. `no_data` never builds; the run is
 | Elastic KV (L2), D5, a larger 3-bit share | Phases 3 and 4 of the parent |
 | The reference path's collector flags on the fast path | Refused in fast mode until a Wave B row needs one |
 | Making `fast` the default path | The owner's word, after M3 |
+| The cross-request ring (technique 28) | No suite shows a gain and it invites warm-cache numbers. B34, on the owner's word |
+| Rotation for INT8 KV | INT8 already holds Gate B. Only if B30 shows a gain and the owner asks |
+| Verify costs learned from the clock while running | Rule K16: trees must replay. B31 reads a frozen table |
+| A lazy fold of the GDN conv state | Saves one stage of 466 and adds registers to `GDN_CORE` |
+| qwengine's DMTP drafter, relaxed speculation, 4-bit prefill activations, width-dependent kernels | Dropped in spec 3C |
 
 ## Not settled
 
@@ -794,6 +963,14 @@ A row is built only when its verdict arrives. `no_data` never builds; the run is
 12. **Proposed bounds:** per-layer `rel_rms` 1e-2, the `snapdiff` and `draft` thresholds (Tasks 60, 63), GDN chunk state 1e-4 (Task 69). They are tightened after the first on-card run.
 13. **Wave B rows other than B1** fix files, rule and numbers, not TDD steps. Those are written when the verdict arrives.
 14. **The home artifact.** The owner asked to hold the collectors merge until day one. `amd/p2` is cut from `amd/p1b`, so its artifact carries both; which artifact the first home session uses is the owner's call.
+
+15. **Revision 3's bars are all assumed.** The `bw` classes (0.75, 0.90), the streams line (1.5x, 80%, 20 us), the `kvrot` ratio (0.85), the rotation's Gate B lines, the `rowset` share (0.5%) and the `vmm` line (0.97, 20 ms) come from arithmetic or judgement, not from a run. The first home numbers may move them.
+16. **Cold bandwidth per stage.** Task 72 cycles weight copies so the cache cannot serve them. State and KV are single buffers and may still be cached, as they would be in a real step. Whether 512 MiB of copies is enough to defeat the 96 MiB cache is assumed.
+17. **The Windows HIP SDK and virtual memory.** Task 73 finds the calls by name at run time. Whether they exist, and under those names, is not known here.
+18. **Two streams on Windows.** R2 shows capture and replay give equal output. Nobody has shown overlap. If the driver runs streams one after another, B29 is never built and rule K6 stays tape-only.
+19. **The cost file's inputs.** Task 74 parses `--profile-step` output. Its exact line format was not read for this revision; the task's first test pins it from a saved 4090 log (`benchmarks/multi_gpu/rtx4090/full_run.log:343-351`).
+20. **`fp_gdn_col`'s signature** (Task 52) is a proposal. The reference's recurrence was not read line by line (item 5).
+21. **Technique 25 against technique 5.** Both size the tree by cost. The plan builds one (B16 or B31). If both verdicts are keep and close, the owner sees both numbers.
 
 ## Review dispositions
 
@@ -823,4 +1000,5 @@ What Neon could not check: the engine picks sparse per step (above). The built h
 
 - **Spec coverage.** Rules K1, K9, K11: Tasks 48, 48a, 49. K3: 48a, 50. K2, K4: Task 49's `w16`, Task 55's by-expert mode. K5: Tasks 52, 65, B1. K6, K7: B1, B2. K8: Tasks 53, 54, 58. K10: Task 55. K12 and the GEN_S fix: Task 56. Top-512 [Call]: Task 54, B12. Int8 prefill [Call]: decision 6, Tasks 69, 71. Section 3B: the standalone launcher is Wave A itself. Parent seam list: Tasks 62, 66, 71. 10.1: Tasks 60, 63. KV decision: decision 8, Tasks 50, 59, 62. 250 ms and frames: decision 11, Tasks 61, 71, B27.
 - **Ledger carries.** GEN_S: 56. Snapshot gating test: 59. 128-bit loads: B1. 288 MiB BLAS scratch: 59, 62. Trace additions: "Shared formats", 62, 66. C30: B12. C31: 71, B9. C33 and C1: `fpk` metrics. C4: 61. C12: B11. C13: B15. C15: 53, 65. C18: B18. C9: B20. PLE Q4_0 (old Task 17): 57, B25. R9 and MTP: decision 12, B23. 64-bit offsets: 47a, 53, 65. `NGRID_IQ1S`: 48a, 62.
+- **Revision 3 coverage.** Spec technique 22 and rules K13, K14: decision 13, Task 72, the stage tasks' `bytes` hook, B28. Technique 23: decision 15, Task 73, B29. Technique 24: decision 14, Task 74 (`kvrot`), B30. Technique 25 and rule K16: Task 74 (`trim`), B31. Technique 26: Task 74 (`rowset`), B32; B18 trimmed. Technique 27: Task 73 (`vmm`), B33. Technique 28 and rule K15: B34, "Deferred". Rule K5's two details: Task 52's note, B3. The shared GDN prepare: B9. The owner's no-copy decision: the header and "Global Constraints".
 - **Types.** `FpStage`, `FpStep`, `FpDims`, `FpCtx`, `fp_grid`, `fp_<kind>_wg` and `fp_ref_<kind>` are used with one spelling throughout. `FastPath` gains methods in Tasks 62, 66 and 71 and none is renamed.

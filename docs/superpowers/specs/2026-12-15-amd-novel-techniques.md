@@ -1,6 +1,6 @@
 # Techniques toward the RTX 4090 floor on the RX 7900 XTX
 
-Date: 2026-12-15, revision 4. Status: design proposal, no product code. Parent: `2026-12-14-amd-7900xtx-port-design.md` (section 2 goal 0 is the floor). Audience: the engineer who plans the port and the reviewer.
+Date: 2026-12-15, revision 5 (2026-12-17). Status: design proposal, no product code. Parent: `2026-12-14-amd-7900xtx-port-design.md` (section 2 goal 0 is the floor). Audience: the engineer who plans the port and the reviewer.
 
 Revision 2 merges four sources into one ranked list:
 
@@ -29,6 +29,14 @@ Revision 4 answers Neon's review of revision 3 (`../research/2026-12-15-neon-rev
 - **Bars corrected:** C19, C20, C21, C22, C25, C27 and C4b (section 7). The memory plan has a wider range (section 5).
 - **New:** technique 21 (KV-group union gather), rules K10 to K12, section 3B (what survives if R1b fails), collectors C31 to C33.
 - **Dropped:** C24, VALU beside WMMA.
+
+Revision 5 adds the useful ideas from the open-source engine qwengine, as our own designs. The source is our review of it: `../research/2026-12-17-qwengine-review.md`.
+
+- **[Owner, 2026-12-17]** "Re-implement ideas, add to design/plan. Let's not copy any code." qwengine's code is a source of ideas only. Nothing here copies, ports or pastes its code, headers or tables. Every entry is written from our own code and facts, so no Apache NOTICE is needed. The credit is this paragraph and the source line at the end.
+- Each idea was checked against our code first (section 1.6). Several were already ours. Section 3C is the review: a verdict per idea, and where the evidence is thin.
+- **New:** techniques 22 to 28, rules K13 to K16, two details added to rule K5, collectors C34 to C39, a restated raw estimate (section 2).
+- **Merged:** technique 19 is now an arm of technique 26.
+- **Nothing here is measured.** qwengine's speeds are its README figures. Every number marked assumed in the new parts is for Gemini Carbon's review to test.
 
 Technique numbers are ids. They are the same as in revision 2, so "technique 7" still means threshold carry. Rank is a separate column.
 
@@ -176,6 +184,27 @@ It is not a top-512. Inside the threshold bin it takes the oldest groups, not th
 
 What it costs: above 2,051 positions the fast path picks other groups than the reference. The parent expects 99% overlap. That is optimistic, since the reference fills its threshold bin by index. C30 now measures the overlap on real scores. Under 90% median overlap the owner is told before Phase 3, and the needle test and Gate B at long context decide. The bin rule stays defined above as the fallback; switching costs one host function and one kernel epilogue.
 
+### 1.6 Facts checked for revision 5
+
+Checked against our code before any qwengine idea was taken.
+
+| Fact | Value | Where |
+|---|---|---|
+| Their side branches against our stages | Four of their five branches are already one stage of parallel workgroups here: `ab` and `qkvz` are both in `GDN_IN`; `q`, `k`, `v` and the indexer projection are all in `QSA_IN`; the router and the shared gate and up are in `MOE_GATE`; PLE key and value are in `PLE_KV`. Only the drafter-context work is a separate stage (`DF_CTX`) | Phase 2 plan, decision 7 and the contract table |
+| Independent stages left in our programs | `PLE_KV` (reads staged rows only) beside `EMBED` and layer 0; the commit stages beside the next draft (rule K6); `DF_CTX`'s products beside layers 37 to 39 and the head. A layer itself is a chain of 10 or 11 stages | Plan, decision 7; section 1.4 |
+| Two-stream capture on HIP | Already built as R2: two streams, fork and join events, direct against graph replay. It checks equal output and host time. It does not check that the two streams overlap | `csrc/amd/selftest_amd.cpp:865-916` on `amd/p1b` |
+| KV write | K is RMS-normed, then RoPE on the first 64 dims, then quantised. V is quantised raw. Blocks of 32 with one FP16 scale each, 8 per head. INT4 codes are -7 to 7, stored offset by 8 | `csrc/kernels_iq_sm86.cuh:2281-2330` |
+| KV bytes per head | INT4: 128 B of codes and 16 B of scales for K, the same for V: 288 B per head per token. Equal to qwengine's K4V4 budget | Same; review section 9 |
+| Snapshot and KV mode | The header carries `kv_mode`. A load with another mode is refused | `csrc/amd/snap_trace.hpp:152` on `amd/p2`; `csrc/engine_iq.cu:4873` |
+| Confidence trim | Already in the reference, two forms. The chain selector stops at a cumulative probability under `--df-conf` (0.35 when the tree is off). The tree selector stops at `tree_stop_p` (0 on a full-VRAM card, 0.22 with offload). The 4090 floor run used the full 8-node tree | `csrc/kernels_iq_sm86.cuh:4218-4235`, `:4271-4286`; `csrc/engine_iq.cu:3580-3592`, `:4939` |
+| In-context lookup | Already in the reference: a 4-gram index over this request's history, with a window that grows from 8 to 128 on full accepts | `csrc/engine_iq.cu:4075`, `:4091-4100` |
+| Cross-request memory | None. The history index is per request | Same |
+| Draft head | The first 98,304 ids plus four tiles for the special-token tail, as a Q4_0 copy of the lm_head rows | `csrc/engine_iq.cu:1388-1394`, `:4654` |
+| GDN pending records | Ours: two banks of 8 rows per layer, holding post-conv k and v, raw beta and alpha. Theirs: two banks of 8 columns, holding raw conv input, k, v and gates. Same shape | Plan, decision 10; review section 4 |
+| GDN prefill prepare | One block per value head and chunk (grid 32 by chunks). The 32 value heads share 16 key heads, so each Gram product is computed twice | `csrc/engine_iq.cu:2895`; `csrc/model_format_iq.hpp:123-128` |
+| HIP virtual memory calls on Windows | Not checked. No HIP SDK on this PC | C39 |
+| A variable byte-permute builtin (`v_perm_b32`) | Not checked. From memory the compiler emits it for constant shuffles only | CI probe in C34's task |
+
 ## 2. The floor in this card's units
 
 Bytes use 858 GB/s (Caminus, sustained on this card, measured). U is distinct experts per layer in a window: two thirds of independent routing (assumed; R6 measures it).
@@ -194,6 +223,14 @@ Two facts still shape everything:
 1. **Arithmetic, not only bytes, decides the decode floors.** A T=8 verify is 26.2 G MAC. The one multi-column dot kernel measured on this card family ran at about 1 T MAC/s (Caminus, prior-art F2). Window dense products need WMMA.
 2. **Stage count decides whether bytes are reached.** Caminus pays 3 to 5 us per weight stage beyond its bytes and 1.09 ms per token in one-task-wide stages (measured, Linux). Technique 1 is about this.
 
+**Raw decode, restated in revision 5.** Our review puts qwengine at about 680 GB/s on the 4090, 67% of that card's nominal 1,008 GB/s, against about 47% for this engine there (derived from README speeds and shapes; no logs).
+
+- The same share of the XTX's nominal 960 GB/s is 643 GB/s. Over 2.56 to 2.74 GB that is 235 to 251 tok/s: "about 245".
+- 643 GB/s is 75% of the 858 GB/s measured sustained. So it is the top of Caminus's band (57% to 77%), not a new bound.
+- The plan's own model gives less: bytes at the full 858 plus 418 stages at 4 us is 4.7 to 5.2 ms, 192 to 213 tok/s (derived; the 4 us is assumed).
+- To reach 245 a token may spend only 1.0 to 1.1 ms above its byte time. With 418 stages that is 2.5 us per stage and kernels at the stream rate. Both are assumed reachable, not shown.
+- So bytes are not the lever. Time above bytes is: stage cost (technique 1, B5) and what each kernel wastes inside a stage (technique 22). Rule K13 makes that visible per stage.
+
 ## 3. The ranked list
 
 Ranked by expected gain per effort against the floor. "Exact" means Gate A is untouched and no Gate B run is needed beyond the fast path's own.
@@ -202,25 +239,34 @@ Ranked by expected gain per effort against the floor. "Exact" means Gate A is un
 |---|---|---|---|---|---|---|---|
 | 1 | 1 | Fused wide stages | T3, prior-art F4, Mythos #3, DeepSeek #5, #9, #12 and round 2 #4, Grok #7, Carbon #1 | HumanEval, raw, peak, prefill | decides 690 to 750 or 825 to 910 on HumanEval | M | yes |
 | 2 | 16 | Few-column expert kernel (`sudot4`, dot2acc) | Mythos #2, DeepSeek #11, Carbon #4, parent D1 | peak, HumanEval | decides peak; up to 5% per round | M | yes |
-| 3 | 5 | Union-priced window and tree | D4, T8, N3's pricing, DeepSeek round 2 #2 | HumanEval | 1% to 3%; more on chat | S | yes |
-| 4 | 7 | Threshold-carry top-512 | N8 | 1M usable | 1.2 to 2 ms per round at 1M | S to M | yes |
-| 5 | 2 | Dead-output elision in prefill | N5 | prefill | +2.5% to 3% | S | yes |
-| 6 | 3 | Round train with a host mailbox | N2, T7, T10, Qwen #6, DeepSeek round 2 #7 | HumanEval, peak | 2% to 9% per round | M to L | yes |
-| 7 | 4 | Load-ahead tape | N1 | HumanEval, raw | 3% to 8% | M | yes |
-| 8 | 6 | Grouped MoE: LDS-held FFN, queue order, step-16 tiles | T5, P1, ChatGPT #2 and #3, DeepSeek #4 and round 2 #6, Carbon #1 and #6 | prefill, verify | 2% to 7% prefill | M | yes |
-| 9 | 21 | KV-group union gather in verify | Carbon #5 | peak, long context | 0.15 to 0.3 ms at T=8; over 1 ms at T=64 | M | yes |
-| 10 | 20 | Expert address phases | ChatGPT #4 | HumanEval, raw | 0, or up to 1 ms per round | S | yes |
-| 11 | 9 | Prediction carry through the suffix graft | SoloSpec 3.3 | HumanEval | +1% to 2% tokens | S | yes |
-| 12 | 10 | Nontemporal weight streams | T6 | raw, HumanEval | up to 1.3% to 2.7%; zero if the builtin sets no bit | S | yes |
-| 13 | 18 | Certified indexer search | ChatGPT #1, GLM T2's indexer half | 1M usable | up to 0.35 ms per round at 1M | M | yes |
-| 14 | 17 | Draft under the verify tail | GLM T4, Qwen #5 | HumanEval, chat | 0% to 3% on code; more on chat | M to L | yes |
-| 15 | 8 | Two workgroups per WGP with priority | T2 | prefill | unknown; Neon claimed +15%, then doubted the shape | S | yes |
-| 16 | 12 | Parent-aware re-ranking, the residual | SoloSpec LiteTree | HumanEval | 0 to +5% | M | yes |
-| 17 | 19 | Shortlist draft head | Mythos #5, Carbon #3 | HumanEval | about 0.6% net | S | yes |
-| 18 | 11 | Sixteen-column rounds | N3 | HumanEval | likely negative; break-even needs E2 of 4.5 to 6.1 | M | yes |
-| 19 | 13 | Nibble-split IU4 for linear 4-bit operands | N4, T1's split | HumanEval | about 1% | M | yes |
-| 20 | 14 | Lossy prefill, FP16-activation operands included | N6, T1 Mode B, T12, GLM T6, Mythos #1, Carbon #6 and #7 | prefill | x1.10 to x1.20 each | M | no: Gate B |
-| 21 | 15 | Tiered KV | T11, DeepSeek #13 | 1M | fallback only | M to L | tiering yes |
+| 3 | 22 | Stage efficiency: cheap decode, shape-fixed stages | qwengine review section 1 | raw, HumanEval | raw from 192 to 213 toward 235 to 251 (assumed) | M | yes |
+| 4 | 5 | Union-priced window and tree | D4, T8, N3's pricing, DeepSeek round 2 #2 | HumanEval | 1% to 3%; more on chat | S | yes |
+| 5 | 7 | Threshold-carry top-512 | N8 | 1M usable | 1.2 to 2 ms per round at 1M | S to M | yes |
+| 6 | 2 | Dead-output elision in prefill | N5 | prefill | +2.5% to 3% | S | yes |
+| 7 | 3 | Round train with a host mailbox | N2, T7, T10, Qwen #6, DeepSeek round 2 #7 | HumanEval, peak | 2% to 9% per round | M to L | yes |
+| 8 | 4 | Load-ahead tape | N1 | HumanEval, raw | 3% to 8% | M | yes |
+| 9 | 6 | Grouped MoE: LDS-held FFN, queue order, step-16 tiles | T5, P1, ChatGPT #2 and #3, DeepSeek #4 and round 2 #6, Carbon #1 and #6 | prefill, verify | 2% to 7% prefill | M | yes |
+| 10 | 21 | KV-group union gather in verify | Carbon #5 | peak, long context | 0.15 to 0.3 ms at T=8; over 1 ms at T=64 | M | yes |
+| 11 | 20 | Expert address phases | ChatGPT #4 | HumanEval, raw | 0, or up to 1 ms per round | S | yes |
+| 12 | 26 | Draft row set: compact head plus context rows (absorbs 19) | qwengine review section 2, Mythos #5, Carbon #3 | HumanEval | 0 to 1% tokens; about 0.6% more if the head can shrink (assumed) | S | yes |
+| 13 | 9 | Prediction carry through the suffix graft | SoloSpec 3.3 | HumanEval | +1% to 2% tokens | S | yes |
+| 14 | 10 | Nontemporal weight streams | T6, qwengine review section 1 | raw, HumanEval | up to 1.3% to 2.7%; zero if the builtin sets no bit | S | yes |
+| 15 | 25 | Round sizing from a frozen cost table | qwengine review section 2 | chat; HumanEval | about 0 on code; up to 7% on chat (assumed) | S | yes |
+| 16 | 18 | Certified indexer search | ChatGPT #1, GLM T2's indexer half | 1M usable | up to 0.35 ms per round at 1M | M | yes |
+| 17 | 23 | Side stages on a second stream | qwengine review section 1 | HumanEval, only on the standalone launcher | 0 to 4% per round; about 0 on raw (assumed) | S to M | yes |
+| 18 | 17 | Draft under the verify tail | GLM T4, Qwen #5 | HumanEval, chat | 0% to 3% on code; more on chat | M to L | yes |
+| 19 | 8 | Two workgroups per WGP with priority | T2 | prefill | unknown; Neon claimed +15%, then doubted the shape | S | yes |
+| 20 | 12 | Parent-aware re-ranking, the residual | SoloSpec LiteTree | HumanEval | 0 to +5% | M | yes |
+| 21 | 24 | Rotated 4-bit KV (`int4h`) | qwengine review section 9 #3 | 1M quality | quality only; size unknown | M | Gate A yes; Gate B needed |
+| 22 | 11 | Sixteen-column rounds | N3 | HumanEval | likely negative; break-even needs E2 of 4.5 to 6.1 | M | yes |
+| 23 | 13 | Nibble-split IU4 for linear 4-bit operands | N4, T1's split | HumanEval | about 1% | M | yes |
+| 24 | 14 | Lossy prefill, FP16-activation operands included | N6, T1 Mode B, T12, GLM T6, Mythos #1, Carbon #6 and #7 | prefill | x1.10 to x1.20 each | M | no: Gate B |
+| 25 | 27 | Demand-paged KV | qwengine review section 6 | none; VRAM held when the context is short | no speed | M | yes |
+| 26 | 15 | Tiered KV | T11, DeepSeek #13 | 1M | fallback only | M to L | tiering yes |
+| - | 28 | Cross-request output ring | qwengine review section 2 | none of the floors | not planned; a labelled option | S | yes |
+| - | 19 | Shortlist draft head | Mythos #5, Carbon #3 | HumanEval | now an arm of 26 | S | yes |
+
+Revision 5's places: 22 is third because it is the raw floor's lever and costs no exactness. 26 is cheap and its measure is offline. 25 and 23 are small and mostly help where the floor is not. 24 serves quality at 1M only. 27 moves no floor. 28 is not ranked.
 
 Why the order changed (Neon, important 6): technique 16 decides a floor; 5, 7 and 20 are small jobs; 3 is M to L once the Windows work is counted; 2 is exact and small but serves a floor that is not expected to be met; 17 is M to L for 0% to 3%; 8 and 11 lost their arithmetic.
 
@@ -245,6 +291,15 @@ Merged in revision 3:
 - **ChatGPT #1 and the indexer half of GLM T2** are bound-pruned indexer scoring: technique 18. It pairs with technique 7.
 - **GLM T2's lm_head half, Qwen #7, ChatGPT's lm_head certificate and N7** are one family. Parked, as before.
 - **DeepSeek round 2 #2** is technique 5. **Qwen #6 and DeepSeek round 2 #7** are technique 3.
+
+Merged in revision 5:
+
+- **qwengine's deferred GDN fold** is rule K5. Two details are borrowed there.
+- **qwengine's side branches** are mostly our fused stages already (section 1.6). The rest is technique 23.
+- **qwengine's confidence trim** is the reference's `--df-conf` and `tree_stop_p`. Its cost model is technique 25, which is the coarse form of technique 5.
+- **qwengine's draft-vocabulary supplement, technique 19 and collectors C18 and C27** are one mechanism, a draft head with a fixed part and a per-request part: technique 26.
+- **qwengine's cache hints** are technique 10. Its measured negative result (pinning small weights cost 2% of a step) agrees with our kill of cache pinning.
+- **qwengine's fused norm and down kernel, its PLE flag spin, and its host-RAM codebooks** are our split reductions (plan decision 2), technique 3 with its bounded wait, and the reference as it is.
 
 ### 1. Fused wide stages
 
@@ -475,10 +530,118 @@ All three are prefill-only. Decode modes share the same prefill, so Gate A as de
 - **Home check.** C32, offline from the indexer dumps: distinct groups over 8 consecutive queries, as a share of 8 x 512. Keep at 50% or less.
 - **Effort.** M. **Source.** Carbon (#5).
 
+### 22. Stage efficiency: cheap decode and shape-fixed stages
+
+- **Why.** qwengine launches more kernels than we have stages and still uses more of its card's bandwidth (section 2). Our review names four levers. Each is taken only in a form that keeps our bits.
+- **Cheap decode.** At T up to 8 the decode ALU sits on the critical path. Any decode that yields the same integer codes is exact (rules K1 and K11), so the form is free:
+  - Q8_0 needs none: the bytes are the operands.
+  - Sixteen-entry codes (IQ4_NL, IQ4_XS) read their value from a table held in two 64-bit registers: one select, one shift, one mask. No memory read.
+  - IQ3_XXS at T up to 8 may use the pre-signed LDS table of technique 16 (B7 decides).
+  - A recode inside the block at load, with zero extra bytes (B19), when it shortens the decode.
+  - Not available here: hardware number converts, and a variable byte permute unless a builtin emits it. No assembly.
+- **Shape-fixed stages.** Each kind has one shape. Its row count, column count and type are compile-time constants of its body, so loops unroll and K-slices are fixed. Rows per task is tuned per shape at home. Rule K14 says why that cannot change a bit.
+- **Cache hints.** Technique 10, unchanged. Its C10 test decides.
+- **Side work.** Technique 23.
+- **Arithmetic.** Section 2. At 4 us per stage and 418 stages, a kernel set at 75% of the stream rate gives 5.8 ms per token, under the 178 floor; at 90% it gives 5.1 ms, 196 tok/s; at 100% and 2.5 us per stage, about 245. Derived from the plan's model; the stage cost is assumed.
+- **Gates.** Same integers, same chain order. Exact. Each lever has a bits-equal test against `fp_row_chain`.
+- **Prior art.** Shape-specialised GEMV kernels and in-register code tables are common (llama.cpp, Marlin). Idea credit: qwengine. No code taken.
+- **Home check.** C34: bytes and GB/s per stage from `fast-kernels`. A lever is kept when it lifts its kind's net GB/s by 5% and by twice the run-to-run noise.
+- **Effort.** M. **Source.** qwengine review, section 1.
+
+### 23. Side stages on a second stream
+
+- **Mechanism.** The stage program already names each stage's dependencies (`dep[4]`). The standalone launcher puts a stage with no path to the main chain on a second stream, with one event to fork and one to join. No kernel changes.
+- **What is left to overlap (section 1.6).** `PLE_KV` beside `EMBED` and layer 0. The commit stages beside the next draft, which is rule K6 without the tape. `DF_CTX`'s products for all window nodes behind layers 37 to 39 and the head; only its stores wait for the acceptance.
+- **On the tape** this needs nothing: a workgroup claims any stage whose dependencies are done.
+- **Arithmetic.** The commit is 0.35 ms of a round on the 4090 (measured there); the PLE products read about 0.02 GB. At best 4% of a round on the standalone launcher. About zero on raw decode: every other stage already fills the card, and two full-width kernels share one memory bus. Assumed until C35.
+- **Gates.** No stage's maths changes. The dependency test of the program builder (`test_deps_cover_scratch_reuse`) already replays every dep-respecting order. Exact.
+- **Risk.** Two HIP streams may run one after the other on Windows. The fork and join events may cost more than they save.
+- **Home check.** C35, model-free. Keep at an overlap of 1.5x or more for two half-width kernels, a narrow kernel hidden to 80% beside a full one, equal outputs, and 20 us or less per fork and join pair.
+- **Effort.** S to M. **Source.** qwengine review, section 1.
+
+### 24. Rotated 4-bit KV (`int4h`)
+
+- **Mechanism.** Before a K or V row of one head is quantised to 4 bits, it is multiplied by the 256 by 256 Hadamard matrix over 16. That matrix is its own inverse. It spreads a few large values over all 256 dims, so each block of 32 wastes less of its 15 levels. The query is rotated the same way, so `q.k` is unchanged up to rounding. The attention output of each query head is rotated back.
+- **Where, in our stages.**
+  - K: after the RMS norm and RoPE, before quantisation (`QSA_IN`). RoPE is by position and does not commute with the rotation, so the rotation comes after it.
+  - V: before quantisation (`QSA_IN`).
+  - q: after its norm and RoPE, before it is stored as BF16 (`QSA_IN`).
+  - Output: once per token and query head after the 16 splits are joined, before the gate (`QSA_MERGE`).
+  - Not folded into the projection weights. The norm and RoPE sit between the K projection and the rotation. Folding V or `attn_o` would re-quantise GGML weights.
+- **Size and cost.** One rotation per head: 8 butterfly stages of 256 add or subtract, in a fixed order, then a multiply by 1/16, which is exact. Per token and QSA layer: 2 K, 2 V, 16 q and 16 outputs, 73,728 operations; 0.74 M per token over 10 layers, against 2,770 M MAC. No extra bytes: the row is still 128 B of codes and 16 B of scales.
+- **A mode, not a change.** `--kv int4h` is KV mode 3. Plain INT4 and INT8 stay as they are. The default profile, 512K INT8, is unchanged (owner's decision). `int4h` is a candidate for the opt-in 1M mode only.
+- **INT8.** Not planned. INT8's step is 18 times finer and it already holds Gate B. Built only if `int4h` shows a gain and the owner asks.
+- **Gate A.** Plain and speculative decoding use one rotation function and read one cache, so Gate A holds inside the mode. The rotation is per row, so it is batch-invariant. `fast-invariance` runs in this mode too.
+- **Against the reference.** The reference has no rotation, so its snapshots cannot be loaded in this mode: the header's KV mode differs and the load is refused. Therefore:
+  - The arithmetic replay (`fast-smoke`, `fast-replay`) stays in plain INT4 and INT8. It proves the kernels.
+  - `int4h` is checked by a host test (rotate twice gives the row back within 2 ulp; with quantisation bypassed, attention output equals the unrotated path within a stated bound), by Gate A in the mode, and by `kv_err`: the fast path prefills the prompt itself, follows the reference's INT8 trace, and reports the top-64 logit difference for plain INT4 and for `int4h`. Reported, not judged by the 10.1 tolerances, which no 4-bit KV is asked to meet against INT8.
+  - Gate B decides.
+- **Gate B.** `int4h` against INT4 against INT8, on the fast path: HumanEval-164 and GSM8K-200; the needle at 256K and 512K, and at 1M on the 1M profile; one long-range task at 128K or more.
+- **Prior art.** Rotation before low-bit quantisation is known (QuIP#, QuaRot). Idea credit: qwengine. No code or table taken; a Hadamard matrix needs no table.
+- **Home check.** C36, in two steps. Offline first, on K and V rows from a reference BF16-KV snapshot: keep when the rotated row error is at most 0.85 of the plain one for K or V and worse for neither. Then Gate B on the card: keep when `int4h` is within 2 problems of INT8 per suite, not more than 1 below INT4 on any suite, passes every needle INT4 passes, and its median `kv_err` at 128K or more is at most 0.9 of INT4's. All bars assumed.
+- **Effort.** M. **Source.** qwengine review, section 9 #3.
+
+### 25. Round sizing from a frozen cost table
+
+- **Mechanism.** The tree selector takes nodes best first by path probability. It adds a node only while that probability is at least `rate x step[n]`: `step[n]` is the measured extra time of an n+1 node verify over an n node one, and `rate` is the tokens per millisecond of a full round. That is the rule that maximises expected tokens per second. The table has 7 entries.
+- **Checked.** The reference already trims by confidence with a fixed threshold (section 1.6). The new part is only where the threshold comes from.
+- **Frozen, not learned online.** The table is measured once at home and read from a file (`--df-cost`). qwengine updates its costs from the clock while it runs. We do not: a tree that depends on the clock cannot be replayed, and the `draft` compare and the tree log need replay (rule K16).
+- **Greedy only at first.** With sampling the full tree stays. A stop rule there may not read the drafted value of the node it judges, or rejection sampling is no longer exact. That form is left for later.
+- **With technique 5.** Same family. Technique 5 prices each node by its added expert bytes; this prices by count. One is built, whichever C5 and C37 show ahead.
+- **Arithmetic.** On the 4090 a node costs (7.27 - 5.10) / 7 = 0.31 ms (measured there). HumanEval accepts 7.17 of 8, so there is little to cut: about zero. Chat accepts about 2.5 of 8: four nodes in place of eight save about 1.2 ms of 8.6 and lose a few tenths of a token, up to 7%. Assumed until simulated.
+- **Gates.** It only chooses proposals. Batch invariance makes the target's tokens the same for any tree. Exact.
+- **Home check.** C37, offline from the tree log and the measured step times. Keep at 3% more tokens per millisecond on code or chat, the same bar as technique 5.
+- **Effort.** S. **Source.** qwengine review, section 2.
+
+### 26. Draft row set: compact head plus context rows
+
+- **Mechanism.** The draft head scores a fixed part and a per-request part.
+  - Fixed: the first S ids and the special-token tail. S is 98,304 today.
+  - Per request: up to 512 distinct ids from the context that lie outside the fixed part, most recent first. Each is scored with its full lm_head row for the 7 drafted positions. The scores join the per-position top-16 merge as one more part, ties to the lower id.
+- **Why.** A rare identifier from the prompt cannot be drafted today if its id is past 98,304. Every such token ends a round early.
+- **Arithmetic.** 512 Q6_K rows are 0.86 MB per draft, about 1 us at the stream rate, and 7.3 M MAC. Free next to the 0.105 GiB head. The gain is the share of accepted tokens the misses cost, which C18 was to measure and nobody has. Assumed 0 to 1% on code.
+- **The shortlist arm (technique 19).** With the per-request part in place, S may shrink. The old 8K shortlist is S = 4,096 with the previous verify's top 64 added. Its saving and its go line are unchanged: 0.12 ms per round, kept at a lost share of 0.65% or less.
+- **Mixed row formats.** The fixed part is the Q4_0 copy; the per-request rows are the lm_head's own type. The two score scales differ slightly. That can only reorder proposals.
+- **Gates.** Proposals only. Exact.
+- **Home check.** C38, offline: one sweep over S and the per-request part, replacing C18 and C27. Keep the context rows when they recover 0.5% or more of accepted draft tokens at S = 98,304 (assumed bar). Keep a smaller S at a lost share of 0.65% or less.
+- **Effort.** S. **Source.** qwengine review, section 2; Mythos (#5); Carbon (#3).
+
+### 27. Demand-paged KV
+
+- **Mechanism.** Reserve virtual addresses for the whole KV at load. Map physical VRAM in fixed steps as the context grows, on the host, between steps. Addresses never move, so programs, the tape and snapshots are unaffected, and a step pays nothing.
+- **Calls.** `hipMemAddressReserve`, `hipMemCreate`, `hipMemMap`, `hipMemSetAccess`. Whether the Windows HIP SDK has them for gfx1100 is not known.
+- **Step.** 65,536 tokens: 701 MiB at INT8, 381 MiB at INT4, indexer keys included. At that size every paged buffer grows by a whole number of 2 MiB (the granularity is assumed). Buffers smaller than that are mapped at load.
+- **What it buys.** VRAM held follows the context. A short chat on the 512K INT8 default holds 0.7 GiB of KV, not 5.47. That leaves room for the desktop. It moves no floor.
+- **Rules.**
+  - The load still checks that the full need fits (`fp_plan`). Paging never promises a context the card cannot hold at load.
+  - The budget is read again before each growth. A refused growth ends the request with a context-limit error. It never overcommits and never crashes.
+  - Growth runs with no kernel in flight. Mappings never shrink within a session.
+- **Fallback.** The up-front sizing as planned (`fp_kv_pick`), which stays the default until C39 passes.
+- **Gates.** Storage only. Exact.
+- **Home check.** C39, model-free: the calls exist and work; a kernel reads and writes across a growth boundary; the address is stable; a mapped slab streams at 0.97 of a plain one or better; one growth step takes under 20 ms at p99; freeing returns the VRAM. Bars assumed.
+- **Effort.** M. **Source.** qwengine review, section 6.
+
+### 28. Cross-request output ring (a labelled option, not planned)
+
+- **Mechanism.** A host ring of the last 65,536 output tokens, kept across requests, indexed like the engine's in-context 4-gram lookup. A match proposes a continuation. Host only.
+- **Why it is not planned.** The reference already looks up in the current request's history (section 1.6). In a chat the earlier answers are in the prompt, so that lookup finds them. The ring adds only text that was generated before and is not in the prompt now: a regenerated answer, or boilerplate across sessions. No suite of ours has that, so no gain can be shown.
+- **The trap.** A benchmark that repeats one prompt replays its own warm-up answer. That is how qwengine's 1,618 tok/s arises (review, section 7).
+- **Rules if it is ever built (rule K15).** Off by default. Every result line says `ring=off`, `cold` or `warm` and the ring's token count. HumanEval, Gate A, Gate B and every floor figure run with the ring off or cold. Never on when the server is bound off localhost: one client's outputs would change another client's timing.
+- **Gates.** Proposals only. Exact.
+- **Decided by.** The owner's word, with a logged set of real sessions to measure on.
+- **Effort.** S. **Source.** qwengine review, section 2.
+
 ### Killed or parked
 
 | Idea | Verdict | Reason |
 |---|---|---|
+| qwengine: kernels chosen by verify width, with their own FP32 orders | Not taken | It is why their output is not token-equal to plain decoding. Rule 2 of the parent forbids it |
+| qwengine: `--spec-relaxed`; two-term 4-bit activations in prefill | Not taken | Lossy by design. The second is NVIDIA-only too |
+| qwengine: DMTP drafter | Watch | A third-party checkpoint with no licence stated; its gain cannot be checked. MTP is already R9's question |
+| qwengine: fused norm and down kernel that recomputes the norm in every block | Already better here | Our consumers finish the norm from per-tile partials (plan decision 2). Nothing is recomputed |
+| qwengine: PLE gather overlapped by a kernel spinning on a host flag | Already ours | Technique 3, with a bounded wait. Theirs has no bound and would break the 250 ms rule |
+| qwengine: byte-permute decode | Only as a builtin | Technique 22's register table does the same job in plain C. A variable permute is used only if the compiler emits it without assembly |
+| qwengine: one GDN prefill prepare per key head, stripes sized to the cache | Phase 2 option | The reference prepares per value head, twice per key head (section 1.6). It changes prefill only and no decode bit. It waits for C31, with the other `PF_GDN_*` tuning |
 | Exact IU4 for IQ3_XXS (seed 1, T1 Mode A) | Killed | Four IU4 products against one IU8; the 62 term is dense |
 | Rank-1 tree evaluation for GDN (T9) | Killed | The reference reads the state once already. The rank-1 form sums in another order than T=1 decode, so rule 2 fails. C14 records it |
 | Blelloch prefix scan for GDN prefill (T4) | Parked | Large effort. The chunk chain is about 3 to 9 ms of a 2K prefill (derived) |
@@ -559,8 +722,12 @@ These are not options to rank. Every fast-path kernel follows them. Each names w
   - **Retry must stay plain, and it costs 2 MiB, not 60 (Neon, important 9).** Technique 3 says a mailbox timeout is a plain retry. Only layer 0 runs before the PLE reply, and layer 0 is a GDN layer. So only layer 0's lazy write goes to a second 2 MiB buffer, with a pointer swap when the round ends. Layers 1 to 39 write in place. **[Call]** An abort after layer 0 inside a pass that applies a lazy commit is then a commit abort, which the parent's D1 already fails the request for. Double-buffering all 60 MiB would make every such abort retryable; it is taken only if R1b or R1m shows aborts in practice.
   - **Flush.** Before a snapshot, before a state dump, at the end of a request, and after a burst that accepts more than 8 tokens.
 - **Owned stripes (ChatGPT #5).** Each workgroup owns a contiguous stripe of rows and writes it once. The recurrence grid already has this shape (32 x 16 workgroups of 8 rows).
+- **This is qwengine's deferred fold (revision 5).** Their verify writes per-column records and the next step folds the accepted ones in registers and writes the state once. That is this rule, down to the two banks of 8. Two details are borrowed, as designs:
+  - **One column function.** The step, the fold of pending rows and the direct commit call one inline function for a column's decay, dot and update. Bit equality then holds by construction, not by two loops kept alike by hand.
+  - **The count lives on the device once rounds run on the tape.** With technique 3 the accept is a tape stage. It writes the pending count and path to a device word that the next pass's state stage reads after its acquire. The host does not carry them between launches.
+  - Not borrowed: folding the conv state lazily too. It would save one stage of 466 and add register pressure to the state stage.
 - **Test.** Gate A on the fast path with lazy commit on and off; state hashes equal after a flush.
-- **Source.** Mythos (#4), ChatGPT (#5), GLM (T5).
+- **Source.** Mythos (#4), ChatGPT (#5), GLM (T5); qwengine review, section 4, for the two details.
 
 ### Rule K6. Commit beside the drafter
 
@@ -610,6 +777,33 @@ These are not options to rank. Every fast-path kernel follows them. Each names w
 - **Sampling mode** writes logits today, 16 rows at a time. Fusing the top-64 there saves 63.6 MB of writes and reads at T=64 and 8 MB at T=8. No floor metric samples, so it is Phase 2 work with no claimed gain.
 - **Source.** The reference; Neon (important 13).
 
+### Rule K13. Every weight stage reports its bytes and its rate
+
+- **Rule.** Each kind declares the bytes one stage reads and writes: weights, state and KV. `fpk` times the stage and prints GB/s, gross and net of an empty stage on the same grid, beside the rate of a plain stream over the same bytes. `fast-kernels` lists the kinds by lost time.
+- **Targets (assumed).** Net rate at 90% of the stream rate or more: fine. Between 75% and 90%: work to do. Under 75%: the raw floor is at risk from that kind (technique 22's arithmetic).
+- **Not a gate.** `pass` stays correctness only. The rate is a result with its log.
+- **Why a rule.** Bytes per token were our only measure, and qwengine reads more bytes and is still faster. Time above bytes has to be seen per stage to be fixed.
+- **Source.** qwengine review, section 1.
+
+### Rule K14. Tiling is free; the chain is not
+
+- **Rule.** A row's result is one chain over its columns in ascending order (plan decision 3). Which workgroup computes the row, how many rows a task takes, and how a kernel unrolls are free. They may differ per shape and may be tuned from measurements. The column order, the sub-block order and the reduction trees may not.
+- **Why.** It lets stages be specialised per shape without a Gate A question. qwengine specialises per shape and per verify width, and changes sum orders with the width. We take the first half only.
+- **Test.** Every tuned body keeps the bits of `fp_row_chain`.
+- **Source.** This revision.
+
+### Rule K15. Warm state is labelled
+
+- **Rule.** A proposal source that remembers anything from an earlier request is off by default, and every result line names its state. No floor figure, HumanEval run or Gate run uses it warm.
+- **Why.** A warm ring turns a repeated benchmark prompt into a replay. Technique 28.
+- **Source.** qwengine review, section 7.
+
+### Rule K16. Proposal rules never read a clock
+
+- **Rule.** What gets drafted and verified is a function of logged inputs: the context, the drafter's scores, and tables fixed at load. Never of a time measured during the run.
+- **Why.** Output tokens would stay exact either way. But trees must replay for the `draft` compare, the tree log and tokens-per-round figures. Technique 25.
+- **Source.** This revision.
+
 ## 3B. If R1b fails
 
 The parent's rule 6 says: if R1b fails, standalone fused kernels (D1 (b)) are built instead of the persistent tape. Neon (important 12) asked what survives. Launch cost then comes back: 100 to 200 launches per step at R1's measured cost.
@@ -627,9 +821,34 @@ The parent's rule 6 says: if R1b fails, standalone fused kernels (D1 (b)) are bu
 | - | 4 | No | It needs idle workgroups on a tape |
 | - | 17 | Weak | Only as a second stream; not planned |
 | - | K5, K10, K11, K12 | Yes | Kernel arithmetic |
-| - | K6 | Partly | The drafter-context commit still overlaps, as in the reference; the rest queues behind verify |
+| - | K6 | Partly | The drafter-context commit still overlaps, as in the reference; the rest queues behind verify. Technique 23 gives the rest back if C35 passes |
+| - | 22, 24, 25, 26, 27 | Yes | Kernel-internal, storage or host |
+| - | 23 | Yes, and it matters most here | It is the only overlap the standalone launcher can have |
+| - | K13 to K16 | Yes | Measures and host rules |
 
 Verdicts in that case: HumanEval and raw are restated from R1's launch cost before any kernel is written. Peak and prefill depend on kernel rates and do not change.
+
+## 3C. qwengine ideas: review
+
+A verdict per idea, not a list of adoptions. "Keep" means it enters the design now. "Keep if measured" means a named collector decides before any product code. Gains are against our floors, not theirs. Every gain below is assumed unless marked.
+
+| # | Idea | Verdict | Reason | Where the evidence is thin |
+|---|---|---|---|---|
+| 1 | Per-kernel efficiency as a goal | **Keep** the measure and the rules (K13, K14). **Keep if measured** for each lever (technique 22) | It fits: no lever changes an integer or an order. It aims at the raw floor, which is thin at the low end. The risk is register pressure in specialised bodies, and time spent tuning stages that the tape then reshapes | The 67% is our arithmetic from their README speed; they publish no logs. Our 47% is derived too. "About 245" needs kernels at the stream rate and 2.5 us stages at once (section 2). Their dequant levers are NVIDIA converts we do not have; ours are different levers under the same name |
+| 2 | Side branches on a second stream | **Keep if measured**, demoted to rank 17 | Four of their five branches are already single stages here, which is better than two streams (section 1.6). What is left is the commit beside the draft and two small items, on the standalone launcher only. The tape overlaps them for free. Exact | Whether two HIP streams overlap on Windows at all. The 0 to 4% is an upper bound from the 4090's commit time. Their "few percent" was never measured either |
+| 3 | Hadamard-rotated K and V before 4-bit KV | **Keep if measured**, for the 1M opt-in mode only | Pure arithmetic, no extra bytes, 0.03% more work. Gate A holds inside the mode. It is lossy against the reference, so it needs Gate B and cannot use reference snapshots. It adds a fourth KV mode to test | qwengine gives no quality number for it. Our K rows are already RMS-normed and scaled per block of 32, so there may be few outliers left to spread; V is raw and may gain more. No measurement exists on this model. If the offline row error does not drop, it is dropped before any kernel work |
+| 4a | Verify-width cost model | **Keep if measured**, small | The trim itself is already in the reference. Only the threshold's source is new. We freeze the table; their online learning is not taken (rule K16). Likely nothing on HumanEval, where 7.17 of 8 are accepted; some gain on chat, which is not a floor | The chat figure rests on an assumed 2.5 of 8 and a guess at lost tokens. It overlaps technique 5; only one of them should be built |
+| 4b | Cross-request suffix ring | **Demote: not planned** (technique 28) | Our in-context lookup covers what a chat repeats. The ring pays only on regenerated or cross-session text, which no suite has. It invites the benchmark trap that produces their 1,618. It is a timing side channel between clients | No session logs to measure on. The owner may still ask for it; the labels are ready (rule K15) |
+| 5 | Draft-vocabulary supplement | **Keep if measured** (technique 26) | Nearly free: 0.86 MB per draft. Proposals only. It merges with the shortlist head and may let the head shrink | How often a target id is past 98,304 and in the context. C18 was planned for this and has not run. On code the share may be near zero |
+| 6 | Demand-paged KV | **Keep if measured**, last | No floor moves. It helps the desktop share the card when the context is short. It adds a way to fail in the middle of a request, which the design turns into a clean refusal | Whether the Windows HIP SDK has the calls. The 2 MiB granularity and the cost of a growth step are guesses |
+| 7 | GDN deferred fold | **Already ours** (rule K5). Two details kept | One column function and a device-side count are cheap and make exactness structural | None. It is our own design; the review found no detail that changes its numbers |
+| - | Single-block fused GR norm and down | **Drop** | Our split reductions do the same without recomputing the norm | |
+| - | PLE gather behind a GPU spin | **Drop theirs** | Technique 3 is the bounded form | |
+| - | GDN prefill: shared prepare, cache-sized stripes | **Keep if measured**, Phase 2 | Halves two Gram products per chunk. Prefill only | The chunk chain is 3 to 9 ms of a 2K prefill by our own estimate; the share that the prepare takes is not known |
+| - | DMTP drafter; relaxed speculation; 4-bit activations; width-dependent kernels | **Drop** | Unverifiable or unlicensed; lossy; lossy; breaks Gate A | |
+| - | Byte-permute decode | **Drop as assembly; keep the register table** | Technique 22 | Whether any builtin emits a variable permute |
+
+**In one line.** The useful thing qwengine teaches is a measure, not a kernel: look at time above bytes per stage. Of the mechanisms, one was ours already, one is mostly ours already, one is not worth planning, and four wait on a collector. None is adopted on qwengine's word.
 
 ## 4. Windows and the display
 
@@ -682,6 +901,8 @@ The engine shrinks its own windows and chunks above 262,144 tokens (`engine_iq.c
 
 **Owner's call, 2026-12-15 (parent spec).** KV precision is chosen per run. The default profile is 512K with INT8 KV: 524,288 x (10,880 + 330) B = 5.47 GiB, under the 5.95 GiB of 1M INT4. 1M with INT4 is opt-in. The default fits across the whole range above; 1M fits at the low anchor and is not shown at the high one.
 
+**Revision 5.** Technique 24's `int4h` mode has the bytes of INT4: the totals above hold for it. If it ever matched INT8 on Gate B at 512K, running the 512K profile on it would free 524,288 x 5,120 B = 2.5 GiB (derived). That would be the owner's call; the default is not changed here. Technique 27 does not change any total: the full need must still fit at load. It changes only how much is held while the context is short.
+
 **64-bit offsets.** Verified: each QSA layer has its own K and V buffer, 256 MiB each at 1M INT4, and the kernels index with `size_t`. Nothing wraps at 372K or 745K tokens. Rules for the fast path all the same:
 
 - every KV, indexer and snapshot offset is `size_t` or `uint64_t`;
@@ -704,13 +925,13 @@ Keep the all-VRAM plan for the default profile when threshold minus 1,024 MiB is
 | Floor | Verdict | Reason | Revision 1 |
 |---|---|---|---|
 | HumanEval 780 | Reachable, thin | Base with fused stages: 825 to 910. Without them: 690 to 750. With techniques 3 and 4: about 850 to 1,000. Rests on 7.17 tokens per round holding on Heretic-v3 with the 98,304-id head (R9). ChatGPT and GLM derive the same envelope from the other side: verify must run within 1.68x to 1.76x of its byte time, and the 4090 itself runs at 1.72x to 1.83x of its own. ChatGPT's base case is 752 | Reachable, 703 to 944 base |
-| Raw 178 | Reachable, thin at the low end | 2.98 to 3.19 ms of bytes at 57% to 77%: 179 to 258 tok/s. Fused: 223 to 234 | 201 to 272 |
+| Raw 178 | Reachable, thin at the low end | 2.98 to 3.19 ms of bytes at 57% to 77%: 179 to 258 tok/s. Fused: 223 to 234. With the plan's 418 stages at 4 us: 192 to 213. At qwengine's derived efficiency: 235 to 251, which needs 2.5 us stages and kernels at the stream rate (section 2). Rule K13 shows which kind falls short | 201 to 272 |
 | Peak 1,230 | At risk | Bytes allow it (8.7 and 11.0 ms against 13.55 and 20.31). Routed experts must run at 5.5 to 7.5 T MAC/s useful with 3.46 tokens per expert, against a byte bound of 7.9: 70% to 95% of it. One 16-column tile per expert is 298 G MAC of tile work for 64 G useful. Technique 16 is the candidate, with `sudot4` as its base; C19 settles it at 6.4 T MAC/s for 4 columns. Technique 21 can return over 1 ms at T=64 if C32 holds. GDN depth at T=64 is small by arithmetic (31 M MAC per token) and is measured in C14 | At risk |
 | Prefill 12,069, exact | Not expected. Decided on day one | Eight models put it at 8,000 to 12,300; one, Carbon, reaches the floor, and only with three wins of which one is already in the baseline. Mythos gives 1 in 4. The int8 GEMM must reach 78.7 TFLOPS with its decode, and the QSA attention and GDN chunk kernels must fit in 25.5 ms per 2K chunk (C31, Phase 2). Without rules K1 to K3 expect 8,000 to 9,600; with them 9,500 to 11,600 | Out of reach |
 | Prefill 12,069, lossy | Out of reach under the rules | Technique 14 needs 49% to 54% of peak and has a precedent of minus 4 problems against a margin of zero | Same |
 | 1M context | Reachable at the low anchor, not shown at the high one | 20.6 to 21.7 GiB of 21.5 to 22.5. Subject to R3a, the AMD build's own printed VRAM and the measured threshold. Usable speed needs technique 7. It is the opt-in profile; the default, 512K INT8, needs 20.1 to 21.3 and fits | Fits at 20.9; reference could not run it |
 | 148/164 | At risk | Zero margin. FP32 order alone moves a problem or two. Heretic-v3's own score is unknown | Same |
-| Gate A | Holds | Techniques 1 to 13 and 15 to 21 change no arithmetic or keep rule 2. Technique 14 is prefill only. Integer primitives make the int8 products order-free, so kernel choice by token count is safe among them (rule K9). FP16 WMMA and dot2acc are not relied on for that until C23's card test passes. Selection is the exact top 512, a function of one query's scores (section 1.5) | Holds |
+| Gate A | Holds | Techniques 1 to 13, 15 to 23 and 25 to 28 change no arithmetic or keep rule 2. Technique 24 is its own KV mode: Gate A holds inside it, and Gate B decides it. Technique 14 is prefill only. Integer primitives make the int8 products order-free, so kernel choice by token count is safe among them (rule K9). FP16 WMMA and dot2acc are not relied on for that until C23's card test passes. Selection is the exact top 512, a function of one query's scores (section 1.5) | Holds |
 
 **Can exact 2K prefill reach 12,069?** Not as an expectation. Revision 2 said no. Seven models have now answered:
 
@@ -787,6 +1008,17 @@ Added in revision 3 and corrected in revision 4; C31 to C33 are new. The collect
 | C32 | KV-group union size | Offline, from the indexer dumps: distinct groups over 8 consecutive queries, as a share of 8 x 512 | Keep at 50% or less | Technique 21 |
 | C33 | Dense tensor decode rates by type | Phase 2 (rule K11). R5's `sudot4` GEMV and IU8 stream figures stand in until then | None: the kernels are not optional | Raw 178 |
 
+Added in revision 5. The Phase 2 plan, revision 3, builds C34, C35, C39 and the offline parts of C36 to C38 in Wave A. Every bar here is assumed.
+
+| # | Measurement | How | Keep or kill number | Decides |
+|---|---|---|---|---|
+| C34 | Bytes and rate per stage | `fpk`: per kind at T = 1 and 8, the declared bytes, the stage time, the time of an empty stage on the same grid, and a plain stream over the same bytes. CI: whether a variable byte permute appears in the listing of a probe | Per kind, net rate over stream rate: 0.90 or more is fine; under 0.75 puts raw 178 at risk. A lever is kept at 5% more net rate and twice the noise, with equal bits | Rule K13; technique 22; the raw verdict |
+| C35 | Two-stream overlap | Model-free. Two half-width streaming kernels on one stream, then on two with fork and join events; a one-workgroup kernel beside a full-width one; the same through graph capture. Every launch under 250 ms | Keep at overlap 1.5x or more, the narrow kernel hidden to 80%, equal outputs, and 20 us or less per fork and join pair. The graph form is kept only if it also overlaps and is not slower per launch | Technique 23; whether rule K6 reaches the standalone launcher |
+| C36 | Rotated 4-bit KV | Offline: K and V rows from a reference BF16-KV snapshot, quantised by the reference's rule with and without the rotation; relative RMS error per row, median and p99, for INT4, rotated INT4 and INT8. On the card, only after a keep: Gate B and `kv_err` as in technique 24 | Offline keep: rotated error at most 0.85 of plain for K or V, and worse for neither. Card keep: within 2 of INT8 per suite, at most 1 below INT4, every needle INT4 passes, median `kv_err` at most 0.9 of INT4's at 128K or more | Technique 24 |
+| C37 | Round sizing | Offline, tree log and measured step times at T = 1 and 8 (linear between; assumed): replay the stop rule of technique 25 | Keep at 3% more tokens per millisecond on code or chat | Technique 25, against technique 5 |
+| C38 | Draft row set | Offline, tree log and step trace: for S in 4,096, 32,768 and 98,304, with and without up to 512 context ids and the previous top 64: the lost share of accepted draft tokens, and the share the context rows recover | Context rows: recover 0.5% or more at S = 98,304. Smaller S: lost share of 0.65% or less. Replaces C18 and C27 | Technique 26 |
+| C39 | HIP virtual memory on Windows | Model-free: reserve 6 GiB of addresses, map in 32 MiB steps, write and read a pattern across a boundary from a kernel, stream a mapped slab against a plain one, time each growth, free and read DXGI usage | Keep when the calls exist, the pattern is equal, the address is stable, the stream ratio is 0.97 or more, a growth step is under 20 ms at p99 and usage returns | Technique 27 |
+
 Already in the Phase 1b plan and still needed: `tree-log` (techniques 11 and 12), R12 (4), R1m (3), R5n (13), R11c (7), the elision equality test (2), router recall (4), the grid test.
 
 Two fixes to that plan follow from this revision:
@@ -831,6 +1063,21 @@ Added in revision 4:
 - That HumanEval prompts never pass position 2,051.
 - The non-product time at T=64 (4.4 to 7.5 ms), which sets the routed-expert rate peak needs.
 
+Added in revision 5:
+
+- qwengine's speeds. None has a log. The 680 GB/s and the 67% are our arithmetic from its README and its shapes.
+- This engine's 47% on the 4090: derived from the parent's byte count, not measured.
+- Whether two HIP streams overlap on the Windows SDK, and what a fork and join pair costs (C35).
+- Whether the Windows HIP SDK has the virtual memory calls for gfx1100, their granularity and their cost (C39). The attribute name in our review is from memory.
+- Whether the compiler emits a variable byte permute without assembly (C34's probe).
+- How the built `fp_dec_blk` reads its 16-entry tables today. Not read for this revision; technique 22's register table is judged against whatever it does.
+- Any quality gain from rotating K and V on this model. qwengine states none (C36).
+- Whether the tree log carries each node's path probability. The analyser rebuilds trees from the candidate rows, so C37 does not depend on it.
+- How the engine drafts in sampling mode. Not read. Technique 25 is greedy only for that reason.
+- The share of round-ending misses that are context tokens past id 98,304 (C38).
+- Chat's 2.5 accepted of 8, used in technique 25 as in technique 5: assumed, as before.
+- The prior art named for rotation (QuIP#, QuaRot): from memory, not fetched.
+
 ## 9. Review dispositions
 
 Neon's review of revision 3 had no code access. Each finding was checked. Fixed in place and not listed here: critical 1, 3, 4, 5, 6 and 8; important 1 to 12; every arithmetic minor (96.3 B, 5.37 GB, 1.84%, 36.4%, 346 MB, the shortlist saving, technique 17's effort, C24, the MTP note). The rest:
@@ -853,6 +1100,7 @@ Carbon: #4, #5, #6 and its tile step, #7 and #1 are folded in as technique 16's 
 - Revision 3's outside lists: `docs/superpowers/research/2026-12-15-deepseek-novel-techniques.md`, `-chatgpt-`, `-glm-`, `-qwen-`, `-grok-`, `-mythos-novel-techniques.md` in the same directory.
 - SoloSpec: `docs/superpowers/research/2026-12-15-solospec-notes.md` (https://nvlabs.github.io/SoloSpec/downloads/SoloSpec.pdf, MIT).
 - Prior art: `docs/superpowers/research/2026-12-14-gfx1100-prior-art.md`.
+- qwengine (https://github.com/satellitedown/qwengine, Apache-2.0), through our review only: `docs/superpowers/research/2026-12-17-qwengine-review.md`. Ideas credited; no code, header or table copied (owner, 2026-12-17).
 - Collectors plan: `docs/superpowers/plans/2026-12-15-amd-phase1b-collectors.md`.
 - Code: `csrc/model_format_iq.hpp`, `csrc/engine_iq.cu`, `csrc/kernels_iq_sm86.cuh`, `csrc/kernels_iq_w4.cuh`, `csrc/ggml_iq_common.cuh`, `csrc/ggml_iq_tables_host.hpp`; `csrc/amd/arith_host.hpp` and `csrc/amd/selftest_amd.cpp` on branch `amd/p1b`.
 - Logs: `benchmarks/multi_gpu/rtx4090/` (`full_run.log`, `iq_humaneval.txt`, `iq_large_edit_hybrid.txt`, `iq_pp2048_profile.txt`), `benchmarks/multi_gpu/rtx5070ti/`, `benchmarks/a2a_rtx3090_longtasks/pack_ud_iq4xs.log`, `benchmarks/rtx5090_prefill_w23/SUMMARY.md`, `docs/BENCHMARKS.md:255-262`.
